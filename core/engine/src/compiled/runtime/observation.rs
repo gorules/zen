@@ -84,6 +84,81 @@ pub(crate) struct Results<'a> {
     row: usize,
 }
 
+// A whole replacement wave can reuse its one detached field across
+// private readers. Retain the collected offsets and masks, never a live
+// handle or an item shell that execution might still lend.
+pub(super) struct Collected(usize);
+
+impl Collected {
+    pub(super) fn capture<'a>(
+        values: &[Leaf<'a>],
+        offsets: &Offsets,
+        shared: &mut Option<Self>,
+    ) -> Option<Rc<[Leaf<'a>]>> {
+        let mut dynamic = None;
+        for (slot, leaf) in values.iter().enumerate() {
+            // Direct Lane outputs always install every key, including
+            // a null. A projected hole could change V1's output base.
+            if leaf.len() != offsets.len() || !matches!(leaf, Leaf::Any(_) | Leaf::Typed(_)) {
+                return None;
+            }
+            if !leaf.known_scalar() {
+                if dynamic.is_some() {
+                    return None;
+                }
+                dynamic = Some(slot);
+            }
+        }
+        let slot = dynamic?;
+        let (frozen, share) = values[slot].item_snapshot(offsets)?;
+        if share {
+            *shared = Some(Self(slot));
+        }
+        movement("trace results", values.len(), size_of::<Leaf>());
+        let mut columns = Rc::<[Leaf<'a>]>::from(values);
+        Rc::get_mut(&mut columns).unwrap()[slot] = frozen;
+        Some(columns)
+    }
+
+    pub(super) fn view<'a>(
+        self,
+        step: &LinkedStep,
+        output: &Data<'a>,
+        payload: &Payload<'a>,
+    ) -> Option<View<'a>> {
+        let (Leaf::Records(records), Payload::Results(columns)) = (output.root()?, payload) else {
+            return None;
+        };
+        let names = step.action.op.columns_written();
+        let frozen = columns.get(self.0)?;
+        if columns.len() != names.len()
+            || records.fields().len() != names.len()
+            || records.count() != frozen.len()
+            || records.fields()[self.0].0.as_str() != names[self.0].as_ref()
+        {
+            return None;
+        }
+        let mut slot = 0;
+        let mut same = true;
+        let records = records.map_fields(|field, _| {
+            let current = slot;
+            slot += 1;
+            if current == self.0 {
+                frozen.clone()
+            } else {
+                same &= field.same(&columns[current]);
+                field
+            }
+        })?;
+        if !same {
+            return None;
+        }
+        movement("trace shared mapped result fields", 1, size_of::<Leaf>());
+        let data = Data::one(Arc::from(""), Leaf::Records(Rc::new(records)));
+        Some(View::new(Source::Columns(data)))
+    }
+}
+
 impl<'a> Results<'a> {
     pub(super) fn columns(values: &[Leaf<'a>]) -> Rc<[Leaf<'a>]> {
         movement("trace results", values.len(), size_of::<Leaf>());
@@ -106,6 +181,86 @@ impl<'a> Results<'a> {
             .unwrap_or_default()
             .iter()
             .map(move |leaf| reader.cell(leaf, self.row))
+    }
+
+    // An output path with a new head appends its leaves to the whole
+    // frozen input. Check both halves, including holes in retained fields.
+    // A folded receiver, reordered commit or changed register must still
+    // use the ordinary V1 merge and edit pricer.
+    pub(crate) fn appended(
+        &self,
+        requests: &Requests<'a>,
+        output: &Sample<'a>,
+        input: &Sample<'a>,
+        path: &str,
+        keys: &[(Key, Key)],
+    ) -> bool {
+        let (view, row) = output.origin();
+        let (base, at) = input.origin();
+        let (Some(published), Some(before), Some(columns)) =
+            (&view.0, &base.0, self.columns.as_deref())
+        else {
+            return false;
+        };
+        let (Source::Columns(after), Source::Columns(old)) = (&**published, &**before) else {
+            return false;
+        };
+        let head = data::head(path);
+        if row != self.row
+            || row != at
+            || row >= after.rows
+            || columns.len() != keys.len()
+            || after.fields.len() != old.fields.len() + keys.len()
+            || head == "$nodes"
+            || !path.split('.').all(DotPath::plain)
+            || keys.is_empty()
+        {
+            return false;
+        }
+        // The frozen prefix and the head of the first new key don't
+        // depend on this row. Do not rescan a wide caller for each result.
+        // A different pair gets its own check. The suffix below must
+        // still match this event's exact result names, cells and presence.
+        let check = || {
+            let first = &after.fields[old.fields.len()].0;
+            Census::domain("trace wrapped prefix fields checked", old.fields.len(), 0);
+            scalar_layout(old)
+                && old.fields.within(data::head(first)).is_none()
+                && same_prefix(old, after)
+        };
+        let retained = if after.rows > 1 {
+            let (before, published, valid) = requests
+                .appended
+                .get_or_init(|| (Rc::downgrade(before), Rc::downgrade(published), check()));
+            if base.denotes(before) && view.denotes(published) {
+                *valid
+            } else {
+                check()
+            }
+        } else {
+            check()
+        };
+        retained
+            && after.fields[old.fields.len()..]
+                .iter()
+                .zip(keys)
+                .zip(columns)
+                .all(|(((key, leaf), (_, name)), cell)| {
+                    DotPath::tail(key, path) == Some(name.as_ref())
+                        && leaf.same(cell)
+                        && leaf.present_at(row)
+                })
+    }
+
+    // A native date materializes as Dynamic. Its wire value is always
+    // text. Do not invoke a user-defined DynamicVariable to test this.
+    pub(crate) fn native_date(&self, index: usize) -> bool {
+        self.columns
+            .as_deref()
+            .and_then(|columns| columns.get(index))
+            .filter(|leaf| matches!(leaf, Leaf::Input(_) | Leaf::Typed(_)))
+            .and_then(Leaf::native_storage)
+            .is_some_and(|c| matches!(c.values, zen_expression::lane::Values::Date(_)))
     }
 
     // Probes and shared publications can use the same frozen cells.
@@ -246,6 +401,214 @@ pub(super) struct View<'a>(Option<Rc<Source<'a>>>);
 pub(crate) struct Sample<'a> {
     view: View<'a>,
     row: usize,
+}
+
+fn scalar_layout(input: &Data<'_>) -> bool {
+    input.nulls.is_none()
+        && input.order.is_none()
+        && input.root().is_none()
+        && input.fields.record_layout()
+        && input.fields.iter().all(|(key, leaf)| {
+            leaf.native_storage().is_some()
+                && (leaf.known_scalar() || input.rows == 1 && leaf.singleton_scalar())
+                && key.split('.').all(DotPath::plain)
+                && !DotPath::within(key, "$nodes")
+        })
+}
+
+// Name, order and presence must survive capture even on a known layout.
+fn same_prefix<'a>(input: &Data<'a>, data: &Data<'a>) -> bool {
+    data.rows == input.rows
+        && data.nulls.is_none()
+        && data.order.is_none()
+        && input.fields.len() <= data.fields.len()
+        && input
+            .fields
+            .iter()
+            .zip(&data.fields)
+            .all(|((key, leaf), (name, frozen))| key == name && leaf.same(frozen))
+}
+
+pub(super) enum RequestSharing {
+    Separate,
+    PackedOnly,
+    AllowDetached,
+    MappedOutput(Key),
+}
+
+impl RequestSharing {
+    // Called only on a plain, disjoint root layout. No escaped path or
+    // descendant can conceal a pre-existing output at this position.
+    fn detached(&self, input: &Data<'_>) -> bool {
+        match self {
+            Self::AllowDetached => true,
+            Self::MappedOutput(key) => input.fields.first_slot(key).is_none(),
+            Self::PackedOnly | Self::Separate => false,
+        }
+    }
+}
+
+// A graph's wire request precedes host projection and receiver exposure.
+// A plain request with one isolated field can also serve as the root
+// observation. Both consumers are private, read-only trace projections.
+pub(crate) struct Requests<'a> {
+    data: Data<'a>,
+    shared: View<'a>,
+    layout: std::cell::OnceCell<bool>,
+    // Separately captured input events can still share every scalar
+    // column. Cache the proof for that exact frozen version, never merely
+    // its field names. No values or event buffers are retained here.
+    scalar: std::cell::OnceCell<Option<Version<'a>>>,
+    appended: std::cell::OnceCell<(Version<'a>, Version<'a>, bool)>,
+}
+
+impl<'a> Requests<'a> {
+    pub(super) fn capture(input: &Data<'a>, sharing: &RequestSharing) -> Self {
+        // Without a second reader the wire request needs its original
+        // representation. Packing it here just makes every encoder rebuild
+        // all the item objects, even for a replacing table.
+        let (mut data, shared) = match sharing {
+            RequestSharing::Separate => None,
+            _ => Self::single_dynamic(input, sharing),
+        }
+        .unwrap_or_else(|| (input.snapshot(), false));
+        let shared = if shared {
+            movement("trace request rows shared", input.rows, 0);
+            data.tracking = None;
+            View::new(Source::Columns(data.clone()))
+        } else {
+            View::default()
+        };
+        Self {
+            data,
+            shared,
+            layout: Default::default(),
+            scalar: Default::default(),
+            appended: Default::default(),
+        }
+    }
+
+    fn single_dynamic(input: &Data<'a>, sharing: &RequestSharing) -> Option<(Data<'a>, bool)> {
+        // Another dynamic field could alias an item or the outer list.
+        // In that case the request-wide memo must still visit them together.
+        let mut dynamic = None;
+        for (slot, (_, leaf)) in input.fields.iter().enumerate() {
+            if leaf.len() != input.rows {
+                return None;
+            }
+            if !leaf.known_scalar() {
+                if dynamic.is_some()
+                    || !matches!(leaf, Leaf::Any(_) | Leaf::Input(_) | Leaf::Typed(_))
+                {
+                    return None;
+                }
+                dynamic = Some(slot);
+            }
+        }
+        let slot = dynamic?;
+        if !input.fields.plain_trace_fields()
+            || !input.fields.record_layout()
+            || input.fields.first_slot("$nodes").is_some()
+        {
+            return None;
+        }
+        let field = &input.fields[slot].1;
+        let (frozen, shared) = if let Some(records) = field.frozen_records() {
+            (records, true)
+        } else if sharing.detached(input) {
+            let (snapshot, shared) = field.request_snapshot()?;
+            if shared {
+                movement("trace detached request rows shared", input.rows, 0);
+            }
+            (snapshot, shared)
+        } else {
+            return None;
+        };
+        let mut data = input.clone();
+        *data.fields.leaf_mut(slot) = frozen;
+        Some((data, shared))
+    }
+
+    pub(super) fn view(&self) -> View<'a> {
+        self.shared.clone()
+    }
+
+    pub(crate) fn materialize_row(&self, row: usize) -> Variable {
+        self.data.materialize_row(row)
+    }
+
+    pub(crate) fn owns(&self, row: usize, sample: &Sample<'a>) -> bool {
+        let (view, at) = sample.origin();
+        row == at && self.shared.present() && self.shared.same(view)
+    }
+
+    pub(crate) fn scalar_layout(&self) -> bool {
+        *self.layout.get_or_init(|| scalar_layout(&self.data))
+    }
+
+    pub(crate) fn scalar_record(&self, row: usize, sample: &Sample<'a>) -> bool {
+        let (view, at) = sample.origin();
+        if self.shared.present() || row != at || row >= self.data.rows {
+            return false;
+        }
+        let version = self.scalar.get_or_init(|| {
+            let source = view.0.as_ref()?;
+            let Source::Columns(data) = &**source else {
+                return None;
+            };
+            let input = &self.data;
+            if input.fields.len() != data.fields.len()
+                || !self.scalar_layout()
+                || !same_prefix(input, data)
+            {
+                return None;
+            }
+            Census::domain("trace request scalar fields bound", input.fields.len(), 0);
+            Some(Rc::downgrade(source))
+        });
+        version.as_ref().is_some_and(|v| view.denotes(v))
+    }
+
+    // Each dotted result needs an actual object receiver. A live column
+    // underneath it proves that object exists even if the cell itself is
+    // null. The linked site supplies one witness key per disjoint receiver.
+    pub(crate) fn scalar_receivers(&self, row: usize, sample: &Sample<'a>, keys: &[Key]) -> bool {
+        self.scalar_record(row, sample)
+            && keys.iter().all(|key| {
+                self.data
+                    .fields
+                    .last_slot(key)
+                    .is_some_and(|slot| self.data.fields[slot].1.present_at(row))
+            })
+    }
+
+    // Only after scalar_layout. A descendant also occupies its entire
+    // top-level name. Even an absent cell is a conservative collision.
+    pub(crate) fn fresh_member(&self, key: &str) -> bool {
+        self.data.fields.within(key).is_none()
+    }
+
+    // Only after scalar_record. A complete replacement needs exactly one
+    // present field per distinct result key, irrespective of key order.
+    pub(crate) fn scalar_field(
+        &self,
+        row: usize,
+        width: usize,
+        ordinal: usize,
+        key: &str,
+    ) -> Option<&Leaf<'a>> {
+        let fields = &self.data.fields;
+        if fields.len() != width {
+            return None;
+        }
+        let slot = if fields.get(ordinal)?.0.as_ref() == key {
+            ordinal
+        } else {
+            fields.last_slot(key)?
+        };
+        let leaf = &fields[slot].1;
+        leaf.present_at(row).then_some(leaf)
+    }
 }
 
 impl<'a> View<'a> {
@@ -1059,18 +1422,25 @@ impl<'a> Sample<'a> {
         only_edge(parts, row).is_some_and(|edge| edge.at(row).same_occurrence(terminal))
     }
 
+    // A sole ordinary edge retains a proved record, including the
+    // non-null scalar return of a nested call.
+    pub(crate) fn ends_record(&self, result: &Self) -> bool {
+        if self.same_occurrence(result) {
+            return true;
+        }
+        let (view, row) = self.origin();
+        let Some(Source::Join(parts, false)) = view.0.as_deref() else {
+            return false;
+        };
+        only_edge(parts, row).is_some_and(|edge| edge.at(row).same_occurrence(result))
+    }
+
     // The current child stream has proved a non-null flat replacement
     // with publishes(). Verify the insertion order and terminal edge while
     // both samples are still open. Only the terminal needs to survive.
     pub(crate) fn ends_results(&self, result: &Self) -> bool {
-        if !self.same_occurrence(result) {
-            let (view, row) = self.origin();
-            let Some(Source::Join(parts, false)) = view.0.as_deref() else {
-                return false;
-            };
-            if !only_edge(parts, row).is_some_and(|edge| edge.at(row).same_occurrence(result)) {
-                return false;
-            }
+        if !self.ends_record(result) {
+            return false;
         }
         let (view, row) = result.origin();
         match view.0.as_deref() {

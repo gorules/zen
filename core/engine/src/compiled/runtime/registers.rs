@@ -114,10 +114,32 @@ enum Programs {
     Choice(Box<[Option<Arguments>]>),
 }
 
+impl Programs {
+    fn link(op: &Op, mut link: impl FnMut(&Expression) -> Arguments) -> Self {
+        match op {
+            Op::Compute(c) => Self::Compute(link(&c.program)),
+            Op::Choose(c) => {
+                let mut cells = Vec::with_capacity(c.tests.len() + c.values.len());
+                for test in &c.tests {
+                    cells.push(match test {
+                        Test::Expr(p) => Some(link(p)),
+                        _ => None,
+                    });
+                }
+                for value in &c.values {
+                    cells.push(value.as_ref().map(&mut link));
+                }
+                Self::Choice(cells.into())
+            }
+            _ => unreachable!("linear schedule"),
+        }
+    }
+}
+
 fn choose<'a>(
     cells: &[Option<Arguments>],
     choice: &Choice,
-    delivery: plan::ChoiceDelivery,
+    delivery: &plan::ChoiceDelivery,
     file: &File<'a>,
     kernel: &mut Kernel<'_, 'a>,
     active: Option<&Rc<[usize]>>,
@@ -195,7 +217,7 @@ pub(super) struct Issue {
     observed: Vec<Box<[Reg]>>,
     // When a patch may merge a pre-existing value, retain the original
     // stage bindings. They share the same versions, stores and lifetime.
-    stages: Vec<Arguments>,
+    stages: Vec<Programs>,
     outputs: Vec<Store>,
     group_patch: bool,
     retire: Vec<Reg>,
@@ -435,29 +457,12 @@ impl Allocator {
             return false;
         }
         let mut project = Vec::new();
-        let mut link = |program: &Expression| {
+        let inputs = Programs::link(&step.action.op, |program| {
             self.plan.record.include(program);
             Arguments::link(program.columns().expect("linear inputs"), |key| {
                 self.read(key, &mut project)
             })
-        };
-        let inputs = match &step.action.op {
-            Op::Compute(c) => Programs::Compute(link(&c.program)),
-            Op::Choose(c) => {
-                let mut cells = Vec::with_capacity(c.tests.len() + c.values.len());
-                for test in &c.tests {
-                    cells.push(match test {
-                        Test::Expr(p) => Some(link(p)),
-                        _ => None,
-                    });
-                }
-                for value in &c.values {
-                    cells.push(value.as_ref().map(&mut link));
-                }
-                Programs::Choice(cells.into())
-            }
-            _ => unreachable!("linear schedule"),
-        };
+        });
         // Bind retention to the definition visible at this issue. A prior
         // replacement may itself have forwarded a structural argument.
         // Checking the entry layout cannot protect that new version.
@@ -493,17 +498,19 @@ impl Allocator {
             && keys.iter().any(|k| !k.contains('.'));
         // Nullable members commit only at valid ordinals. Link the
         // original stage reads as well as the dense forwarding region.
-        let staged = guarded || self.plan.members.is_some() && op.fusion.is_some();
+        // Fused matches export their value only. A trace also needs the
+        // selected index and, in enhanced mode, the skipped test facts.
+        let staged = guarded
+            || self.plan.members.is_some() && op.fusion.is_some()
+            || matches!(step.plan.choice, plan::ChoiceDelivery::Fused(_));
         self.plan.dotted_patch |= dotted_patch;
         for (i, key) in keys.iter().enumerate() {
             if staged {
-                let Op::Compute(stage) = &op.stages()[i].action.op else {
-                    unreachable!()
-                };
-                stages.push(Arguments::link(
-                    stage.program.columns().expect("fused inputs"),
-                    |k| self.read(k, &mut project),
-                ));
+                stages.push(Programs::link(&op.stages()[i].action.op, |p| {
+                    Arguments::link(p.columns().expect("fused inputs"), |k| {
+                        self.read(k, &mut project)
+                    })
+                }));
             }
             let dotted = dotted_patch && key.contains('.');
             if !self.plan.replace {
@@ -718,7 +725,10 @@ impl Block {
                 pc += 1;
             } else {
                 // A single mapped issue already owns its domain.
-                if end > pc + 1 || alloc.plan.members.is_none() {
+                if end > pc + 1
+                    || alloc.plan.members.is_none()
+                    || matches!(code[pc].step.plan.choice, plan::ChoiceDelivery::Fused(_))
+                {
                     let block = alloc.finish(Code::local(&code[pc..end]));
                     code[pc].block = Some(Box::new(block));
                 }
@@ -1342,14 +1352,12 @@ pub(super) struct Registers<'p, 'a, 's> {
 }
 
 impl<'a> Live<'_, 'a, '_> {
-    pub fn parts(&self, i: usize, nullable_members: bool) -> usize {
+    pub fn parts(&self, i: usize, separate: bool) -> usize {
         match self {
-            Self::Registers(live)
-                if nullable_members || live.separate.binary_search(&i).is_ok() =>
-            {
-                live.block.issues[i].stages.len().max(1)
+            Self::Registers(live) if separate || live.separate.binary_search(&i).is_ok() => {
+                live.block.issues[i].stages.len()
             }
-            _ => 1,
+            _ => 0,
         }
     }
 
@@ -1446,7 +1454,9 @@ impl Block {
             };
         }
         let direct_return = self.delivery != Delivery::Registers && !projected;
-        let mut carry = if direct_return {
+        // A full replacing block knows the exact escape width even when
+        // intermediate definitions required the general register file.
+        let mut carry = if direct_return || (self.replace && !projected && !self.dotted_patch) {
             Data::from_fields(data.rows, Vec::with_capacity(self.exports.len()))
         } else if self.replace {
             Data::empty(data.rows)
@@ -1521,9 +1531,9 @@ impl Block {
         let count = active.map_or(file.rows, |s| s.len());
         Census::movement("register issue", count, 0);
         let mut observed = observation::Writes::default();
-        let (values, ending, scatter) = match (&issue.inputs, &step.action.op) {
-            (Programs::Compute(args), Op::Compute(c)) => {
-                let inputs = part.map_or(args, |n| &issue.stages[n]);
+        let programs = part.map_or(&issue.inputs, |n| &issue.stages[n]);
+        let (values, ending, scatter) = match (programs, &step.action.op) {
+            (Programs::Compute(inputs), Op::Compute(c)) => {
                 let (dates, ending) = live.code.entry(i);
                 if let Some(dates) = dates {
                     file.enter(inputs, c, dates, count, "inline child");
@@ -1556,7 +1566,7 @@ impl Block {
                 let value = choose(
                     cells,
                     choice,
-                    step.plan.choice,
+                    &step.plan.choice,
                     file,
                     kernel,
                     active,
@@ -1917,7 +1927,7 @@ impl Receiver {
 }
 
 impl Layout {
-    pub fn link(step: &Action) -> Option<Arc<Self>> {
+    pub fn link(step: &Action, choice: &plan::ChoiceDelivery) -> Option<Arc<Self>> {
         let mut fields = HashMap::default();
         let mut programs = HashMap::default();
         let mut guards = usize::from(matches!(step.op, Op::Lookup(_)));
@@ -1936,6 +1946,9 @@ impl Layout {
                 });
         };
         if let Some(Selector::Expr(program)) = &step.select {
+            add(program);
+        }
+        if let plan::ChoiceDelivery::Switch(program) = choice {
             add(program);
         }
         if matches!(&step.op, Op::Choose(_) | Op::Assert(_) | Op::Lookup(_))

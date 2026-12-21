@@ -358,19 +358,11 @@ impl CompiledGraph {
             ..Options::default()
         };
         let input = input.into_data();
-        let requests = traced.then(|| input.snapshot());
-        let run = bundle
+        let rows = input.rows;
+        let (run, requests) = bundle
             .linked
             .program
-            .run_with_history(
-                runtime::Id::ROOT,
-                input,
-                &extensions.context,
-                options,
-                &mut services,
-                history,
-                true,
-            )
+            .run_graph(input, &extensions.context, options, &mut services, history)
             .await;
         let errors: Vec<_> = run
             .failures
@@ -379,7 +371,7 @@ impl CompiledGraph {
             .collect();
         let traces = requests.map(|requests| {
             if extensions.depth == 0 {
-                trace::count_columnar(true, requests.rows);
+                trace::count_columnar(true, rows);
             }
             let logs = run
                 .failures

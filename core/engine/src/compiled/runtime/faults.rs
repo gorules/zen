@@ -55,6 +55,8 @@ impl Rejections {
 pub(super) enum Capture<'s> {
     Commit,
     Ignore,
+    // A suppressed first-hit fault continues at the next predicate.
+    Resume(&'s dyn Fn(usize, usize)),
     Reject(&'s Rejections),
     Reached(&'s Rejections, &'s [bool]),
 }
@@ -73,6 +75,7 @@ impl Capture<'_> {
     pub(super) fn record(&self, faults: &mut Faults, row: usize, fault: impl FnOnce() -> Failure) {
         match self {
             Self::Ignore => {}
+            Self::Resume(resume) => resume(row, fault().stage),
             Self::Reject(mask) => mask.reject(row, faults.len()),
             Self::Reached(mask, reached) if !reached[row] => mask.reject(row, faults.len()),
             _ => faults.record(row, fault),
@@ -82,7 +85,7 @@ impl Capture<'_> {
     pub(super) fn count(&self, faults: &Faults) -> usize {
         match self {
             Self::Commit => faults.count(),
-            Self::Ignore => 0,
+            Self::Ignore | Self::Resume(_) => 0,
             Self::Reject(mask) => mask.count.get(),
             Self::Reached(mask, _) => faults.count() + mask.count.get(),
         }
@@ -90,7 +93,7 @@ impl Capture<'_> {
 
     pub(super) fn failed(&self, faults: &Faults, row: usize) -> bool {
         match self {
-            Self::Ignore => false,
+            Self::Ignore | Self::Resume(_) => false,
             Self::Reject(mask) => mask.bit(row).is_some(),
             Self::Reached(mask, reached) if !reached[row] => mask.bit(row).is_some(),
             _ => faults[row].is_some(),
@@ -183,9 +186,14 @@ impl Faults {
 
     // Multiple items can have the same parent. Preserve item order on a
     // tie, but a fused writer's earlier source takes precedence.
-    pub(super) fn item(&mut self, row: usize, fault: Failure, fused: bool) {
+    pub(super) fn item(
+        &mut self,
+        row: usize,
+        fault: Failure,
+        fused: Option<&super::plan::ChoiceDelivery>,
+    ) {
         if let Some(first) = self.get_mut(row) {
-            if fused && fault.stage < first.stage {
+            if fused.is_some_and(|plan| plan.priority(fault.stage) < plan.priority(first.stage)) {
                 *first = fault;
             }
         } else {
@@ -334,9 +342,10 @@ mod tests {
         let mut first = pool.acquire(4);
         first.record(3, || error(5, 1));
         first.record(3, || unreachable!("preserve the first failure"));
-        first.item(3, error(2, 2), false);
-        first.item(3, error(3, 3), true);
-        first.item(3, error(3, 4), true);
+        let fused = Some(&super::super::plan::ChoiceDelivery::Rows);
+        first.item(3, error(2, 2), None);
+        first.item(3, error(3, 3), fused);
+        first.item(3, error(3, 4), fused);
         assert_eq!(first.count(), 1);
         assert!(matches!(first[3].as_ref().unwrap().reason, Reason::Host(3)));
         first.record(1, || error(0, 5));

@@ -284,8 +284,9 @@ impl Plan {
                         fragment.plan.labels.get(fragment.at).copied().unwrap_or(0),
                     )
                 }
-                Source::Choice(arms) if isolated => (tree.choice(arms)?, 0),
-                Source::Choice(_) => return Err(CompilerError::UnexpectedErrorNode.into()),
+                // The stage controls row liveness and prefix export. The
+                // selected arm's site only identifies the failing fragment.
+                Source::Choice(arms) => (tree.choice(arms)?, 0),
                 Source::Term(term) => {
                     let plan = crate::lane::with_arena(|arena| {
                         let node = term.node(arena)?;

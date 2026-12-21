@@ -271,6 +271,28 @@ impl Array {
             .is_none_or(|bits| Bits::get(bits, row))
     }
 
+    // A computed field is already in its final physical store. Reading
+    // a row need not rebuild a Lane column for every scalar in the item.
+    pub(super) fn materialize(&self, row: usize) -> Variable {
+        match &self.values {
+            Store::Scaled { .. } | Store::Dec(_) | Store::Any(_) if !self.valid(row) => {
+                Variable::Null
+            }
+            Store::Scaled { mant, scale } => mant
+                .get(row)
+                .zip(scale.get(row))
+                .map_or(Variable::Null, |(&m, &s)| {
+                    Variable::Number(Scaled::decimal(m, s))
+                }),
+            Store::Dec(values) => values
+                .get(row)
+                .copied()
+                .map_or(Variable::Null, Variable::Number),
+            Store::Any(values) => values.get(row).cloned().unwrap_or(Variable::Null),
+            _ => super::materialize_native(self.column(), row),
+        }
+    }
+
     pub fn column(&self) -> Column<'_> {
         let values = match &self.values {
             Store::Scaled { mant, scale } => Values::Scaled { mant, scale },
@@ -509,6 +531,28 @@ fn gather_values<T: Copy>(values: &[T], positions: &[usize]) -> Option<Vec<T>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_store_reads_match_lane_for_masks_scales_and_short_buffers() {
+        for store in [
+            Store::Scaled {
+                mant: vec![120, 42, -123],
+                scale: vec![2, 1, 31],
+            },
+            Store::Dec(vec![Decimal::new(120, 2), Decimal::ONE]),
+            Store::Any(vec![Variable::Bool(true), Variable::Bool(false)]),
+        ] {
+            let array = Array::parts(store, Some(vec![0b1101]), 4);
+            for row in 0..5 {
+                let expected = array.column().variable(row);
+                let actual = array.materialize(row);
+                assert_eq!(actual, expected);
+                if let (Variable::Number(a), Variable::Number(b)) = (actual, expected) {
+                    assert_eq!(a.scale(), b.scale());
+                }
+            }
+        }
+    }
 
     #[test]
     fn gathering_malformed_inline_lists_keeps_missing_numbers_null() {

@@ -25,7 +25,7 @@ pub(crate) use records::nested::Group;
 pub(crate) use records::packed::{
     ListParents, MixedPlan, NativePlan, NativeView, PackedList, ProjectedItems,
 };
-pub(crate) use records::{Field, FieldLayers, Records};
+pub(crate) use records::{Field, FieldLayers, Records, RowShapes};
 pub(crate) use views::{
     Dated, Dating, Input, List, ListMask, ListRow, Masked, NativeLayout, NativeRows, ObservedRows,
     Picked, Scattered, Stitched,

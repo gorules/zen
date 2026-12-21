@@ -93,7 +93,18 @@ impl<'s> Numbers<'s> {
             return None;
         }
         let column = leaf.native_storage()?;
-        column.validity.is_none().then_some(column.values)
+        if let Some((bits, offset)) = column.validity {
+            // A native caller can supply an all-present window of a
+            // nullable column. Prove this invocation's range, including
+            // its bit offset. An explicit-null sentinel is not a window.
+            if offset == usize::MAX
+                || offset.checked_add(rows).is_none()
+                || !Bits::full(bits, offset, rows)
+            {
+                return None;
+            }
+        }
+        Some(column.values)
     }
 
     fn bind(values: Values<'s>, rows: usize) -> Option<Self> {
@@ -489,6 +500,38 @@ impl<'a> Data<'a> {
         mut changed: Option<&mut [u64]>,
         opened: &[Opened<'a>],
     ) -> MergeResult<'a> {
+        // A fresh destination drops explicit nulls only on the selected
+        // rows. Keep a surrounding parent/rank mask in its own domain.
+        // First-edge nulls and receiver deltas need the full merge below.
+        if old.is_none() && first.is_none() && changed.is_none() {
+            let (field, outer) = match patch {
+                Leaf::Masked(mask) => {
+                    let (inner, mask) = mask.parts();
+                    (inner, Some(mask))
+                }
+                _ => (patch, None),
+            };
+            if let Leaf::Scattered(view) = field {
+                let source = view.source();
+                if source.len() == view.positions().len()
+                    && (source.known_scalar() || source.stable_cells())
+                    && !matches!(source, Leaf::Scattered(_) | Leaf::Masked(_))
+                {
+                    Census::domain("compact fresh field rows", source.len(), 0);
+                    let compact = Self::field(None, source);
+                    let value = if compact.same(source) {
+                        patch.clone()
+                    } else {
+                        let value = view.with_field(compact);
+                        match outer {
+                            Some(mask) => Leaf::masked(value, mask),
+                            None => value,
+                        }
+                    };
+                    return MergeResult::fresh(value);
+                }
+            }
+        }
         let rows = patch.len();
         let shared = old.is_some_and(|old| {
             old.same(patch)
@@ -1343,7 +1386,49 @@ mod tests {
     }
 
     #[test]
-    fn only_complete_unmasked_direct_buffers_prove_numeric_replacement() {
+    fn full_validity_uses_numeric_words_without_erasing_decimal_forms() {
+        let before = [Decimal::new(120, 2); 66];
+        let mut mant = [12; 66];
+        mant[64] = 23;
+        let scale = [1; 66];
+        let full = [1 << 63, u64::MAX, 1];
+        let hole = [1 << 63, u64::MAX ^ (1 << 63), 1];
+        let old = Leaf::input(Column::with_validity(Values::Dec(&before), &full, 63), 66);
+        let values = Values::Scaled {
+            mant: &mant,
+            scale: &scale,
+        };
+        let patch = Leaf::input(Column::with_validity(values, &full, 63), 66);
+        let mut changed = [1, 0];
+        inspect::record_columns();
+        let merged = Data::merge_member(Some(&old), &patch, None, Some(&mut changed), &[]);
+        let log = inspect::columns();
+        assert!(log.contains(&Domain("field dense numeric comparisons", 66)));
+        assert!(!log
+            .iter()
+            .any(|event| matches!(event, Domain("field scalar comparisons", _))));
+        assert!(merged.same_positions());
+        assert_eq!(changed, [1, 1]);
+        for (row, scale) in [(0, 2), (63, 2), (64, 1), (65, 2)] {
+            let Variable::Number(n) = merged.value.materialize(row) else {
+                panic!()
+            };
+            assert_eq!(n.scale(), scale);
+        }
+        for mask in [&hole[..], &full[..2]] {
+            let sparse = Leaf::input(Column::with_validity(values, mask, 63), 66);
+            assert!(MergeResult::numeric(&sparse, &patch, None).is_none());
+            assert!(MergeResult::numeric(&old, &sparse, None).is_none());
+        }
+        let sparse = Leaf::input(Column::with_validity(values, &hole, 63), 66);
+        let retained = Data::field(Some(&old), &sparse);
+        assert_eq!(retained.materialize(64), number("1.20"));
+        let removed = Leaf::input(Column::with_validity(values, &[], usize::MAX), 66);
+        assert!(MergeResult::numeric(&old, &removed, None).is_none());
+    }
+
+    #[test]
+    fn only_complete_direct_buffers_prove_numeric_replacement() {
         use zen_expression::lane::Decimal128;
 
         let foreign = Decimal128::new(&[2, i128::MAX], 0);

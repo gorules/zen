@@ -185,9 +185,54 @@ impl Program {
         normalized: bool,
     ) -> Run<'a> {
         self.run_bound(
-            entry, input, context, options, host, history, normalized, None,
+            entry,
+            input,
+            context,
+            options,
+            host,
+            history,
+            normalized,
+            None,
+            View::default(),
         )
         .await
+    }
+
+    pub(crate) async fn run_graph<'a>(
+        &self,
+        input: Data<'a>,
+        context: &EvaluationContext,
+        options: Options,
+        host: &mut dyn Host,
+        history: Option<Data<'a>>,
+    ) -> (Run<'a>, Option<Requests<'a>>) {
+        let requests = options.trace.then(|| {
+            let sharing = match &self.request_sharing {
+                observation::RequestSharing::MappedOutput(_) if history.is_some() => {
+                    &observation::RequestSharing::PackedOnly
+                }
+                proof => proof,
+            };
+            Requests::capture(&input, sharing)
+        });
+        let view = requests.as_ref().map(Requests::view).unwrap_or_default();
+        if view.present() && self.functions[Id::ROOT.0].effects.calls {
+            Census::domain("trace graph argument rows", input.rows, 0);
+        }
+        let run = self
+            .run_bound(
+                Id::ROOT,
+                input,
+                context,
+                options,
+                host,
+                history,
+                true,
+                None,
+                view,
+            )
+            .await;
+        (run, requests)
     }
 
     async fn run_bound<'a>(
@@ -200,6 +245,7 @@ impl Program {
         history: Option<Data<'a>>,
         normalized: bool,
         bindings: Option<&references::Bindings>,
+        view: View<'a>,
     ) -> Run<'a> {
         #[cfg(test)]
         super::inspect::enter(self, entry);
@@ -240,7 +286,7 @@ impl Program {
                 body,
                 fun,
                 input,
-                View::default(),
+                view,
                 context,
                 options.depth,
                 MappedEntry::Root { normalized },
@@ -272,7 +318,7 @@ impl Program {
                 history,
                 None,
                 None,
-                View::default(),
+                view,
                 &|_, _, _| false,
             )
             .await
@@ -315,9 +361,17 @@ impl Program {
         bindings: Option<&references::Bindings>,
     ) -> Run<'a> {
         let mut host = Closed;
-        let mut task = std::pin::pin!(
-            self.run_bound(entry, input, context, options, &mut host, None, false, bindings,)
-        );
+        let mut task = std::pin::pin!(self.run_bound(
+            entry,
+            input,
+            context,
+            options,
+            &mut host,
+            None,
+            false,
+            bindings,
+            View::default(),
+        ));
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         match task.as_mut().poll(&mut cx) {
             std::task::Poll::Ready(output) => output,
@@ -1012,9 +1066,10 @@ impl<'a> Frame<'a, '_> {
 
     fn locate(error: &mut Failure, step: &LinkedStep, stages: &[LinkedStep]) {
         error.site = error.site.or(step.observation.site());
-        if let Some(stage) = stages.get(error.stage) {
+        let (source, cell) = step.plan.choice.locate(error.stage, stages);
+        if let Some(stage) = stages.get(source) {
             error.site = stage.observation.site();
-            error.stage = 0;
+            error.stage = cell;
         }
     }
 
@@ -1827,6 +1882,7 @@ impl<'a> Selection<'a> {
         scope: Option<&mut bindings::Scope>,
         view: &mut View<'a>,
         returned: View<'a>,
+        collected: Option<(observation::Collected, &Payload<'a>)>,
         host: &dyn Host,
         packed_owner: Option<&Rc<()>>,
         opened: &[data::Opened<'a>],
@@ -1840,6 +1896,7 @@ impl<'a> Selection<'a> {
             }
             items
         };
+        let mut changes = None;
         let mut output = match self.mapping.items {
             Items::Rows => values,
             Items::Named(receiver, commit) => {
@@ -1866,7 +1923,16 @@ impl<'a> Selection<'a> {
             }
             Items::Patch { .. } => {
                 let d = self.domain.as_ref().unwrap();
-                let items = d.items.clone().patch_opened(&values, opened);
+                let items = if self.shells.is_some()
+                    && step.plan.item_return.as_ref().is_some_and(|plan| {
+                        matches!(plan.source, proof::Recollect::Sibling { flat: true, .. })
+                    }) {
+                    let (items, mask) = d.items.clone().patch_sibling(&values, opened);
+                    changes = mask;
+                    items
+                } else {
+                    d.items.clone().patch_opened(&values, opened)
+                };
                 Data::one(Arc::from(""), d.collect(seal(items)))
             }
             Items::Collect(_) => Data::one(
@@ -1879,6 +1945,9 @@ impl<'a> Selection<'a> {
             // its whole logical return before projection and any wrapper.
             let raw = match step.plan.view {
                 ResultView::Return | ResultView::Results if returned.present() => returned,
+                ResultView::Collected => collected
+                    .and_then(|(field, payload)| field.view(step, &output, payload))
+                    .unwrap_or_else(|| View::capture(&output, host)),
                 ResultView::Capture if returned.present() => {
                     returned.collected(self.domain.take().expect("frozen mapped return"))
                 }
@@ -1903,8 +1972,8 @@ impl<'a> Selection<'a> {
                     .bind_return(plan, &mut parent, &output, self.shells.as_ref())
                     .map(|binding| (domain, binding))
             }) {
-                if matches!(plan.source, proof::Recollect::Sibling(_)) {
-                    sibling = Some((binding.into_parts().1, &domain.items));
+                if matches!(plan.source, proof::Recollect::Sibling { .. }) {
+                    sibling = Some(binding.sibling(domain, changes));
                 } else {
                     binding.install();
                     return parent;
@@ -1985,12 +2054,14 @@ impl Instruction {
                     .as_ref()
                     .and_then(|member| member.slot(source))
                     .map_or(Forwarding::Separate, Forwarding::Members),
-                Forward::Dotted | Forward::Patch => {
+                Forward::Checked | Forward::Patch => {
                     // An existing ancestor can be scalar, null or shared.
+                    // Duplicate fields write the first slot and read the last.
                     // A patch must also account for any visible subtree.
                     if source.root().is_some()
                         || c.outputs.iter().any(|key| {
                             source.fields.ancestor(key, false).is_some()
+                                || source.fields.first_slot(key) != source.fields.last_slot(key)
                                 || fusion.guard == Forward::Patch
                                     && source.fields.within(key).is_some()
                         })
@@ -2365,11 +2436,9 @@ impl<'a> VM<'_, 'a> {
             {
                 end =
                     pc + inline.map_or_else(|| op.block.as_ref().unwrap().issues.len(), |p| p.span);
-            } else if op
-                .fusion
-                .as_ref()
-                .is_some_and(|f| separate || !op.accepts(f, &frame))
-            {
+            } else if op.fusion.as_ref().is_some_and(|f| {
+                separate || op.step.plan.choice.separate(trace) || !op.accepts(f, &frame)
+            }) {
                 // Select the schedule before issuing any of its effects.
                 for step in op.stages() {
                     self.step(&mut frame, step, context, None, residual.map(|(_, w)| w))
@@ -2667,57 +2736,59 @@ impl<'a> VM<'_, 'a> {
         );
         let mut child = None;
         for (i, op) in code.iter().enumerate() {
-            let len = active.as_ref().map_or(count, |rows| rows.len());
-            if len == 0 {
-                // Empty owners still visit the remaining sources. There
-                // are no values or item traces for Lane to produce.
-                if let Some(m) = &members {
-                    let owners = m.live.as_ref().map_or(m.errors.len(), Vec::len);
-                    if owners != 0 {
-                        for source in code.iter().skip(i).flat_map(Instruction::sources) {
-                            Census::domain("empty member source", owners, 0);
-                            let Some(site) = source.observation.site().filter(|_| probes.is_some())
-                            else {
-                                continue;
-                            };
-                            events.push(
-                                site,
-                                &view,
-                                &view,
-                                0,
-                                Payload::None,
-                                None,
-                                owners,
-                                outer.is_none() && m.live.is_none(),
-                                |j| {
-                                    let row = m.live.as_ref().map_or(j, |live| live[j]);
-                                    Some((outer.map_or(row, |rows| rows[row]), row, j, false))
-                                },
-                            );
-                        }
-                    }
-                }
-                live.discard(&mut self.registers);
-                return Issued {
-                    output: Data::empty(count),
-                    view,
-                    survivors: active,
-                };
-            }
             let parts = live.parts(
                 i,
-                members
-                    .as_ref()
-                    .is_some_and(|m| m.domain.writable().is_some()),
+                op.step.plan.choice.separate(self.options.trace)
+                    || members
+                        .as_ref()
+                        .is_some_and(|m| m.domain.writable().is_some()),
             );
-            for n in 0..parts {
-                let part = (parts > 1).then_some(n);
+            for n in 0..parts.max(1) {
+                let count_live = active.as_ref().map_or(count, |rows| rows.len());
+                if count_live == 0 {
+                    // Empty owners still visit the remaining sources. There
+                    // are no values or item traces for Lane to produce.
+                    if let Some(m) = &members {
+                        let owners = m.live.as_ref().map_or(m.errors.len(), Vec::len);
+                        if owners != 0 {
+                            for source in code.iter().skip(i).flat_map(Instruction::sources).skip(n)
+                            {
+                                Census::domain("empty member source", owners, 0);
+                                let Some(site) =
+                                    source.observation.site().filter(|_| probes.is_some())
+                                else {
+                                    continue;
+                                };
+                                events.push(
+                                    site,
+                                    &view,
+                                    &view,
+                                    0,
+                                    Payload::None,
+                                    None,
+                                    owners,
+                                    outer.is_none() && m.live.is_none(),
+                                    |j| {
+                                        let row = m.live.as_ref().map_or(j, |live| live[j]);
+                                        Some((outer.map_or(row, |rows| rows[row]), row, j, false))
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    live.discard(&mut self.registers);
+                    return Issued {
+                        output: Data::empty(count),
+                        view,
+                        survivors: active,
+                    };
+                }
+                let part = (parts != 0).then_some(n);
                 let (step, stages) = match part {
                     Some(n) => (&op.stages()[n], &[][..]),
                     None => (&op.step, op.stages()),
                 };
                 self.laned += stages.len().max(1);
-                let count_live = active.as_ref().map_or(count, |rows| rows.len());
                 Self::mark(step, count_live, !stages.is_empty());
                 if members.is_some() {
                     Census::domain("list field issue", count_live, 0);
@@ -2744,8 +2815,11 @@ impl<'a> VM<'_, 'a> {
                         if let Some(stage) = item_faults.get_mut(item) {
                             *stage = Some(error.stage);
                         }
-                        m.errors
-                            .item(m.domain.offsets.owner(item), error, !stages.is_empty());
+                        m.errors.item(
+                            m.domain.offsets.owner(item),
+                            error,
+                            (!stages.is_empty()).then_some(&step.plan.choice),
+                        );
                     });
                 }
                 if let Some(probes) = &mut probes {
@@ -2800,15 +2874,33 @@ impl<'a> VM<'_, 'a> {
                     Census::domain("register failure rows", len, 0);
                     if let Some(m) = &mut members {
                         let rows = m.live.get_or_insert_with(|| (0..m.errors.len()).collect());
+                        let mut reached = 0;
                         rows.retain(|&row| {
                             if let Some(error) = m.errors.get_mut(row) {
+                                if !stages.is_empty() {
+                                    reached =
+                                        reached.max(step.plan.choice.priority(error.stage).0 + 1);
+                                }
                                 Frame::locate(error, step, stages);
                                 false
                             } else {
                                 true
                             }
                         });
-                        active = Some(rows.iter().flat_map(|&r| m.domain.range(r)).collect());
+                        let items: Rc<[usize]> =
+                            rows.iter().flat_map(|&r| m.domain.range(r)).collect();
+                        // A fused issue can lose its last nonempty owner before
+                        // its final stage. The suffix is visible only to the
+                        // empty owners. Probes already visited those sources.
+                        if items.is_empty() && reached < stages.len() {
+                            self.laned -= stages.len() - reached;
+                            if !rows.is_empty() {
+                                for _ in &stages[reached..] {
+                                    Census::domain("empty member source", rows.len(), 0);
+                                }
+                            }
+                        }
+                        active = Some(items);
                         continue;
                     }
                     let caller = code.child(i).map(|(_, caller)| caller);
@@ -3242,6 +3334,11 @@ impl<'a> VM<'_, 'a> {
     }
 
     fn mark(step: &LinkedStep, rows: usize, fused: bool) {
+        if cfg!(test) || Census::on() {
+            if let plan::ChoiceDelivery::Fused(sites) = &step.plan.choice {
+                Census::domain("fused choice sites", rows * sites.len(), 0);
+            }
+        }
         if Census::on() {
             let operation = match &step.action.op {
                 Op::Compute(_) if fused => "vm Fused",
@@ -4410,6 +4507,7 @@ impl<'a> VM<'_, 'a> {
             n,
         );
         let mut returned = View::default();
+        let mut collected = None;
         let mut item_faults = Vec::new();
         let mut observations = Vec::new();
         let mut compact_payload = Payload::None;
@@ -4420,16 +4518,12 @@ impl<'a> VM<'_, 'a> {
         let simple_call =
             transition && selection.domain.is_none() && matches!(step.action.op, Op::Call(_));
         // An intact anonymous list already supplies all item ordinals.
-        // Preserve the general payload for singleton, mixed patch and
-        // member observations and for any fault inside the item wave.
+        // Preserve the general payload for singleton and member
+        // observations and for any fault inside the item wave.
         let simple_items = transition
             && matches!(
                 selection.mapping.items,
-                Items::Collect(_)
-                    | Items::Patch {
-                        classify: false,
-                        ..
-                    }
+                Items::Collect(_) | Items::Patch { .. }
             )
             && step.action.map.as_ref().is_some_and(|map| !map.singleton);
         let mut branches = None;
@@ -4518,7 +4612,7 @@ impl<'a> VM<'_, 'a> {
                     *failures = self.errors.acquire(n);
                 }
                 run.failures
-                    .transfer(|row, fault| failures.item(selection.owner(row), fault, false));
+                    .transfer(|row, fault| failures.item(selection.owner(row), fault, None));
                 self.errors.release(run.failures);
             } else {
                 *failures = run.failures;
@@ -4697,7 +4791,19 @@ impl<'a> VM<'_, 'a> {
                 let compact_trace = intact
                     && matches!(step.action.op, Op::Call(_))
                     && frame.depth.saturating_add(1) < self.options.max_depth;
-                let compact_results = intact && matches!(step.action.op, Op::Compute(_));
+                let compact_results = intact
+                    && match &step.action.op {
+                        Op::Compute(_) => true,
+                        // Conditional writers and named receivers consume
+                        // detailed picks. A graph observes just the winner.
+                        Op::Lookup(table) => {
+                            table.single_hit()
+                                && !self.options.enhanced
+                                && matches!(selected, Picks::None)
+                                && !failures.any()
+                        }
+                        _ => false,
+                    };
                 let mut facts = if observe {
                     observation::movement("trace wave facts", wave.len(), 0);
                     if compact_trace || compact_results {
@@ -4723,12 +4829,17 @@ impl<'a> VM<'_, 'a> {
                     }
                 }
                 {
-                    let data = &compact;
+                    let issue = if stage.is_some() {
+                        data::WaveInput::Staged(&compact)
+                    } else {
+                        data::WaveInput::Last(&mut compact)
+                    };
+                    let data = issue.read();
                     let observations = &mut facts;
                     let item_errors = &mut errors;
                     let n = wave.len();
                     match &step.action.op {
-                        Op::Copy => result = data.clone(),
+                        Op::Copy => result = issue.into_data(),
                         Op::Compute(_) | Op::Lookup(_) | Op::Choose(_) | Op::Assert(_) => {
                             let mut kernel = Kernel::new(
                                 &loc,
@@ -4738,25 +4849,42 @@ impl<'a> VM<'_, 'a> {
                                 self.options.enhanced,
                             );
                             kernel.bind(step, data, &mut self.registers);
+                            let mapped = if compact_results
+                                && view.present()
+                                && matches!(step.plan.view, ResultView::Collected)
+                            {
+                                selection
+                                    .domain
+                                    .as_ref()
+                                    .map(|d| (d.offsets.as_ref(), &mut collected))
+                            } else {
+                                None
+                            };
                             let (answer, routes) = kernel.apply(
                                 step,
-                                data,
+                                issue,
                                 observations,
                                 selected,
                                 &mut compact_payload,
+                                mapped,
                             );
                             kernel.release(&mut self.registers);
                             if compact_results && !direct && item_errors.any() {
                                 // Preserve the skipped flag of the actual item.
                                 // A parent failure alone cannot identify it.
-                                let Payload::Results(columns) =
-                                    std::mem::take(&mut compact_payload)
-                                else {
-                                    unreachable!("observed item results")
-                                };
                                 *observations = events::blanks(n);
-                                for (row, fact) in observations.iter_mut().enumerate() {
-                                    fact.values = observation::Results::at(&columns, row);
+                                match (std::mem::take(&mut compact_payload), &step.action.op) {
+                                    (Payload::Results(columns), _) => {
+                                        for (row, fact) in observations.iter_mut().enumerate() {
+                                            fact.values = observation::Results::at(&columns, row);
+                                        }
+                                    }
+                                    (Payload::Table { hits, .. }, Op::Lookup(table)) => {
+                                        for (fact, hit) in observations.iter_mut().zip(hits) {
+                                            table.restore_hit(fact, hit);
+                                        }
+                                    }
+                                    _ => unreachable!("observed item results"),
                                 }
                             }
                             if let Some(hits) = routes {
@@ -4830,11 +4958,7 @@ impl<'a> VM<'_, 'a> {
                                     item_errors.record(row, || Failure::new(0, Reason::Depth));
                                 }
                             } else {
-                                let mut argument = if stage.is_some() {
-                                    compact.clone()
-                                } else {
-                                    std::mem::replace(&mut compact, Data::empty(n))
-                                };
+                                let mut argument = issue.into_data();
                                 let dates = step.dates.bind(frame.normalized);
                                 // A conversion can allocate a new receiver. Only
                                 // handles already in the selected argument are
@@ -5051,7 +5175,11 @@ impl<'a> VM<'_, 'a> {
                             }
                             item_faults[row] = Some(error.stage);
                         }
-                        failures.item(selection.owner(row), error, !stages.is_empty());
+                        failures.item(
+                            selection.owner(row),
+                            error,
+                            (!stages.is_empty()).then_some(&step.plan.choice),
+                        );
                     });
                     self.errors.release(errors);
                 }
@@ -5111,41 +5239,45 @@ impl<'a> VM<'_, 'a> {
             None
         };
 
-        // V1 needs to distinguish object-only loops from mixed loops.
-        // Keep this one bit from the opened item layout instead of loading
-        // every list in the tile when the first trace is requested.
+        // V1 distinguishes object-only lists from lists with any scalar
+        // or null. Classify the opened domain before applying the patch.
         let classify =
             observe && matches!(selection.mapping.items, Items::Patch { classify: true, .. });
-        let receiver = selection
-            .domain
-            .as_ref()
-            .filter(|_| classify)
-            .and_then(|d| d.items.root());
         if let Some(domain) = selection
             .domain
             .as_ref()
-            .filter(|_| !observations.is_empty())
+            .filter(|_| classify || !observations.is_empty())
         {
-            let named = matches!(selection.mapping.items, Items::Named(..));
-            let mut blocked = false;
-            for (i, ((owner, ordinal), f)) in
-                domain.offsets.pairs().zip(&mut observations).enumerate()
-            {
-                f.ordinal = Some(ordinal);
-                f.singleton = domain.singleton(owner);
-                if classify {
-                    f.record_item = !domain
-                        .items
-                        .nulls
-                        .as_ref()
-                        .is_some_and(|bits| crate::compiled::leaf::Bits::get(bits, i))
-                        && receiver.is_none_or(|root| {
-                            root.read().shape(i) == crate::compiled::leaf::Shape::Object
-                        });
-                }
-                if named {
-                    blocked = f.skipped || ordinal != 0 && blocked;
-                    f.skipped = blocked;
+            let receiver = classify.then(|| domain.items.root()).flatten();
+            let record = |i| {
+                !domain
+                    .items
+                    .nulls
+                    .as_ref()
+                    .is_some_and(|bits| crate::compiled::leaf::Bits::get(bits, i))
+                    && receiver.is_none_or(|root| {
+                        root.read().shape(i) == crate::compiled::leaf::Shape::Object
+                    })
+            };
+            if classify && observations.is_empty() {
+                let inspect = receiver.is_some() || domain.items.nulls.is_some();
+                compact_payload =
+                    compact_payload.classify(&domain.offsets, inspect.then_some(record));
+            } else {
+                let named = matches!(selection.mapping.items, Items::Named(..));
+                let mut blocked = false;
+                for (i, ((owner, ordinal), f)) in
+                    domain.offsets.pairs().zip(&mut observations).enumerate()
+                {
+                    f.ordinal = Some(ordinal);
+                    f.singleton = domain.singleton(owner);
+                    if classify {
+                        f.record_item = record(i);
+                    }
+                    if named {
+                        blocked = f.skipped || ordinal != 0 && blocked;
+                        f.skipped = blocked;
+                    }
                 }
             }
         }
@@ -5182,6 +5314,7 @@ impl<'a> VM<'_, 'a> {
                 frame.scope(),
                 view,
                 returned,
+                collected.map(|field| (field, &compact_payload)),
                 self.host,
                 self.runner.active_packed_owner(),
                 &opened,

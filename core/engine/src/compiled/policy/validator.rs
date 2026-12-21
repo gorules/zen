@@ -927,7 +927,10 @@ impl Sureness<'_> {
         }
     }
 
-    fn loose(&self, target: &str, value: &Variable) -> bool {
+    // Successful validation also reports whether every stored member
+    // is scalar. The nesting walk includes undeclared keys and counts
+    // even an empty nested array or object as another level.
+    fn loose(&self, target: &str, value: &Variable) -> Option<bool> {
         const SHALLOW: usize = MAX_RECURSION_DEPTH / 2;
         fn nesting(value: &Variable, depth: usize) -> usize {
             if depth > SHALLOW {
@@ -949,12 +952,26 @@ impl Sureness<'_> {
                 _ => depth,
             }
         }
+        let depth = match value {
+            Variable::Null => return Some(true),
+            Variable::Object(_) => nesting(value, 0),
+            _ => return None,
+        };
+        (depth <= SHALLOW && self.entity_fits(target, value, 0)?).then_some(depth == 1)
+    }
+
+    fn pool(&self, target: &str, value: &Variable) -> Option<bool> {
         match value {
-            Variable::Null => return true,
-            Variable::Object(_) if nesting(value, 0) <= SHALLOW => {}
-            _ => return false,
+            Variable::Null => Some(true),
+            Variable::Array(items) => {
+                let mut flat = true;
+                for item in items.borrow().iter() {
+                    flat &= self.loose(target, item)?;
+                }
+                Some(flat)
+            }
+            _ => None,
         }
-        self.entity_fits(target, value, 0).unwrap_or(false)
     }
 
     fn merged(into: &mut Option<Vec<bool>>, found: Option<Vec<bool>>) {
@@ -998,18 +1015,16 @@ impl Sureness<'_> {
             Check::Row => false,
             Check::Linked => true,
             Check::Pool(target) => match column.values {
-                Values::Any(values) => match values.get(row) {
-                    None | Some(Variable::Null) => true,
-                    Some(Variable::Array(items)) => {
-                        items.borrow().iter().all(|item| self.loose(target, item))
-                    }
-                    _ => false,
-                },
+                Values::Any(values) => values
+                    .get(row)
+                    .is_none_or(|v| self.pool(target, v).is_some()),
                 _ => column.null(row),
             },
             Check::Scalar(kind) => self.scalar(kind, &column, row),
             Check::Object(target) => match column.values {
-                Values::Any(values) => values.get(row).is_none_or(|v| self.loose(target, v)),
+                Values::Any(values) => values
+                    .get(row)
+                    .is_none_or(|v| self.loose(target, v).is_some()),
                 _ => column.null(row),
             },
             Check::Array(prop) => match column.values {
@@ -1131,6 +1146,19 @@ enum Check {
 pub(super) struct SchemaChecks {
     direct: Vec<(ColumnSlot, Key, Check)>,
     repeated: Vec<Box<[(ColumnSlot, Option<Check>)]>>,
+}
+
+// Borrowed only between admission and reference selection. Layouts
+// cannot retain this evidence across invocations or across edits.
+#[derive(Default)]
+pub(super) struct FlatPools<'a>(smallvec::SmallVec<[&'a [Variable]; 2]>);
+
+impl FlatPools<'_> {
+    pub(super) fn covers(&self, column: Column<'_>) -> bool {
+        column.validity.is_none()
+            && matches!(column.values, Values::Any(cells)
+                if self.0.iter().any(|&checked| std::ptr::eq(checked, cells)))
+    }
 }
 
 impl InputSchema {
@@ -1299,13 +1327,14 @@ impl InputSchema {
         checks
     }
 
-    pub(super) fn admit(
+    pub(super) fn admit<'a>(
         &self,
         checks: &SchemaChecks,
-        columns: &Columns<'_>,
+        columns: &Columns<'a>,
         timezone: zen_expression::context::Timezone,
         sure: &mut [bool],
-    ) {
+    ) -> FlatPools<'a> {
+        let mut pools = FlatPools::default();
         let sureness = Sureness {
             schema: self,
             timezone,
@@ -1313,14 +1342,36 @@ impl InputSchema {
         };
         for (slot, path, check) in &checks.direct {
             let column = slot.read(columns);
-            let Some(bad) = sureness.doubts(check, column, columns.rows) else {
-                continue;
-            };
             let mut dropped = 0;
-            for (keep, bad) in sure.iter_mut().zip(bad) {
-                if *keep && bad {
-                    *keep = false;
-                    dropped += 1;
+            match (check, column.values) {
+                (Check::Pool(target), Values::Any(values))
+                    if column.validity.is_none() && values.len() == sure.len() =>
+                {
+                    let mut flat = true;
+                    for (value, keep) in values.iter().zip(sure.iter_mut()) {
+                        match sureness.pool(target, value) {
+                            Some(plain) => flat &= plain,
+                            None => {
+                                flat = false;
+                                dropped += usize::from(*keep);
+                                *keep = false;
+                            }
+                        }
+                    }
+                    if flat {
+                        pools.0.push(values);
+                    }
+                }
+                _ => {
+                    let Some(bad) = sureness.doubts(check, column, columns.rows) else {
+                        continue;
+                    };
+                    for (keep, bad) in sure.iter_mut().zip(bad) {
+                        if *keep && bad {
+                            *keep = false;
+                            dropped += 1;
+                        }
+                    }
                 }
             }
             if dropped > 0 && Census::on() {
@@ -1352,6 +1403,7 @@ impl InputSchema {
                 }
             }
         }
+        pools
     }
 }
 

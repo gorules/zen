@@ -1,6 +1,7 @@
 //! Link a function table before execution. Expressions, maps and receivers
 //! use the same dependency and lifetime analysis regardless of origin.
 use super::effects::Effects;
+use super::observation::RequestSharing;
 use super::*;
 use zen_expression::lane::{Region, Wire};
 use zen_types::path::DotPath;
@@ -32,11 +33,12 @@ impl LinkedStep {
         callee: Option<&Effects>,
     ) -> Self {
         let proof = proof::Operation::derive(&logical, &mut access, callee);
+        let plan = plan::Execution::link(&logical, &access, &proof);
         Self {
-            plan: plan::Execution::link(&logical, &access, &proof),
+            inputs: registers::Layout::link(&logical.action, &plan.choice),
+            plan,
             proof,
             memo: plan::Memo::Once,
-            inputs: registers::Layout::link(&logical.action),
             action: logical.action,
             observation: logical.observation,
             probes: Default::default(),
@@ -50,11 +52,57 @@ impl LinkedStep {
         }
     }
 
-    fn composable(&self) -> Option<&Compute> {
-        match &self.action.op {
-            Op::Compute(c) if self.fork.is_none() && self.proof.fusion() => Some(c),
-            _ => None,
+    fn composable(&self) -> bool {
+        self.fork.is_none() && self.proof.fusion()
+    }
+}
+
+impl Choice {
+    fn predicates(&self) -> Option<Vec<Option<LaneProgram>>> {
+        self.tests
+            .iter()
+            .map(|test| match test {
+                Test::Expr(p) => Some(Some(p.lane().clone())),
+                Test::Always => Some(None),
+                Test::Invalid(_) => None,
+            })
+            .collect()
+    }
+
+    // A switch retains its outgoing masks. Only the predicate work is
+    // fused. First-hit selectors stop at the winner, collect tests have
+    // independent fault masks so a rejected predicate cannot hide another.
+    pub(super) fn routing(&self) -> Option<Box<Expression>> {
+        if !self.suppress
+            || self.output.is_some()
+            || !self.values.is_empty()
+            || self
+                .tests
+                .iter()
+                .any(|t| matches!(t, Test::Expr(p) if p.root()))
+        {
+            return None;
         }
+        let tests = self.predicates()?;
+        let effective = tests.iter().take_while(|t| !self.first || t.is_some());
+        if effective.flatten().count() < 2 {
+            return None;
+        }
+        let program = if self.first {
+            Region::selector(&tests)?
+        } else {
+            let mut region = Region::default();
+            for test in tests {
+                match test {
+                    Some(test) => region.embed("", &test, 0, Vec::new()),
+                    None => region.push(zen_expression::lane::Term::text("true"), Vec::new()),
+                };
+            }
+            region.predicates().ok()?
+        };
+        let expr = Expression::from(program);
+        expr.columns()?;
+        Some(Box::new(expr))
     }
 }
 
@@ -95,7 +143,28 @@ impl Program {
         if calls {
             registers::Inline::link(&mut functions);
         }
-        Self { functions }
+        let request_sharing = match functions.get(Id::ROOT.0) {
+            Some(root) if root.carry_trace && root.receivers.is_empty() => {
+                // The mapping proof excludes host effects, history,
+                // mutations and competing writes. For a child, also
+                // require a single list at a fresh top-level destination.
+                // If that name exists, the edit pricer needs independent
+                // request and input handles even for an empty array.
+                match root.mapped_root {
+                    Some(_) if !root.effects.calls => RequestSharing::AllowDetached,
+                    Some(mapped) if mapped.nested_list => {
+                        let target = &root.code[mapped.pc()].step.action.publish.path;
+                        RequestSharing::MappedOutput(target.clone().expect("linked list field"))
+                    }
+                    _ => RequestSharing::PackedOnly,
+                }
+            }
+            _ => RequestSharing::Separate,
+        };
+        Self {
+            functions,
+            request_sharing,
+        }
     }
 }
 
@@ -120,12 +189,14 @@ impl Function {
         let mut observed_loop = false;
         let mut plain_sites = true;
         for step in &mut body.steps {
-            // Anonymous expression loops have no register entry to carry
-            // their input across a pass, the mapping and its consumers.
-            // Reuse the ordinary graph view under the same immutable
-            // activation proof. Named stores still sample live receivers.
+            // Anonymous expression loops and table patches can carry
+            // their immutable input across mapping and publication.
+            // Replacing tables project only the new output. Named stores
+            // still sample live receivers.
             let mapped = step.observation.full()
-                && matches!(step.action.op, Op::Compute(_))
+                && (matches!(step.action.op, Op::Compute(_))
+                    || matches!(step.action.op, Op::Lookup(_))
+                        && step.action.publish.mode == Write::Patch)
                 && step
                     .action
                     .map
@@ -168,7 +239,7 @@ impl Function {
             }
             // A single calculation has no later cell which could observe
             // a preceding write through the synthetic owner on dynamic rows.
-            if step.proof.member.is_some() && step.composable().is_some() {
+            if step.proof.member.is_some() && step.composable() {
                 step.action.map.as_mut().unwrap().owner = None;
             } else if step.access.owner_store {
                 // A replacement may alias the original parent, even via
@@ -196,10 +267,10 @@ impl Function {
         while let Some(step) = remaining.as_slice().first() {
             let window = remaining.as_slice();
             let mut end = 1;
-            if !history && step.composable().is_some() {
+            if !history && step.composable() {
                 while let Some(next) = window.get(end) {
                     let prev = &window[end - 1];
-                    if next.composable().is_none()
+                    if !next.composable()
                         || next.action.src.direct() != Some(prev.action.dst)
                         || next.action.map != step.action.map
                         || next.action.gate != step.action.gate
@@ -207,13 +278,20 @@ impl Function {
                         || (prev.action.dst != next.action.dst
                             && last[prev.action.dst.0] > start + end)
                         || next.action.context != step.action.context
+                        || window[..end].iter().any(|old| {
+                            DotPath::overlaps(
+                                &old.action.op.columns_written()[0],
+                                &next.action.op.columns_written()[0],
+                            )
+                        })
                     {
                         break;
                     }
                     end += 1;
                 }
             }
-            if end > 1 {
+            // Selection and publication alone can share one Lane issue.
+            if end > 1 || !history && step.composable() && matches!(step.action.op, Op::Choose(_)) {
                 if let Some(mut merged) = Self::fuse(&window[..end]) {
                     let guard = plan::Forward::link(&merged);
                     if guard == plan::Forward::Patch {
@@ -364,12 +442,12 @@ impl Function {
     fn fuse(steps: &[LinkedStep]) -> Option<LinkedStep> {
         let mut region = Region::default();
         let mut outputs = Vec::<Key>::new();
+        let mut choices = Vec::new();
+        let mut first_site = steps.len();
         for step in steps {
-            let c = step.composable()?;
-            let key = &c.outputs[0];
-            if outputs.iter().any(|old| DotPath::overlaps(old, key)) {
-                return None;
-            }
+            let key = &step.action.op.columns_written()[0];
+            let mut reads = smallvec::SmallVec::<[&str; 4]>::new();
+            step.action.op.expressions(|p, _| reads.extend(p.reads()));
             // A patch merges existing objects. Forwarding its raw value
             // would bypass publication. The runtime also checks the input
             // shape before forwarding into a previously absent field.
@@ -390,15 +468,16 @@ impl Function {
                 };
                 if step.proof.member.is_none()
                     || !DotPath::under(key, name)
-                    || c.program
-                        .reads()
+                    || reads
+                        .iter()
+                        .copied()
                         .any(|input| !DotPath::under(input, name) && !sibling(input))
                 {
                     return None;
                 }
                 if let Some((owner, _)) = &map.owner {
                     if DotPath::within(DotPath::tail(key, name)?, owner)
-                        || c.program.reads().any(|input| {
+                        || reads.iter().copied().any(|input| {
                             DotPath::tail(input, name)
                                 .is_some_and(|tail| DotPath::within(tail, owner))
                         })
@@ -416,7 +495,7 @@ impl Function {
                 return None;
             }
             let mut inputs = Vec::new();
-            for input in c.program.reads() {
+            for input in reads {
                 let link = if let Some(i) = outputs.iter().position(|k| &**k == input) {
                     Wire::Stage(i)
                 } else {
@@ -427,7 +506,26 @@ impl Function {
                 };
                 inputs.push((Arc::from(input), link));
             }
-            region.embed("", c.program.lane(), 0, inputs);
+            match &step.action.op {
+                Op::Compute(c) => {
+                    region.embed("", c.program.lane(), 0, inputs);
+                }
+                Op::Choose(c) => {
+                    let tests = c.predicates()?;
+                    let values: Vec<_> = c
+                        .values
+                        .iter()
+                        .map(|v| v.as_ref().map(|p| p.lane().clone()))
+                        .collect();
+                    region.choice_bound("", first_site, &tests, &values, inputs)?;
+                    choices.push(plan::MatchSite {
+                        first: first_site,
+                        stage: outputs.len(),
+                    });
+                    first_site = first_site.checked_add(tests.len().checked_mul(2)?)?;
+                }
+                _ => unreachable!("composable writer"),
+            }
             outputs.push(key.clone());
         }
         let first = &steps[0];
@@ -457,6 +555,9 @@ impl Function {
             }
         }
         let mut step = LinkedStep::new(fused, access, None);
+        if !choices.is_empty() {
+            step.plan.choice = plan::ChoiceDelivery::Fused(choices.into());
+        }
         // Validate the generated code as well as the constituent programs.
         // Observation requirements were checked for every retained source.
         if step.action.map.is_some() && step.proof.member.is_none() {

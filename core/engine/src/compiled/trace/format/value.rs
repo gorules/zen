@@ -410,14 +410,20 @@ pub fn js_f64(f: f64) -> String {
 }
 
 pub fn js_num_len(d: &Decimal) -> usize {
+    plain_num_len(d).unwrap_or_else(|| js_num(d).len())
+}
+
+// The non-fallback lengths also apply to write_num. The JS fallback
+// may round a high-precision decimal.
+pub fn plain_num_len(d: &Decimal) -> Option<usize> {
     if d.is_zero() {
-        return 1;
+        return Some(1);
     }
     if d.scale() == 0 {
         let m = d.mantissa();
         let a = m.unsigned_abs();
         if a < 1_000_000_000_000_000_000_000 {
-            return (a.ilog10() + 1) as usize + (m < 0) as usize;
+            return Some((a.ilog10() + 1) as usize + (m < 0) as usize);
         }
     }
     if let Some((neg, m, scale)) = plain_parts(d) {
@@ -430,9 +436,9 @@ pub fn js_num_len(d: &Decimal) -> usize {
         } else {
             scale + 2
         };
-        return body + neg as usize;
+        return Some(body + neg as usize);
     }
-    js_num(d).len()
+    None
 }
 
 pub fn js_str_quoted_len(s: &str) -> usize {

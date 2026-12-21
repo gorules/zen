@@ -1,10 +1,11 @@
 //! Ordered lookup over a selected domain. Each present cell is one Lane site.
 //! The producer supplies column positions and fault sites and keeps source
 //! rule IDs and column names in its own observation metadata.
-use super::data::IndependentFields;
+use super::data::{IndependentFields, WaveInput};
+use super::distinct::Distinct;
 use super::expression::ReferenceRead;
 use super::faults::{Capture, Rejections};
-use super::kernel::{Active, Evaluation, PathProbe};
+use super::kernel::{Active, Evaluation, Hits, PathProbe};
 use super::scratch::Outs;
 use super::{observation, Census, Condition, Data, Expression, Kernel, Key, Need};
 use crate::compiled::leaf::{Array, Bits, ColumnBuilder, Leaf, Records};
@@ -129,6 +130,19 @@ pub(crate) struct Rule {
     pub values: Vec<Option<Cell>>,
 }
 
+impl Rule {
+    fn constants(&self) -> impl Iterator<Item = Option<&Const>> {
+        self.values
+            .iter()
+            .flatten()
+            .map(|cell| cell.program.as_ref().and_then(|p| p.lane().cell_constant()))
+    }
+
+    fn constant_record(&self) -> bool {
+        self.constants().all(|value| value.is_some())
+    }
+}
+
 // The live binding belongs to a row, not a test. A failed comparison
 // replaces it, but an absent cell or a failed header leaves it untouched.
 // Ordered value cells are in a new environment, after conditional writers.
@@ -138,21 +152,21 @@ struct HeaderSlot(usize);
 #[derive(Clone, Copy)]
 enum HeaderRead {
     Expression,
-    Path,
+    Path { masked: bool },
 }
 
 impl HeaderRead {
-    fn link(field: &Option<Cell>) -> Self {
+    fn link(field: &Option<Cell>, masked: bool) -> Self {
         match field.as_ref().and_then(|c| c.program.as_ref()) {
             Some(p) if p.reference() == ReferenceRead::Independent && p.path().is_some() => {
-                Self::Path
+                Self::Path { masked }
             }
             _ => Self::Expression,
         }
     }
 
     fn probe<'d, 'a>(self, field: &'d Cell, input: &'d Data<'a>) -> Option<PathProbe<'d, 'a>> {
-        if !matches!(self, Self::Path) {
+        if !matches!(self, Self::Path { .. }) {
             return None;
         }
         PathProbe::new(field.program.as_ref()?, input)
@@ -160,17 +174,32 @@ impl HeaderRead {
 
     // Layout positions are guarded by the exact field order. Storage and
     // dictionary kinds may change on each invocation of that layout.
-    fn borrow<'a>(probe: &PathProbe<'_, 'a>) -> Option<Leaf<'a>> {
+    fn borrow<'a>(self, probe: &PathProbe<'_, 'a>) -> Option<Leaf<'a>> {
         use zen_expression::lane::Values;
+        let Self::Path { masked } = self else {
+            return None;
+        };
         let value = probe.field()?;
-        let mut column = match value {
-            Leaf::Typed(array) => array.column(),
-            Leaf::Joined(join) => join.array().column(),
+        // Return the original leaf so Lane retains its validity and mask.
+        let storage = match value {
+            Leaf::Masked(view) if masked => view.parts().0,
+            _ => value,
+        };
+        let mut column = match storage {
+            Leaf::Any(_) | Leaf::Typed(_) => storage.native_storage()?,
+            // The join already proved the kind. Keep its destination lazy.
+            Leaf::Joined(_) => return storage.known_scalar().then(|| value.clone()),
             Leaf::Input(input) => input.column,
             _ => return None,
         };
         while let Values::Dict { values, .. } = column.values {
             column = values.column();
+        }
+        if matches!(column.values, Values::Any(_)) {
+            // Borrowing completes the entire header, even on a sparse first
+            // read. Never infer the other rows from a sample or scan them.
+            return (storage.singleton_scalar() && (masked || value.present_at(0)))
+                .then(|| value.clone());
         }
         matches!(
             column.values,
@@ -220,16 +249,30 @@ struct RulePlan {
 
 struct Analysis {
     plans: Box<[RulePlan]>,
+    reachable: usize,
     indexable: bool,
     observes: bool,
+    borrow_masks: bool,
 }
 
+const WIDE_TABLE: usize = 8;
+
 impl Analysis {
-    fn derive(mode: Mode, inputs: &[Option<Cell>], slots: &[HeaderSlot], rules: &[Rule]) -> Self {
+    fn derive(
+        mode: Mode,
+        repeated: bool,
+        inputs: &[Option<Cell>],
+        slots: &[HeaderSlot],
+        rules: &[Rule],
+    ) -> Self {
         let mut observes = false;
-        let mut indexable = rules.len() >= 8 && inputs.iter().flatten().all(Cell::indexable);
+        let mut borrow_masks = true;
+        let wide = rules.len() >= WIDE_TABLE;
+        let short_first = mode == Mode::First && !repeated && inputs.len() == 1 && rules.len() > 1;
+        let mut indexable = (wide || short_first) && inputs.iter().flatten().all(Cell::indexable);
         let mut plans = Vec::with_capacity(rules.len());
-        for rule in rules.iter().rev() {
+        let mut reachable = rules.len();
+        for (i, rule) in rules.iter().enumerate().rev() {
             indexable &= rule
                 .tests
                 .iter()
@@ -244,6 +287,16 @@ impl Analysis {
                 let Some(test) = rule.tests.get(col).and_then(Option::as_ref) else {
                     continue;
                 };
+                // A scoped binding can observe presence. Evaluating a missing
+                // path creates a present null, unlike a missing source slot.
+                if input.is_some()
+                    && test
+                        .program
+                        .as_ref()
+                        .is_some_and(|p| p.reference() == ReferenceRead::Scope)
+                {
+                    borrow_masks = false;
+                }
                 // A unary test gets its own fresh value. Only the header
                 // expression itself can inspect a binding from an earlier
                 // cell. Do not kill liveness across a conditional bind.
@@ -257,6 +310,11 @@ impl Analysis {
                 });
                 observes |= previous;
             }
+            // An unconditional, infallible first hit ends ordinary selection.
+            // Keep every linked site for enhanced diagnostics.
+            if !wide && short_first && tests[0].is_none() && rule.constant_record() {
+                reachable = i + 1;
+            }
             plans.push(RulePlan {
                 tests: tests.into_boxed_slice(),
                 previous,
@@ -267,8 +325,10 @@ impl Analysis {
         plans.reverse();
         Self {
             plans: plans.into_boxed_slice(),
-            indexable,
+            reachable,
+            indexable: indexable && (wide || !observes),
             observes,
+            borrow_masks: borrow_masks && !observes,
         }
     }
 }
@@ -280,23 +340,237 @@ enum Finish {
     Scalars(usize),
 }
 
+#[derive(Clone, Copy)]
+enum Destination {
+    Scalar(usize),
+    List(usize),
+}
+
+#[derive(Clone, Copy)]
+struct OutputSlot {
+    // Consumption belongs to a source declaration, even if two declarations
+    // write the same path. A shared collector ID can disable consumption.
+    once: Option<usize>,
+    destination: Option<Destination>,
+}
+
+#[derive(Clone, Default)]
+struct Destinations {
+    columns: Box<[OutputSlot]>,
+    // Source ordinals of the first declarations, in publication order.
+    defaults: Box<[usize]>,
+    lists: Box<[usize]>,
+}
+
+impl Destinations {
+    fn link(mode: Mode, outputs: &[(Key, bool)], repeated: bool) -> (Self, Finish) {
+        if mode == Mode::Collect {
+            return (Self::default(), Finish::All);
+        }
+        if mode == Mode::First && !repeated {
+            return (Self::default(), Finish::First);
+        }
+        let mut defaults = Vec::new();
+        let mut lists = Vec::new();
+        let mut positions = ahash::HashMap::default();
+        let mut scalars = 0;
+        let mut columns = Vec::with_capacity(outputs.len());
+        for (col, field) in outputs.iter().enumerate() {
+            let (key, repeat) = field;
+            let once = (mode == Mode::Ordered && !repeat).then_some(scalars);
+            if once.is_some() && !key.is_empty() {
+                scalars += 1;
+            }
+            let destination = if key.is_empty() {
+                None
+            } else if mode == Mode::Ordered {
+                Some(*positions.entry(field).or_insert_with(|| {
+                    if *repeat {
+                        lists.push(col);
+                        Destination::List(lists.len() - 1)
+                    } else {
+                        defaults.push(col);
+                        Destination::Scalar(defaults.len() - 1)
+                    }
+                }))
+            } else if *repeat {
+                // First-hit records publish each repeated declaration separately.
+                lists.push(col);
+                Some(Destination::List(lists.len() - 1))
+            } else {
+                None
+            };
+            columns.push(OutputSlot { once, destination });
+        }
+        let finish = if repeated {
+            Finish::All
+        } else if scalars != 0 {
+            Finish::Scalars(scalars)
+        } else {
+            // A rule can match even with no declared scalar outputs.
+            Finish::First
+        };
+        let destinations = Self {
+            columns: columns.into(),
+            defaults: defaults.into(),
+            lists: lists.into(),
+        };
+        (destinations, finish)
+    }
+
+    fn collectors<'a>(&self, rows: usize) -> smallvec::SmallVec<[List<'a>; 1]> {
+        self.lists
+            .iter()
+            .map(|_| List {
+                rows,
+                parts: Vec::new(),
+                parents: Vec::new(),
+            })
+            .collect()
+    }
+}
+
+// Unselected slots need no row storage. Assign each active column a slice
+// in one flat buffer, even if only the last of many declarations is used.
+#[derive(Default)]
+struct Masks {
+    ends: smallvec::SmallVec<[usize; 4]>,
+    words: smallvec::SmallVec<[u64; 4]>,
+}
+
+impl Masks {
+    fn column(&mut self, slot: usize, rows: usize) -> &mut [u64] {
+        let width = rows.div_ceil(64);
+        if slot >= self.ends.len() {
+            self.ends.resize(slot + 1, 0);
+        }
+        let end = &mut self.ends[slot];
+        if *end == 0 {
+            *end = self.words.len() + width;
+            self.words.resize(*end, 0);
+        }
+        &mut self.words[*end - width..*end]
+    }
+
+    fn get(&self, slot: usize, rows: usize) -> &[u64] {
+        match self.ends.get(slot).copied() {
+            None | Some(0) => &[],
+            Some(end) => &self.words[end - rows.div_ceil(64)..end],
+        }
+    }
+}
+
+// First-hit records are staged before publication. Only an independent
+// scalar record can be shared without changing receiver identity. The live
+// unary reference is private to this selection and is derived from the same
+// header dependencies. A supplied dollar disables the binding below.
+#[derive(Clone)]
+struct FirstKey {
+    names: Box<[Key]>,
+    slots: super::layout::Site<Option<Box<[usize]>>>,
+}
+
+impl FirstKey {
+    fn link(inputs: &[Option<Cell>], rules: &[Rule]) -> Option<Self> {
+        let mut names = Vec::new();
+        let mut include = |cell: &Cell, output: bool, header: bool| -> Option<()> {
+            let p = cell.program.as_ref()?;
+            if !p.distinct_inputs() || output && !p.scalar() && p.path().is_none() {
+                return None;
+            }
+            for (i, name) in p.reads().enumerate() {
+                if name == "$" {
+                    // Only a unary test can rely on the active header.
+                    if !header
+                        || !matches!(p.lane().kind(), ExpressionKind::Unary)
+                        || !matches!(p.reference(), ReferenceRead::Column(_))
+                    {
+                        return None;
+                    }
+                    continue;
+                }
+                if name.starts_with('$') {
+                    return None;
+                }
+                let key = p.key(i);
+                if !names.contains(key) {
+                    names.push(key.clone());
+                }
+            }
+            Some(())
+        };
+        for input in inputs.iter().flatten() {
+            include(input, false, false)?;
+        }
+        for rule in rules {
+            for (i, test) in rule.tests.iter().enumerate() {
+                if let Some(test) = test {
+                    include(test, false, inputs.get(i).is_some_and(Option::is_some))?;
+                }
+            }
+            for value in rule.values.iter().flatten() {
+                include(value, true, false)?;
+            }
+        }
+        (!names.is_empty()).then(|| Self {
+            names: names.into_boxed_slice(),
+            slots: Default::default(),
+        })
+    }
+
+    fn bind<'a>(&self, data: &Data<'a>) -> Option<(Distinct, Data<'a>)> {
+        if data.root().is_some() || data.nulls.is_some() || data.order.is_some() {
+            return None;
+        }
+        let bound = self.slots.bind_ordered(&data.fields, || {
+            if data.fields.last_slot("$").is_some() {
+                return None;
+            }
+            self.names
+                .iter()
+                .map(|k| match data.resolve(k) {
+                    super::data::Read::Field(i) => Some(i),
+                    _ => None,
+                })
+                .collect()
+        });
+        let slots = bound.as_deref()?;
+        let columns: smallvec::SmallVec<[_; 3]> = slots
+            .iter()
+            .map(|&i| data.fields[i].1.native_storage())
+            .collect::<Option<_>>()?;
+        let groups = Distinct::bind(columns.into_iter(), data.rows, None)?;
+        let projected = Data::from_fields(
+            groups.first.len(),
+            slots
+                .iter()
+                .map(|&i| {
+                    let (name, leaf) = &data.fields[i];
+                    (name.clone(), leaf.borrow_rows(&groups.first))
+                })
+                .collect(),
+        );
+        Some((groups, projected))
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Lookup {
     pub mode: Mode,
     inputs: Vec<Option<Cell>>,
     outputs: Vec<(Key, bool)>,
-    /// Ordered scalar slots stop at their first selected cell unless
-    /// they share a source column ID with a repeated destination.
-    once: Vec<bool>,
+    destinations: Destinations,
     pub rules: Vec<Rule>,
     repeated: bool,
+    distinct: Option<FirstKey>,
     independent: Option<IndependentFields>,
-    first: Vec<usize>,
+    literal_collect: bool,
     finish: Finish,
     cache_slots: Vec<HeaderSlot>,
     reads: Vec<HeaderRead>,
     plans: Arc<[RulePlan]>,
     indexes: Vec<Option<Arc<Index>>>,
+    first_only: bool,
     checkpoints: Arc<[u64]>,
 }
 
@@ -531,6 +805,10 @@ impl Analysis {
             let Some(index) = Index::build(mode, col, rules, self.observes, inputs) else {
                 continue;
             };
+            // For short tables, replace at least two predicate submissions.
+            if rules.len() < WIDE_TABLE && index.captured.iter().filter(|&&hit| hit).count() < 2 {
+                continue;
+            }
             let mut previous: Option<usize> = None;
             for (rule, &captured) in index.captured.iter().enumerate() {
                 if !captured {
@@ -583,22 +861,29 @@ impl Analysis {
 
 // Record identifiers only for consumers that actually use them. Rule
 // counts and ordered value work remain independent of this metadata.
-#[derive(Clone, Copy, Default)]
-pub(super) struct Demand {
-    hits: bool,
-    cells: bool,
+#[derive(Clone, Copy)]
+pub(super) enum Demand {
+    Ids { hits: bool, cells: bool },
+    FirstTrace,
 }
 
 impl Demand {
     pub fn link(needs: &[Need]) -> Self {
-        let mut demand = Self::default();
+        let (mut hits, mut cells) = (false, false);
         for condition in needs.iter().flat_map(|need| &need.any) {
             match condition {
-                Condition::Hit(_) => demand.hits = true,
-                Condition::Cell(..) => demand.cells = true,
+                Condition::Hit(_) => hits = true,
+                Condition::Cell(..) => cells = true,
             }
         }
-        demand
+        Self::Ids { hits, cells }
+    }
+}
+
+#[cfg(test)]
+impl Default for Demand {
+    fn default() -> Self {
+        Self::link(&[])
     }
 }
 
@@ -611,7 +896,7 @@ struct Work {
 /// Staged values prevent effectful outputs from being evaluated again
 /// after a rule has been accepted. A subdomain must select its picks too.
 pub(crate) struct Picks<'a> {
-    pub hits: Vec<Vec<usize>>,
+    pub(super) hits: Hits,
     pub cells: Vec<Vec<(usize, usize)>>,
     pub passes: Vec<Vec<u8>>,
     pub writes: Vec<Vec<(Key, observation::Written)>>,
@@ -643,10 +928,7 @@ impl<'a> Picks<'a> {
             });
         }
         if !self.hits.is_empty() {
-            self.hits = rows
-                .iter()
-                .map(|&i| std::mem::take(&mut self.hits[i]))
-                .collect();
+            self.hits = self.hits.pick(rows);
         }
         if !self.cells.is_empty() {
             self.cells = rows
@@ -749,7 +1031,7 @@ impl<'a> Header<'a> {
         } else {
             None
         };
-        if let Some(value) = probe.as_ref().and_then(HeaderRead::borrow) {
+        if let Some(value) = probe.as_ref().and_then(|probe| read.borrow(probe)) {
             Census::domain("table header borrowed", input.rows, 0);
             self.complete = true;
             self.values = Some(value.clone());
@@ -900,16 +1182,21 @@ impl Lookup {
         } else {
             None
         };
-        let first = if mode == Mode::Ordered {
-            let mut positions = ahash::HashMap::default();
-            outputs
-                .iter()
-                .enumerate()
-                .map(|(i, field)| *positions.entry(field).or_insert(i))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        // A missing cell is fixed for the entire rule. Date constants can
+        // produce Dynamic receivers even though they too can be broadcast.
+        let literal_collect = mode == Mode::Collect
+            && independent.is_some()
+            && !outputs.is_empty()
+            && (1..=12).contains(&rules.len())
+            && rules.iter().all(|rule| {
+                rule.constants().all(|value| {
+                    matches!(
+                        value,
+                        Some(Const::Null | Const::Bool(_) | Const::Number(_) | Const::String(_))
+                    )
+                })
+            });
+        let (destinations, finish) = Destinations::link(mode, &outputs, repeated);
         let cache_slots: Vec<_> = (0..inputs.len())
             .map(|i| {
                 if mode != Mode::Ordered {
@@ -932,38 +1219,46 @@ impl Lookup {
                 HeaderSlot(i)
             })
             .collect();
-        let reads = inputs.iter().map(HeaderRead::link).collect();
-        let mut analysis = Analysis::derive(mode, &inputs, &cache_slots, &rules);
-        let (indexes, checkpoints) = analysis.link(mode, &inputs, &rules);
-        let scalars = outputs
+        let mut analysis = Analysis::derive(mode, repeated, &inputs, &cache_slots, &rules);
+        let reads = inputs
             .iter()
-            .filter(|(key, repeat)| !key.is_empty() && !repeat)
-            .count();
-        let finish = if repeated || mode == Mode::Collect {
-            Finish::All
-        } else if mode == Mode::Ordered && scalars != 0 {
-            Finish::Scalars(scalars)
-        } else {
-            // A rule can match even with no declared scalar outputs.
-            Finish::First
-        };
+            .map(|field| HeaderRead::link(field, analysis.borrow_masks))
+            .collect();
+        let reachable = &rules[..analysis.reachable];
+        let (indexes, checkpoints) = analysis.link(mode, &inputs, reachable);
+        // A fully classified, constant record cannot reject its first match.
+        // Retain later candidates whenever a trial could still fail.
+        let first_only = mode == Mode::First
+            && !repeated
+            && rules.len() < WIDE_TABLE
+            && !indexes.is_empty()
+            && analysis.plans[..reachable.len()]
+                .iter()
+                .all(|plan| plan.classified)
+            && reachable.iter().all(Rule::constant_record);
+        // FirstKey projects all dependencies before the first trial.
+        // A shortened key would also be incomplete for enhanced probes.
+        let distinct =
+            if mode == Mode::First && independent.is_some() && reachable.len() == rules.len() {
+                FirstKey::link(&inputs, &rules)
+            } else {
+                None
+            };
         Self {
             mode,
             finish,
+            distinct,
             inputs,
-            once: if mode == Mode::Ordered {
-                outputs.iter().map(|(_, repeat)| !repeat).collect()
-            } else {
-                Vec::new()
-            },
+            destinations,
             outputs,
             rules,
             repeated,
             independent,
-            first,
+            literal_collect,
             cache_slots,
             reads,
             indexes,
+            first_only,
             checkpoints: checkpoints.into(),
             plans: analysis.plans.into(),
         }
@@ -979,8 +1274,25 @@ impl Lookup {
         &self.outputs
     }
 
+    pub(super) fn single_hit(&self) -> bool {
+        self.mode == Mode::First && !self.repeated
+    }
+
+    // The first-hit trial is atomic. Every declared, nonempty value
+    // of the winning rule was committed, even when its result was null.
+    pub(super) fn restore_hit(&self, fact: &mut super::Facts<'_>, hit: Option<usize>) {
+        let Some(rule) = hit else { return };
+        fact.hits.push(rule);
+        let cells = self.outputs.iter().zip(&self.rules[rule].values);
+        for (col, ((key, _), cell)) in cells.enumerate() {
+            if !key.is_empty() && cell.is_some() {
+                fact.cells.push((rule, col));
+            }
+        }
+    }
+
     pub(crate) fn reassign(&mut self, column: usize) {
-        self.once[column] = false;
+        self.destinations.columns[column].once = None;
     }
 
     fn candidates<'a>(
@@ -995,7 +1307,7 @@ impl Lookup {
         use zen_expression::lane::Values;
         let mut result = Candidates::default();
         if cx.enhanced || self.indexes.is_empty() || active.is_empty() {
-            if self.rules.len() >= 8 && !active.is_empty() {
+            if (self.rules.len() >= WIDE_TABLE || !self.indexes.is_empty()) && !active.is_empty() {
                 let reason = if cx.enhanced {
                     "table diagnostic scan"
                 } else {
@@ -1003,6 +1315,12 @@ impl Lookup {
                 };
                 Census::domain(reason, active.len(), 0);
             }
+            return result;
+        }
+        // Amortize a short table's bitmap and grouping over at least a word
+        // of active rows. Single evaluations keep their lazy header reads.
+        if self.rules.len() < WIDE_TABLE && active.len() < u64::BITS as usize {
+            Census::domain("table short scan", active.len(), 0);
             return result;
         }
         // Reading a plain name on an irregular root may fault. Leave
@@ -1080,8 +1398,21 @@ impl Lookup {
             index
                 .cells
                 .indexed_column(&column, data.rows, &mut bits, cx.context);
-            for words in bits.chunks_exact_mut(index.fallback.len()) {
-                Bits::or(words, &index.fallback);
+            if self.first_only {
+                // A short first-hit index has one column and one word per
+                // row. Include blank rules before choosing the earliest bit.
+                // Visits ignores these words for unindexed rows.
+                debug_assert_eq!(self.indexes.len(), 1);
+                debug_assert_eq!(index.fallback.len(), 1);
+                let fallback = index.fallback[0];
+                for word in &mut bits {
+                    let matches = *word | fallback;
+                    *word = matches & matches.wrapping_neg();
+                }
+            } else {
+                for words in bits.chunks_exact_mut(index.fallback.len()) {
+                    Bits::or(words, &index.fallback);
+                }
             }
             if result.bits.is_empty() {
                 std::mem::swap(&mut result.bits, &mut bits);
@@ -1098,17 +1429,70 @@ impl Lookup {
         data: &Data<'a>,
         demand: Demand,
     ) -> Picks<'a> {
+        if data.rows >= Distinct::MIN_ROWS && !cx.failures.any() {
+            if let Some((groups, projected)) = self.distinct.as_ref().and_then(|key| key.bind(data))
+            {
+                Census::domain("distinct first-hit rows", data.rows, 0);
+                let mut faults = super::faults::Pool::default().acquire(projected.rows);
+                let mut local = Kernel::new(
+                    cx.context,
+                    &mut *cx.runner,
+                    &mut faults,
+                    cx.trace,
+                    cx.enhanced,
+                );
+                let mut picks = self.select_rows(&mut local, &projected, demand);
+                if faults.any() {
+                    for (row, &index) in groups.groups.iter().enumerate() {
+                        if let Some(fault) = &faults[index] {
+                            cx.failures.record(row, || fault.clone());
+                        }
+                    }
+                }
+                // Work lists belong only to ordered tables. Every first-hit
+                // result and every diagnostic returns to caller coordinates.
+                debug_assert!(picks.work.is_empty() && picks.writes.is_empty());
+                picks.hits = match picks.hits {
+                    hits @ Hits::First(_) => hits.pick(&groups.groups),
+                    Hits::Collect(ids) => Hits::Collect(groups.expand(ids)),
+                };
+                picks.cells = groups.expand(picks.cells);
+                picks.passes = groups.expand(picks.passes);
+                picks.staged = picks.staged.map(|data| data.borrow_rows(&groups.groups));
+                return picks;
+            }
+        }
+        self.select_rows(cx, data, demand)
+    }
+
+    fn select_rows<'a>(
+        &self,
+        cx: &mut Kernel<'_, 'a>,
+        data: &Data<'a>,
+        demand: Demand,
+    ) -> Picks<'a> {
         let n = data.rows;
         let strict = self.mode == Mode::Ordered;
         let stride = self.inputs.len().div_ceil(8);
+        let (hits, cells) = match demand {
+            Demand::FirstTrace => {
+                debug_assert!(self.single_hit() && cx.trace && !cx.enhanced);
+                Census::domain("table first-hit slots", n, size_of::<Option<usize>>());
+                (Hits::First(smallvec::smallvec![None; n]), false)
+            }
+            Demand::Ids { hits, cells } => {
+                let ids = if cx.trace || hits {
+                    Census::domain("table rule ids", n, size_of::<Vec<usize>>());
+                    vec![Vec::new(); n]
+                } else {
+                    Vec::new()
+                };
+                (Hits::Collect(ids), cx.trace || cells)
+            }
+        };
         let mut result = Picks {
-            hits: if cx.trace || demand.hits {
-                Census::domain("table rule ids", n, size_of::<Vec<usize>>());
-                vec![Vec::new(); n]
-            } else {
-                Vec::new()
-            },
-            cells: if cx.trace || demand.cells {
+            hits,
+            cells: if cells {
                 Census::domain("table cell ids", n, size_of::<Vec<(usize, usize)>>());
                 vec![Vec::new(); n]
             } else {
@@ -1143,21 +1527,7 @@ impl Lookup {
         // With one scalar, consuming that cell completes the row. Its
         // work can take the hit selection after the rule IDs are saved.
         let single = matches!(self.finish, Finish::Scalars(1));
-        let mut taken: Vec<_> = if strict && !single {
-            self.outputs
-                .iter()
-                .enumerate()
-                .map(|(col, (key, _))| {
-                    if key.is_empty() || !self.once[col] {
-                        Vec::new()
-                    } else {
-                        vec![false; n]
-                    }
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let mut taken = Masks::default();
         let mut counts: smallvec::SmallVec<[usize; 2]> = smallvec::smallvec![0; n];
         let mut references = References::default();
         let mut visits = Visits::plan(&indexes, &active, self.rules.len(), &self.checkpoints);
@@ -1383,20 +1753,27 @@ impl Lookup {
             let fields = if strict {
                 // Build the execution order once, while selecting. There
                 // is no row-wise log to sort back into (rule, column) order.
-                for (col, (path, _)) in self.outputs.iter().enumerate() {
-                    if path.is_empty() || entry.values.get(col).is_none_or(Option::is_none) {
+                for (col, slot) in self.destinations.columns.iter().enumerate() {
+                    if slot.destination.is_none()
+                        || entry.values.get(col).is_none_or(Option::is_none)
+                    {
                         continue;
                     }
                     if single {
                         whole = Some(col);
                         break;
                     }
+                    let used: &mut [u64] = match slot.once {
+                        Some(at) => taken.column(at, n),
+                        None => &mut [],
+                    };
                     let mut rows = Active::new();
                     for &row in &hits {
-                        if let Some(used) = taken[col].get_mut(row) {
-                            if std::mem::replace(used, true) {
+                        if !used.is_empty() {
+                            if Bits::get(used, row) {
                                 continue;
                             }
+                            Bits::on(used, row);
                             counts[row] += 1;
                         }
                         if let Some(cells) = result.cells.get_mut(row) {
@@ -1420,10 +1797,10 @@ impl Lookup {
             };
             let count_hit = !strict
                 || matches!(self.finish, Finish::First)
-                || whole.is_some_and(|col| self.once[col]);
+                || whole.is_some_and(|col| self.destinations.columns[col].once.is_some());
             for &row in &hits {
-                if let Some(hits) = result.hits.get_mut(row) {
-                    hits.push(rule);
+                if !result.hits.is_empty() {
+                    result.hits.push(row, rule);
                 }
                 if let Some(col) = whole {
                     if let Some(cells) = result.cells.get_mut(row) {
@@ -1547,6 +1924,11 @@ impl Lookup {
     fn records<'a>(&self, counts: &[usize], batches: Vec<Batch<'a>>) -> Data<'a> {
         let n = counts.len();
         if self.mode == Mode::Collect {
+            let mut codes = if self.literal_collect && n >= Distinct::MIN_ROWS {
+                CollectCodes::new(n, &batches)
+            } else {
+                None
+            };
             let mut offsets = Vec::with_capacity(n + 1);
             offsets.push(0i32);
             for &count in counts {
@@ -1558,7 +1940,7 @@ impl Lookup {
             // Missing cells do not change the layout of independent
             // destinations. Use one shared hit mapping, even for siblings
             // with a common dotted prefix.
-            for batch in batches {
+            for (index, batch) in batches.into_iter().enumerate() {
                 let count = batch.rows.len();
                 let mut part = Data::empty(count);
                 if self.independent.is_some() {
@@ -1583,6 +1965,9 @@ impl Lookup {
                     .rows
                     .iter()
                     .map(|&row| {
+                        if let Some(codes) = &mut codes {
+                            codes.rows[row] |= 1 << index;
+                        }
                         let dst = cursor[row] as usize;
                         cursor[row] += 1;
                         dst
@@ -1603,8 +1988,10 @@ impl Lookup {
                 flat
             };
             let (fields, order) = flat.collect_fields(self.independent);
-            let records = Records::new(n, offsets, Bits::ones(n), fields, flat.nulls);
-            let list = Leaf::Records(Rc::new(records.with_order(order)));
+            let records = Records::new(n, offsets, Bits::ones(n), fields, flat.nulls)
+                .with_order(order)
+                .with_collect_codes(codes);
+            let list = Leaf::Records(Rc::new(records));
             return Data::one(Arc::from(""), list);
         }
 
@@ -1644,22 +2031,24 @@ impl Lookup {
             return patch;
         }
         let mut patch = Data::empty(n);
-        let mut lists = self.lists(n);
+        let mut lists = self.destinations.collectors(n);
         for batch in batches {
             for (col, rows, leaf) in batch.fields {
                 let rows = rows.as_deref().unwrap_or(&batch.rows);
-                let (key, repeat) = &self.outputs[col];
-                if *repeat {
-                    lists[col].push(rows, leaf);
+                let target = self
+                    .destinations
+                    .columns
+                    .get(col)
+                    .and_then(|s| s.destination);
+                if let Some(Destination::List(slot)) = target {
+                    lists[slot].push(rows, leaf);
                 } else {
-                    assign(&mut patch, key, rows, leaf);
+                    assign(&mut patch, &self.outputs[col].0, rows, leaf);
                 }
             }
         }
-        for ((key, repeat), list) in self.outputs.iter().zip(lists) {
-            if *repeat && !key.is_empty() {
-                patch.write(key.clone(), list.finish());
-            }
+        for (&col, list) in self.destinations.lists.iter().zip(lists) {
+            patch.write(self.outputs[col].0.clone(), list.finish());
         }
         if counts.contains(&0) {
             patch.nulls = Some(Bits::of(n, |row| counts[row] == 0).into());
@@ -1667,27 +2056,13 @@ impl Lookup {
         patch
     }
 
-    fn lists<'a>(&self, rows: usize) -> Vec<List<'a>> {
-        self.outputs
-            .iter()
-            .map(|(_, repeat)| List {
-                parts: Vec::new(),
-                indexes: if *repeat {
-                    vec![Vec::new(); rows]
-                } else {
-                    Vec::new()
-                },
-            })
-            .collect()
-    }
-
     /// Ordered lookups receive the updated input after conditional calls.
     /// Scalar assignments are visible immediately to subsequent cells.
     /// Missing scalar defaults and complete lists follow in declaration order.
-    pub fn publish<'a>(
+    pub(super) fn publish<'a>(
         &self,
         cx: &mut Kernel<'_, 'a>,
-        data: &Data<'a>,
+        input: WaveInput<'_, 'a>,
         picks: &mut Picks<'a>,
     ) -> Data<'a> {
         if let Some(mut staged) = picks.staged.take() {
@@ -1696,24 +2071,13 @@ impl Lookup {
             }
             return staged;
         }
-        let n = data.rows;
-        let mut result = data.clone();
+        let mut result = input.into_data();
+        let n = result.rows;
         // Header scratch is local to selection. Ordered cells read the
         // committed receiver, including any writers demanded in between.
         cx.refresh(&result);
-        let mut lists = self.lists(n);
-        let mut written: Vec<_> = self
-            .outputs
-            .iter()
-            .enumerate()
-            .map(|(col, (key, repeat))| {
-                if *repeat || key.is_empty() || self.first[col] != col {
-                    Vec::new()
-                } else {
-                    vec![false; n]
-                }
-            })
-            .collect();
+        let mut lists = self.destinations.collectors(n);
+        let mut written = Masks::default();
         if cx.trace {
             observation::movement(
                 "trace table writes",
@@ -1722,7 +2086,6 @@ impl Lookup {
             );
             picks.writes.resize_with(n, Vec::new);
         }
-        let first = &self.first;
         for Work {
             rule,
             col,
@@ -1735,7 +2098,6 @@ impl Lookup {
             if rows.is_empty() {
                 continue;
             }
-            let (key, repeat) = &self.outputs[col];
             let cell = self.rules[rule].values[col]
                 .as_ref()
                 .expect("selected value");
@@ -1747,32 +2109,34 @@ impl Lookup {
             } else {
                 (rows, values)
             };
-            if *repeat {
-                lists[first[col]].push(&rows, values);
-            } else {
-                for &row in &rows {
-                    written[first[col]][row] = true;
+            let target = self.destinations.columns[col]
+                .destination
+                .expect("selected output");
+            match target {
+                Destination::List(slot) => lists[slot].push(&rows, values),
+                Destination::Scalar(slot) => {
+                    let mask = written.column(slot, n);
+                    for &row in &rows {
+                        Bits::on(mask, row);
+                    }
+                    picks.commit(cx, &mut result, &self.outputs[col].0, &rows, values);
+                    cx.refresh(&result);
                 }
-                picks.commit(cx, &mut result, key, &rows, values);
-                cx.refresh(&result);
             }
         }
-        for (col, (key, repeat)) in self.outputs.iter().enumerate() {
-            if key.is_empty() || *repeat || first[col] != col {
-                continue;
-            }
-            let missing: Active = (0..n)
-                .filter(|&r| cx.failures[r].is_none() && !written[col][r])
-                .collect();
+        let mut missing = Active::new();
+        for (slot, &col) in self.destinations.defaults.iter().enumerate() {
+            let mask = written.get(slot, n);
+            missing.clear();
+            missing.extend((0..n).filter(|&r| cx.failures[r].is_none() && !Bits::get(mask, r)));
             if !missing.is_empty() {
+                let key = &self.outputs[col].0;
                 picks.commit(cx, &mut result, key, &missing, Leaf::nulls(missing.len()));
             }
         }
-        for (col, ((key, repeat), list)) in self.outputs.iter().zip(lists).enumerate() {
-            if *repeat && !key.is_empty() && first[col] == col {
-                let (rows, values) = successful(cx, (0..n).collect(), list.finish());
-                picks.commit(cx, &mut result, key, &rows, values);
-            }
+        for (&col, list) in self.destinations.lists.iter().zip(lists) {
+            let (rows, values) = successful(cx, (0..n).collect(), list.finish());
+            picks.commit(cx, &mut result, &self.outputs[col].0, &rows, values);
         }
         result
     }
@@ -1791,10 +2155,28 @@ impl Lookup {
                 })
                 .collect()
         };
+        let mut first = Vec::new();
+        let mut reassign = Vec::new();
+        if self.mode == Mode::Ordered {
+            for (col, slot) in self.destinations.columns.iter().enumerate() {
+                first.push(match slot.destination {
+                    Some(Destination::Scalar(at)) => self.destinations.defaults[at],
+                    Some(Destination::List(at)) => self.destinations.lists[at],
+                    // Empty keys retain their source positions in diagnostics.
+                    None => self.outputs[..=col]
+                        .iter()
+                        .position(|field| field == &self.outputs[col])
+                        .unwrap(),
+                });
+                if !self.outputs[col].1 && slot.once.is_none() {
+                    reassign.push(col);
+                }
+            }
+        }
         TableShape {
             mode: self.mode,
             independent: self.independent.is_some(),
-            first: self.first.clone(),
+            first,
             inputs: describe(&self.inputs),
             outputs: self.outputs.clone(),
             rules: self
@@ -1803,12 +2185,7 @@ impl Lookup {
                 .map(|r| (describe(&r.tests), describe(&r.values)))
                 .collect(),
             repeated: self.repeated,
-            reassign: self
-                .once
-                .iter()
-                .enumerate()
-                .filter_map(|(col, once)| (!once && !self.outputs[col].1).then_some(col))
-                .collect(),
+            reassign,
             cache_slots: self.cache_slots.iter().map(|slot| slot.0).collect(),
             indexes: self
                 .indexes
@@ -1876,29 +2253,128 @@ struct Batch<'a> {
     fields: BatchFields<'a>,
 }
 
+// Codes are local to one immutable record directory. Each nonempty trial
+// contributes one batch in rule order, with at most one record per parent.
+// Equal bits therefore select the same ordered sequence of literal records.
+#[derive(Debug)]
+pub(crate) struct CollectCodes {
+    rows: Box<[u16]>,
+    radix: usize,
+}
+
+impl CollectCodes {
+    fn new(rows: usize, batches: &[Batch<'_>]) -> Option<Self> {
+        let radix = 1usize << batches.len();
+        if batches.is_empty()
+            || radix > rows / 4
+            || batches
+                .iter()
+                .any(|batch| batch.fields.iter().any(|(_, at, _)| at.is_some()))
+        {
+            return None;
+        }
+        Census::domain("collect code rows", rows, size_of::<u16>());
+        Some(Self {
+            rows: vec![0; rows].into_boxed_slice(),
+            radix,
+        })
+    }
+
+    pub(crate) fn view(&self) -> (&[u16], usize) {
+        (&self.rows, self.radix)
+    }
+}
+
 struct List<'a> {
+    rows: usize,
     parts: Vec<Leaf<'a>>,
-    indexes: Vec<Vec<(usize, usize)>>,
+    parents: Vec<usize>,
 }
 
 impl<'a> List<'a> {
     fn push(&mut self, rows: &[usize], values: Leaf<'a>) {
-        let part = self.parts.len();
-        for (i, &row) in rows.iter().enumerate() {
-            self.indexes[row].push((part, i));
+        if rows.is_empty() {
+            return;
+        }
+        debug_assert_eq!(rows.len(), values.len());
+        if self.rows > 1 {
+            self.parents.extend_from_slice(rows);
+        } else {
+            // One Work or accepted batch field filters a unique row selection.
+            // Aliased output IDs append separate parts, even within one rule.
+            debug_assert_eq!(rows, &[0]);
         }
         self.parts.push(values);
     }
 
-    fn finish(self) -> Leaf<'a> {
-        let mut offsets = Vec::with_capacity(self.indexes.len() + 1);
-        offsets.push(0);
-        let mut located = Vec::new();
-        for rows in self.indexes {
-            located.extend(rows);
-            offsets.push(located.len() as i32);
+    // The sum of all list lengths may exceed the native offset range even
+    // when each individual parent fits. Keep the same cell handles and order.
+    #[cold]
+    fn materialized(&self) -> Leaf<'a> {
+        use zen_expression::Variable;
+        let mut lists = vec![Vec::new(); self.rows];
+        let mut parents = self.parents.iter().copied();
+        for values in &self.parts {
+            for i in 0..values.len() {
+                // A singleton omits the parent directory.
+                let row = parents.next().unwrap_or(0);
+                lists[row].push(values.materialize(i));
+            }
         }
-        let child = ColumnBuilder::woven(&self.parts, located.into_iter().map(Some));
+        Leaf::Any(lists.into_iter().map(Variable::from_array).collect())
+    }
+
+    fn finish(self) -> Leaf<'a> {
+        // Array::lists has i32 offsets. Every count, prefix and final cursor
+        // is bounded by the total number of selected values.
+        let count = if self.rows == 1 {
+            self.parts.len()
+        } else {
+            self.parents.len()
+        };
+        let Ok(count) = i32::try_from(count) else {
+            return self.materialized();
+        };
+        let Self {
+            rows,
+            parts,
+            parents,
+        } = self;
+        let mut offsets = vec![0; rows + 1];
+        if rows == 1 || count == 0 {
+            offsets[rows] = count;
+            let child = ColumnBuilder::woven(&parts, (0..parts.len()).map(|part| Some((part, 0))));
+            return Leaf::typed(Array::lists(offsets, child));
+        }
+        for &row in &parents {
+            offsets[row + 1] += 1;
+        }
+        // Each count becomes its parent's write cursor. Filling in rule order
+        // advances the cursors to the final list ends, including empty rows.
+        let mut start = 0;
+        for cursor in &mut offsets[1..] {
+            let len = *cursor;
+            *cursor = start;
+            start += len;
+        }
+        debug_assert_eq!(start, count);
+        Census::domain(
+            "table list route",
+            parents.len(),
+            size_of::<(usize, usize)>(),
+        );
+        let mut located = vec![(0, 0); parents.len()];
+        let mut rows = parents.into_iter();
+        for (part, values) in parts.iter().enumerate() {
+            for (i, row) in rows.by_ref().take(values.len()).enumerate() {
+                let at = &mut offsets[row + 1];
+                located[*at as usize] = (part, i);
+                *at += 1;
+            }
+        }
+        debug_assert_eq!(rows.len(), 0);
+        drop(rows);
+        let child = ColumnBuilder::woven(&parts, located.into_iter().map(Some));
         Leaf::typed(Array::lists(offsets, child))
     }
 }
@@ -1976,7 +2452,7 @@ mod tests {
                     inspect::record_columns();
                     inspect::take_vectors();
                     let mut picks = table.select(&mut kernel, &data, Demand::default());
-                    let result = table.publish(&mut kernel, &data, &mut picks);
+                    let result = table.publish(&mut kernel, WaveInput::Staged(&data), &mut picks);
                     let log = inspect::columns();
                     let vectors = if mode == Mode::Ordered {
                         (1, n)
@@ -2008,7 +2484,7 @@ mod tests {
                     for row in 0..n {
                         assert_eq!(result.materialize_row(row).to_value(), expected);
                         if trace {
-                            assert_eq!(picks.hits[row], [1]);
+                            assert_eq!(picks.hits.row(row), [1]);
                             let count = if mode == Mode::Ordered { 4 } else { 3 };
                             assert_eq!(picks.cells[row].len(), count);
                         }
@@ -2271,14 +2747,19 @@ mod tests {
         use crate::compiled::runtime::layout;
         use inspect::ColumnEvent::Domain;
         let field = cell("obj.n", 0);
-        let read = HeaderRead::link(&field);
+        let read = HeaderRead::link(&field, true);
         let field = field.unwrap();
         let context = EvaluationContext::default();
         let mut runner = LaneRunner::new();
         let any = |v: serde_json::Value| Leaf::Any(Rc::from([Variable::from(v)]));
         for trace in [false, true] {
             for (name, leaf, expected, borrowed) in [
-                ("obj.n", any(json!(3)), json!(3), false),
+                ("obj.n", any(json!(3)), json!(3), true),
+                ("obj.n", any(json!("v")), json!("v"), true),
+                ("obj.n", any(json!(false)), json!(false), true),
+                ("obj.n", any(json!(null)), json!(null), true),
+                ("obj.n", any(json!([4])), json!([4]), false),
+                ("obj.n", any(json!({"k":1})), json!({"k":1}), false),
                 ("obj", any(json!({"n":4})), json!(4), false),
                 ("other", any(json!(5)), json!(null), false),
                 (
@@ -2287,17 +2768,20 @@ mod tests {
                     json!(6),
                     true,
                 ),
-                ("obj.n", any(json!(7)), json!(7), false),
+                ("obj.n", any(json!(7)), json!(7), true),
             ] {
                 let data = Data::one(name.into(), leaf);
                 let mut faults = Faults::empty(1);
                 let mut kernel = Kernel::new(&context, &mut runner, &mut faults, trace, trace);
                 let mut header = Header::default();
                 inspect::record_columns();
+                inspect::take_vectors();
                 layout::record();
                 let result = header.bind(&mut kernel, &data, &field, read, &[0], &Capture::Commit);
                 let work = layout::counts();
                 let log = inspect::columns();
+                let issues = usize::from(!borrowed);
+                assert_eq!(inspect::take_vectors(), (issues, issues), "{log:?}");
                 assert_eq!(faults.count(), 0);
                 assert_eq!(result.materialize(0).to_value(), expected);
                 assert_eq!(log.contains(&Domain("table header borrowed", 1)), borrowed);
@@ -2315,6 +2799,110 @@ mod tests {
                 );
                 assert!(!work.iter().any(|(op, _)| *op == "layout names hashed"));
             }
+        }
+    }
+
+    #[test]
+    fn singleton_headers_skip_only_the_path_issue_on_both_input_adapters() {
+        use crate::compiled::input::{policy, GraphLayouts};
+        use crate::compiled::runtime::{Id, Options};
+        use inspect::ColumnEvent::Domain;
+        fn check(mode: Mode, data: Data<'_>) {
+            // A failed comparison installs the graph's live reference.
+            // The ordered table reads the same header in a second test.
+            let (next, result) = if mode == Mode::First {
+                (None, "$ + 1")
+            } else {
+                (test(">= 75"), "81")
+            };
+            let table = linked(Lookup::new(
+                mode,
+                vec![cell("score", 0)],
+                vec![("answer".into(), false)],
+                vec![
+                    Rule {
+                        tests: vec![test(">= 90")],
+                        values: vec![cell("99", 1)],
+                    },
+                    Rule {
+                        tests: vec![next],
+                        values: vec![cell(result, 2)],
+                    },
+                ],
+            ));
+            for (trace, enhanced) in [(false, false), (true, false), (true, true)] {
+                inspect::record_columns();
+                inspect::take_vectors();
+                let run = table.run_sync(
+                    Id::ROOT,
+                    data.clone(),
+                    &EvaluationContext::default(),
+                    Options {
+                        trace,
+                        enhanced,
+                        ..Default::default()
+                    },
+                );
+                let log = inspect::columns();
+                assert!(!run.failures.any());
+                assert_eq!(run.data.materialize_row(0).to_value()["answer"], 81);
+                assert_eq!(inspect::take_vectors(), (2, 2), "{log:?}");
+                assert_eq!(
+                    log.iter()
+                        .filter(|e| **e == Domain("table header borrowed", 1))
+                        .count(),
+                    1,
+                    "{log:?}"
+                );
+                assert!(!log.contains(&Domain("table full header rows", 1)));
+            }
+        }
+        let rows = [Variable::from(json!({"score":80,"$":-1}))];
+        check(
+            Mode::First,
+            GraphLayouts::default().adapt(&rows).into_data(),
+        );
+        let policy = policy(&rows);
+        check(Mode::Ordered, Data::input(&policy.columns()));
+    }
+
+    #[test]
+    fn singleton_any_headers_check_the_live_slot_and_preserve_presence() {
+        let field = cell("v", 0);
+        let admits = |leaf, masked| {
+            let data = Data::one("v".into(), leaf);
+            let read = HeaderRead::link(&field, masked);
+            let probe = read.probe(field.as_ref().unwrap(), &data).unwrap();
+            read.borrow(&probe).is_some()
+        };
+        let cells = [
+            Variable::from(json!(7)),
+            zen_expression::DateValue::from_text("2025-03-22").unwrap(),
+        ];
+        let column = Column::new(Values::Any(&cells));
+        for (keys, expected) in [(&[1][..], false), (&[0][..], true)] {
+            let dict = Column::new(Values::Dict {
+                keys,
+                values: (&column).into(),
+            });
+            assert_eq!(admits(Leaf::input(dict, 1), false), expected);
+        }
+        assert!(!admits(Leaf::Any(Rc::from([cells[1].clone()])), true));
+        assert!(!admits(Leaf::input(column, 2), true));
+        assert!(!admits(Leaf::Any(Rc::from(cells.clone())), true));
+        // Testing eligibility must not even open an opaque receiver.
+        let array = Variable::from(json!([1]));
+        let Variable::Array(items) = &array else {
+            unreachable!()
+        };
+        let _held = items.borrow_mut();
+        assert!(!admits(Leaf::Any(Rc::from([array.clone()])), true));
+        for leaf in [
+            Leaf::masked(Leaf::Any(Rc::from([cells[0].clone()])), &Rc::from([0])),
+            Leaf::input(Column::with_validity(Values::Any(&cells), &[0], 0), 1),
+        ] {
+            assert!(!admits(leaf.clone(), false));
+            assert!(admits(leaf, true));
         }
     }
 
@@ -2505,7 +3093,7 @@ mod tests {
                 let mut kernel = Kernel::new(&context, &mut runner, &mut faults, trace, enhanced);
                 inspect::record_columns();
                 let mut picks = table.select(&mut kernel, &data, Demand::default());
-                let output = table.publish(&mut kernel, &data, &mut picks);
+                let output = table.publish(&mut kernel, WaveInput::Staged(&data), &mut picks);
                 let log = inspect::columns();
                 assert_eq!(faults.count(), 0);
                 assert_eq!(
@@ -2536,7 +3124,10 @@ mod tests {
                 if trace && mode == Mode::First {
                     // Rule 2 has only an already-consumed row. Rule 69
                     // must still issue for the remaining candidate.
-                    assert_eq!(picks.hits, [vec![70], vec![70], vec![0], vec![69]]);
+                    assert_eq!(
+                        picks.hits,
+                        Hits::Collect(vec![vec![70], vec![70], vec![0], vec![69]])
+                    );
                 }
             }
         }
@@ -2678,7 +3269,7 @@ mod tests {
                 let mut faults = Faults::empty(1);
                 let mut kernel = Kernel::new(&context, &mut runner, &mut faults, trace, true);
                 let mut picks = table.select(&mut kernel, &data, Demand::default());
-                let result = table.publish(&mut kernel, &data, &mut picks);
+                let result = table.publish(&mut kernel, WaveInput::Staged(&data), &mut picks);
                 if x == 1 {
                     for _ in 0..5 {
                         expected.next_u64(0, site);
@@ -2724,7 +3315,7 @@ mod tests {
         let mut kernel = Kernel::new(&context, &mut runner, &mut faults, true, false);
         inspect::record_columns();
         let mut picks = table.select(&mut kernel, &data, Demand::default());
-        let output = table.publish(&mut kernel, &data, &mut picks);
+        let output = table.publish(&mut kernel, WaveInput::Staged(&data), &mut picks);
         let log = inspect::columns();
         assert_eq!(
             log.iter()
@@ -2835,6 +3426,238 @@ mod tests {
     }
 
     #[test]
+    fn short_first_ranges_keep_masked_and_invalid_scores_null() {
+        use crate::compiled::leaf::Store;
+        use inspect::ColumnEvent::Domain;
+        let table = Lookup::new(
+            Mode::First,
+            vec![cell("score", 0)],
+            vec![("grade".into(), false)],
+            [(">= 90", "'A'"), (">= 75", "'B'"), (">= 50", "'C'")]
+                .into_iter()
+                .map(|(threshold, grade)| Rule {
+                    tests: vec![test(threshold)],
+                    values: vec![cell(grade, 1)],
+                })
+                .collect(),
+        );
+        let mut scan = table.clone();
+        scan.indexes.clear();
+        scan.reads.fill(HeaderRead::Expression);
+        let context = EvaluationContext::default();
+        let mut runner = LaneRunner::new();
+        for n in [1, 6, 132] {
+            let source = Leaf::typed(Array::parts(
+                Store::Scaled {
+                    mant: (0..n).map(|i| [99, 80, 50, 1, 99, 99][i % 6]).collect(),
+                    scale: vec![0; n],
+                },
+                Some(Bits::of(n, |i| i % 6 != 5)),
+                n,
+            ));
+            let mask = Bits::of(n, |i| i % 6 != 4).into();
+            let data = Data::one("score".into(), Leaf::masked(source, &mask));
+            for (trace, enhanced) in [(false, false), (true, false), (true, true)] {
+                let mut run = |lookup: &Lookup| {
+                    let mut faults = Faults::empty(n);
+                    let mut kernel =
+                        Kernel::new(&context, &mut runner, &mut faults, trace, enhanced);
+                    inspect::record_columns();
+                    inspect::take_vectors();
+                    let mut picks = lookup.select(&mut kernel, &data, Demand::default());
+                    let output = lookup.publish(&mut kernel, WaveInput::Staged(&data), &mut picks);
+                    let log = inspect::columns();
+                    let vectors = inspect::take_vectors();
+                    assert!(!faults.any());
+                    let rows: Vec<_> = (0..n)
+                        .map(|row| output.materialize_row(row).to_value())
+                        .collect();
+                    ((rows, picks.hits, picks.cells, picks.passes), log, vectors)
+                };
+                let (actual, log, vectors) = run(&table);
+                let (expected, _, scan_vectors) = run(&scan);
+                assert_eq!(actual, expected);
+                assert!(log.contains(&Domain("table header borrowed", n)), "{log:?}");
+                let indexed = n >= 64 && !enhanced;
+                assert_eq!(
+                    log.contains(&Domain("table index classification", n)),
+                    indexed
+                );
+                if indexed {
+                    assert!(log.contains(&Domain("table sparse candidates", n / 2)));
+                    assert_eq!(vectors, (0, 0));
+                    assert!(scan_vectors.1 > n);
+                } else if enhanced {
+                    assert!(log.contains(&Domain("table diagnostic scan", n)));
+                } else {
+                    assert!(log.contains(&Domain("table short scan", n)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn short_first_counts_only_tests_before_an_infallible_default() {
+        use inspect::ColumnEvent::Domain;
+        let scores: Vec<_> = (0..65).map(|i| if i % 2 == 0 { 95 } else { 80 }).collect();
+        let data = Data::one(
+            "score".into(),
+            Leaf::input(Column::new(Values::I64(&scores)), 65),
+        );
+        let context = EvaluationContext::default();
+        let mut runner = LaneRunner::new();
+        for reject in [false, true] {
+            let mut rules = vec![
+                Rule {
+                    tests: vec![None],
+                    values: vec![if reject {
+                        Some(Cell::invalid(1))
+                    } else {
+                        cell("'A'", 1)
+                    }],
+                },
+                Rule {
+                    tests: vec![test(">= 90")],
+                    values: vec![cell("'B'", 2)],
+                },
+                Rule {
+                    tests: vec![test(">= 75")],
+                    values: vec![cell("'C'", 3)],
+                },
+            ];
+            let link = |rules| {
+                Lookup::new(
+                    Mode::First,
+                    vec![cell("score", 0)],
+                    vec![("grade".into(), false)],
+                    rules,
+                )
+            };
+            if !reject {
+                // A single reachable comparison also stays below the threshold.
+                rules.swap(0, 1);
+                assert!(link(rules.clone()).indexes.is_empty());
+                rules.swap(0, 1);
+            }
+            let table = link(rules);
+            assert_eq!(table.indexes.is_empty(), !reject);
+            assert!(table.distinct.is_none());
+            for (trace, enhanced) in [(false, false), (true, false), (true, true)] {
+                let mut faults = Faults::empty(65);
+                let mut kernel = Kernel::new(&context, &mut runner, &mut faults, trace, enhanced);
+                inspect::record_columns();
+                let mut picks = table.select(&mut kernel, &data, Demand::default());
+                let output = table.publish(&mut kernel, WaveInput::Staged(&data), &mut picks);
+                let log = inspect::columns();
+                assert!(!faults.any());
+                assert_eq!(
+                    log.iter()
+                        .any(|e| matches!(e, Domain("table header borrowed", _))),
+                    reject || enhanced,
+                    "{log:?}"
+                );
+                assert_eq!(
+                    log.contains(&Domain("table index classification", 65)),
+                    reject && !enhanced
+                );
+                for (row, &score) in scores.iter().enumerate() {
+                    let hit = if reject {
+                        1 + usize::from(score < 90)
+                    } else {
+                        0
+                    };
+                    let grade = ["A", "B", "C"][hit];
+                    assert_eq!(
+                        output.materialize_row(row).to_value(),
+                        json!({"grade":grade})
+                    );
+                    if trace {
+                        assert_eq!(picks.hits.row(row), [hit]);
+                        assert_eq!(picks.cells[row], [(hit, 0)]);
+                    }
+                    if enhanced {
+                        assert_eq!(picks.passes[row], [1, u8::from(score >= 90), 1]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn short_first_keeps_later_matches_when_a_value_can_reject() {
+        use inspect::ColumnEvent::Domain;
+        let table = Lookup::new(
+            Mode::First,
+            vec![cell("score", 0)],
+            vec![("grade".into(), false)],
+            vec![
+                Rule {
+                    tests: vec![test(">= 90")],
+                    values: vec![Some(Cell::invalid(1))],
+                },
+                Rule {
+                    tests: vec![test(">= 75")],
+                    values: vec![cell("'B'", 2)],
+                },
+            ],
+        );
+        let data = Data::one(
+            "score".into(),
+            Leaf::input(Column::new(Values::I64(&[95; 65])), 65),
+        );
+        let context = EvaluationContext::default();
+        let mut runner = LaneRunner::new();
+        let mut faults = Faults::empty(65);
+        let mut kernel = Kernel::new(&context, &mut runner, &mut faults, true, false);
+        inspect::record_columns();
+        let mut picks = table.select(&mut kernel, &data, Demand::default());
+        let output = table.publish(&mut kernel, WaveInput::Staged(&data), &mut picks);
+        let log = inspect::columns();
+        assert!(log.contains(&Domain("table sparse candidates", 130)));
+        assert!(log.contains(&Domain("table rejection", 1)));
+        assert!(!faults.any());
+        for row in 0..65 {
+            assert_eq!(picks.hits.row(row), [1]);
+            assert_eq!(output.materialize_row(row).to_value(), json!({"grade":"B"}));
+        }
+    }
+
+    #[test]
+    fn observable_reference_keeps_missing_masked_header_as_a_present_null() {
+        use inspect::ColumnEvent::Domain;
+        let table = Lookup::new(
+            Mode::First,
+            vec![cell("score", 0)],
+            vec![("value".into(), false)],
+            [">= 90", "null"]
+                .into_iter()
+                .map(|predicate| Rule {
+                    tests: vec![test(predicate)],
+                    values: vec![cell("$", 1)],
+                })
+                .collect(),
+        );
+        assert!(table.indexes.is_empty());
+        let source = Leaf::input(Column::new(Values::I64(&[95; 65])), 65);
+        let data = Data::one("score".into(), Leaf::masked(source, &Rc::from([1u64])));
+        let context = EvaluationContext::default();
+        let mut runner = LaneRunner::new();
+        let mut faults = Faults::empty(65);
+        let mut kernel = Kernel::new(&context, &mut runner, &mut faults, true, false);
+        inspect::record_columns();
+        let mut picks = table.select(&mut kernel, &data, Demand::default());
+        let output = table.publish(&mut kernel, WaveInput::Staged(&data), &mut picks);
+        let log = inspect::columns();
+        assert!(log.contains(&Domain("table full header rows", 65)));
+        assert!(!log.contains(&Domain("table header borrowed", 65)));
+        assert!(!faults.any());
+        assert_eq!(picks.hits.row(0), [0]);
+        assert_eq!(picks.hits.row(64), [1]);
+        assert_eq!(output.materialize_row(0).to_value(), json!({"value":95}));
+        assert_eq!(output.materialize_row(64).to_value(), json!({"value":null}));
+    }
+
+    #[test]
     fn classified_hits_wait_for_each_record_and_keep_original_cell_positions() {
         use inspect::ColumnEvent::Domain;
         let mut rules = vec![Rule {
@@ -2869,7 +3692,7 @@ mod tests {
             let mut kernel = Kernel::new(&context, &mut runner, &mut faults, trace, enhanced);
             inspect::record_columns();
             let mut picks = table.select(&mut kernel, &data, Demand::default());
-            let output = table.publish(&mut kernel, &data, &mut picks);
+            let output = table.publish(&mut kernel, WaveInput::Staged(&data), &mut picks);
             let log = inspect::columns();
             let work = |label| {
                 log.iter()
@@ -2892,7 +3715,7 @@ mod tests {
                 };
                 assert_eq!(output.materialize_row(row).to_value(), expected);
                 if trace {
-                    assert_eq!(picks.hits[row], [rule]);
+                    assert_eq!(picks.hits.row(row), [rule]);
                     assert_eq!(picks.cells[row], [(rule, 0), (rule, 1), (rule, 2)]);
                 }
             }
@@ -2949,7 +3772,7 @@ mod tests {
                 let mut kernel = Kernel::new(&context, &mut runner, &mut faults, true, false);
                 inspect::record_columns();
                 let mut picks = table.select(&mut kernel, &data, Demand::default());
-                let output = table.publish(&mut kernel, &data, &mut picks);
+                let output = table.publish(&mut kernel, WaveInput::Staged(&data), &mut picks);
                 assert!(!faults.any());
                 let rows: Vec<_> = (0..6)
                     .map(|i| output.materialize_row(i).to_value())
@@ -2992,13 +3815,16 @@ mod tests {
             let mut faults = Faults::empty(4);
             let mut kernel = Kernel::new(&context, &mut runner, &mut faults, trace, enhanced);
             inspect::record_columns();
-            let demand = Demand {
+            let demand = Demand::Ids {
                 hits: true,
                 cells: true,
             };
             let mut picks = table.select(&mut kernel, &data, demand);
             let log = inspect::columns();
-            assert_eq!(picks.hits, [vec![0, 1], vec![2], vec![0, 1], vec![]]);
+            assert_eq!(
+                picks.hits,
+                Hits::Collect(vec![vec![0, 1], vec![2], vec![0, 1], vec![]])
+            );
             assert_eq!(
                 picks.cells,
                 [vec![(1, 0)], vec![(2, 0)], vec![(1, 0)], vec![]]
@@ -3006,12 +3832,143 @@ mod tests {
             assert!(log.contains(&Domain("table whole cell rows", 2)));
             assert!(log.contains(&Domain("table whole cell rows", 1)));
             assert_eq!(log.contains(&Domain("table predicate flags", 4)), enhanced);
-            let output = table.publish(&mut kernel, &data, &mut picks);
+            let output = table.publish(&mut kernel, WaveInput::Staged(&data), &mut picks);
             assert!(!faults.any());
             assert_eq!(
                 output.materialize_row(3).to_value(),
                 json!({"n":9,"v":null})
             );
+        }
+    }
+
+    #[test]
+    fn repeated_first_hits_keep_diagnostics_order_and_live_layout_guards() {
+        use inspect::ColumnEvent::Domain;
+        let table = Lookup::new(
+            Mode::First,
+            vec![cell("flag", 0)],
+            vec![("answer".into(), false)],
+            vec![
+                Rule {
+                    tests: vec![test("true")],
+                    values: vec![cell("1", 1)],
+                },
+                Rule {
+                    tests: vec![None],
+                    values: vec![cell("2", 2)],
+                },
+            ],
+        );
+        assert!(table.distinct.is_some());
+        let ctx = EvaluationContext::default();
+        let mut runner = LaneRunner::new();
+        let flag = Column::new(Values::Bool {
+            bits: &[0x5555555555555555; 2],
+            offset: 0,
+        });
+        let other = Column::new(Values::I64(&[42; 128]));
+        for (trace, enhanced) in [(false, false), (true, false), (true, true)] {
+            for (columns, grouped) in [
+                (Columns::new(128).column("flag", flag), true),
+                (
+                    Columns::new(128).column("flag", flag).column("$", other),
+                    false,
+                ),
+                (
+                    Columns::new(128)
+                        .column("extra", other)
+                        .column("flag", flag),
+                    true,
+                ),
+            ] {
+                let data = Data::input(&columns);
+                let mut errors = Faults::empty(128);
+                let mut kernel = Kernel::new(&ctx, &mut runner, &mut errors, trace, enhanced);
+                inspect::record_columns();
+                let mut picks = table.select(&mut kernel, &data, Demand::default());
+                let output = table.publish(&mut kernel, WaveInput::Staged(&data), &mut picks);
+                let log = inspect::columns();
+                assert_eq!(
+                    log.contains(&Domain("distinct first-hit rows", 128)),
+                    grouped,
+                    "{log:?}"
+                );
+                assert_eq!(errors.count(), 0);
+                for row in 0..128 {
+                    assert_eq!(
+                        output.materialize_row(row).to_value(),
+                        json!({"answer": 1 + row % 2})
+                    );
+                    if trace {
+                        assert_eq!(picks.hits.row(row), [row % 2]);
+                        assert_eq!(picks.cells[row], [(row % 2, 0)]);
+                    }
+                    if enhanced {
+                        assert_eq!(picks.passes[row], picks.passes[row % 2]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn distinct_submission_scatters_selected_faults_without_sharing_mutable_results() {
+        use inspect::ColumnEvent::Domain;
+        use zen_expression::lane::Dictionary;
+        let keys: Vec<_> = (0..128).map(|i| i % 2).collect();
+        let columns = Columns::new(128).column(
+            "n",
+            Column::new(Values::Dict {
+                keys: &keys,
+                values: Dictionary::Scaled {
+                    mant: &[0, 5],
+                    scale: &[0, 0],
+                    valid: None,
+                },
+            }),
+        );
+        let data = Data::input(&columns);
+        let selected: Vec<_> = (4..128).rev().chain([4, 5]).collect();
+        // Division by zero alone returns null. The comparison raises a fault.
+        let program: Expression = LaneProgram::standard("10 / n > 0").unwrap().into();
+        let ctx = EvaluationContext::default();
+        let mut runner = LaneRunner::new();
+        for trace in [false, true] {
+            let mut errors = Faults::empty(128);
+            let mut kernel = Kernel::new(&ctx, &mut runner, &mut errors, trace, false);
+            inspect::record_columns();
+            inspect::take_vectors();
+            let output = kernel.eval(&program, &data, Some(&selected), 9, false);
+            let log = inspect::columns();
+            assert!(
+                log.contains(&Domain("distinct expression rows", selected.len())),
+                "{log:?}"
+            );
+            assert_eq!(inspect::take_vectors(), (1, 2));
+            assert_eq!(errors.count(), 62);
+            for row in 0..128 {
+                assert_eq!(
+                    errors[row].as_ref().map(|f| f.stage),
+                    (row >= 4 && row % 2 == 0).then_some(9)
+                );
+            }
+            for (at, &row) in selected.iter().enumerate() {
+                if row % 2 == 1 {
+                    assert_eq!(output[0].materialize(at).to_value(), json!(true));
+                }
+            }
+        }
+        for value in ["rand(10) + n", "{ x: n }"] {
+            let table = Lookup::new(
+                Mode::First,
+                vec![None],
+                vec![("out".into(), false)],
+                vec![Rule {
+                    tests: vec![cell("n > 0", 0)],
+                    values: vec![cell(value, 1)],
+                }],
+            );
+            assert!(table.distinct.is_none(), "{value}");
         }
     }
 
@@ -3040,7 +3997,7 @@ mod tests {
         let mut errors = Faults::empty(4);
         let mut kernel = Kernel::new(&ctx, &mut runner, &mut errors, true, true);
         let mut picks = table.select(&mut kernel, &data, Demand::default());
-        let output = table.publish(&mut kernel, &data, &mut picks);
+        let output = table.publish(&mut kernel, WaveInput::Staged(&data), &mut picks);
         assert_eq!(
             output.materialize_row(0).to_value(),
             json!({"a":{"x":2},"b":null})
@@ -3060,6 +4017,180 @@ mod tests {
             assert!(Lookup::new(Mode::First, vec![], outputs, vec![])
                 .independent
                 .is_none());
+        }
+    }
+
+    #[test]
+    fn ordered_table_transfers_only_the_last_issue_and_keeps_prior_cell_reads() {
+        let context = EvaluationContext::default();
+        let mut runner = LaneRunner::new();
+        let table = Lookup::new(
+            Mode::Ordered,
+            vec![None],
+            vec![("a".into(), false), ("b".into(), false)],
+            vec![Rule {
+                tests: vec![cell("true", 0)],
+                values: vec![cell("a + 1", 1), cell("a + 2", 2)],
+            }],
+        );
+        for last in [true, false] {
+            for (trace, enhanced) in [(false, false), (true, false), (true, true)] {
+                let mut fields = Vec::with_capacity(2);
+                fields.push((
+                    "a".into(),
+                    Leaf::input(Column::new(Values::I64(&[1, 2])), 2),
+                ));
+                let mut data = Data::from_fields(2, fields);
+                let base = data.fields.as_ptr();
+                let mut faults = Faults::empty(2);
+                let mut kernel = Kernel::new(&context, &mut runner, &mut faults, trace, enhanced);
+                let mut picks = table.select(&mut kernel, &data, Demand::default());
+                let input = if last {
+                    WaveInput::Last(&mut data)
+                } else {
+                    WaveInput::Staged(&data)
+                };
+                let output = table.publish(&mut kernel, input, &mut picks);
+                assert!(!faults.any());
+                assert_eq!(base == output.fields.as_ptr(), last);
+                assert_eq!(data.fields.is_empty(), last);
+                if !last {
+                    assert_eq!(data.materialize_row(0).to_value(), json!({"a":1}));
+                }
+                assert_eq!(output.materialize_row(0).to_value(), json!({"a":2,"b":4}));
+                assert_eq!(output.materialize_row(1).to_value(), json!({"a":3,"b":5}));
+                if trace {
+                    assert_eq!(
+                        picks.writes.iter().map(Vec::len).collect::<Vec<_>>(),
+                        [2, 2]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn table_masks_grow_only_for_selected_columns_and_keep_rows_separate() {
+        let mut masks = Masks::default();
+        assert!(masks.get(0, 128).is_empty());
+        Bits::on(masks.column(1, 128), 64);
+        Bits::on(masks.column(0, 128), 127);
+        assert!(!masks.ends.spilled() && !masks.words.spilled());
+        assert!(Bits::get(masks.get(0, 128), 127));
+        assert!(!Bits::get(masks.get(0, 128), 64));
+        assert!(Bits::get(masks.get(1, 128), 64));
+        let mut wide = Masks::default();
+        Bits::on(wide.column(127, 129), 128);
+        assert_eq!(wide.words.len(), 3);
+        assert!(wide.get(126, 129).is_empty());
+        Bits::on(wide.column(0, 129), 0);
+        assert_eq!(wide.words.len(), 6);
+        assert!(Bits::get(wide.get(127, 129), 128));
+        assert!(!Bits::get(wide.get(0, 129), 128));
+    }
+
+    #[test]
+    fn ordered_sources_consume_independently_and_share_only_destination_defaults() {
+        let outputs = vec![
+            ("".into(), false),
+            ("shared".into(), false),
+            ("shared".into(), false),
+            ("again".into(), false),
+            ("tags".into(), true),
+            ("tags".into(), true),
+            ("blank".into(), false),
+            ("".into(), false),
+        ];
+        let first = Lookup::new(Mode::First, vec![], outputs.clone(), vec![]);
+        assert_eq!(first.destinations.lists.as_ref(), &[4, 5]);
+        assert!(first.destinations.defaults.is_empty());
+        let mut table = Lookup::new(
+            Mode::Ordered,
+            vec![cell("n", 0)],
+            outputs,
+            vec![
+                Rule {
+                    tests: vec![test("> 0")],
+                    values: vec![
+                        Some(Cell::invalid(1)),
+                        cell("10", 2),
+                        None,
+                        cell("1", 3),
+                        cell("1", 4),
+                    ],
+                },
+                Rule {
+                    tests: vec![test("> 1")],
+                    values: vec![
+                        None,
+                        Some(Cell::invalid(5)),
+                        cell("20", 6),
+                        cell("2", 7),
+                        None,
+                        cell("2", 8),
+                    ],
+                },
+            ],
+        );
+        table.reassign(3);
+        table.reassign(7);
+        let shape = table.shape();
+        assert_eq!(shape.first, [0, 1, 1, 3, 4, 4, 6, 0]);
+        assert_eq!(shape.reassign, [3, 7]);
+        assert_eq!(table.destinations.defaults.as_ref(), &[1, 3, 6]);
+        assert_eq!(table.destinations.lists.as_ref(), &[4]);
+        assert!(!table.destinations.collectors(129).spilled());
+        let mut numbers = [0; 129];
+        numbers[0] = 1;
+        numbers[64] = 2;
+        numbers[128] = 2;
+        let columns = Columns::new(129).column("n", Column::new(Values::I64(&numbers)));
+        let data = Data::input(&columns);
+        let ctx = EvaluationContext::default();
+        let mut runner = LaneRunner::new();
+        for trace in [false, true] {
+            let mut faults = Faults::empty(129);
+            let mut kernel = Kernel::new(&ctx, &mut runner, &mut faults, trace, trace);
+            let mut picks = table.select(&mut kernel, &data, Demand::default());
+            let out = table.publish(&mut kernel, WaveInput::Staged(&data), &mut picks);
+            assert!(!faults.any());
+            for (row, expected) in [
+                (
+                    0,
+                    json!({"n":1,"shared":10,"again":1,"blank":null,"tags":[1]}),
+                ),
+                (
+                    1,
+                    json!({"n":0,"shared":null,"again":null,"blank":null,"tags":[]}),
+                ),
+                (
+                    64,
+                    json!({"n":2,"shared":20,"again":2,"blank":null,"tags":[1,2]}),
+                ),
+                (
+                    128,
+                    json!({"n":2,"shared":20,"again":2,"blank":null,"tags":[1,2]}),
+                ),
+            ] {
+                assert_eq!(out.materialize_row(row).to_value(), expected);
+            }
+            if trace {
+                assert_eq!(
+                    picks.cells[64],
+                    [(0, 1), (0, 3), (0, 4), (1, 2), (1, 3), (1, 5)]
+                );
+                let keys = |row: usize| {
+                    picks.writes[row]
+                        .iter()
+                        .map(|(key, _)| key.as_ref())
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(keys(1), ["shared", "again", "blank", "tags"]);
+                assert_eq!(
+                    keys(128),
+                    ["shared", "again", "shared", "again", "blank", "tags"]
+                );
+            }
         }
     }
 
@@ -3091,7 +4222,7 @@ mod tests {
         let mut errors = Faults::empty(3);
         let mut kernel = Kernel::new(&ctx, &mut runner, &mut errors, true, true);
         let picks = table.select(&mut kernel, &data, Demand::default());
-        assert_eq!(picks.hits, vec![vec![0, 1], vec![], vec![1]]);
+        assert_eq!(picks.hits, Hits::Collect(vec![vec![0, 1], vec![], vec![1]]));
         assert_eq!(picks.cells[0], vec![(0, 0), (0, 2), (1, 1), (1, 2)]);
         assert_eq!(picks.passes, vec![vec![1, 1], vec![0, 0], vec![0, 1]]);
         let at: Rc<[usize]> = Rc::from([1, 0]);
@@ -3103,7 +4234,7 @@ mod tests {
         let mut picked = picks.pick(&at);
         let mut errors = Faults::empty(2);
         let mut kernel = Kernel::new(&ctx, &mut runner, &mut errors, true, true);
-        let out = table.publish(&mut kernel, &part, &mut picked);
+        let out = table.publish(&mut kernel, WaveInput::Staged(&part), &mut picked);
         assert!(errors.iter().all(Option::is_none));
         assert_eq!(
             out.materialize_row(0).to_value(),
@@ -3124,6 +4255,167 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["base", "second", "all"]
         );
+    }
+
+    #[test]
+    fn ordered_list_route_groups_aliased_columns_and_skips_failed_commits() {
+        use inspect::ColumnEvent::Domain;
+        let table = Lookup::new(
+            Mode::Ordered,
+            vec![cell("n", 0)],
+            vec![
+                ("v".into(), false),
+                ("tags".into(), true),
+                ("tags".into(), true),
+            ],
+            vec![
+                Rule {
+                    tests: vec![test("> 0")],
+                    values: vec![cell("7", 1), cell("'a'", 2), cell("v + n", 3)],
+                },
+                Rule {
+                    tests: vec![test("3")],
+                    values: vec![None, Some(Cell::invalid(4))],
+                },
+                Rule {
+                    tests: vec![test("> 1")],
+                    values: vec![None, cell("n", 5)],
+                },
+            ],
+        );
+        let mut sparse = [0; 65];
+        sparse[0] = 2;
+        sparse[32] = 3;
+        sparse[64] = 1;
+        let ctx = EvaluationContext::default();
+        let mut runner = LaneRunner::new();
+        for (numbers, routed) in [
+            (&[2][..], None),
+            (&[0; 65][..], None),
+            (&[2; 65][..], Some(195)),
+            (&sparse[..], Some(7)),
+        ] {
+            let n = numbers.len();
+            let columns = Columns::new(n).column("n", Column::new(Values::I64(numbers)));
+            let data = Data::input(&columns);
+            for trace in [false, true] {
+                let mut faults = Faults::empty(n);
+                let mut kernel = Kernel::new(&ctx, &mut runner, &mut faults, trace, false);
+                inspect::record_columns();
+                let mut picks = table.select(&mut kernel, &data, Demand::default());
+                let out = table.publish(&mut kernel, WaveInput::Staged(&data), &mut picks);
+                let log = inspect::columns();
+                let mut routes = log.iter().filter_map(|event| match event {
+                    Domain("table list route", count) => Some(*count),
+                    _ => None,
+                });
+                assert_eq!(routes.next(), routed);
+                assert_eq!(routes.next(), None);
+                for (row, &number) in numbers.iter().enumerate() {
+                    if number == 3 {
+                        assert_eq!(faults[row].as_ref().unwrap().stage, 4);
+                        if trace {
+                            assert_eq!(picks.writes[row].len(), 1);
+                            assert_eq!(picks.writes[row][0].0.as_ref(), "v");
+                        }
+                        continue;
+                    }
+                    assert!(faults[row].is_none());
+                    let output = out.materialize_row(row).to_value();
+                    let tags = match number {
+                        0 => json!([]),
+                        1 => json!(["a", 8]),
+                        _ => json!(["a", 9, 2]),
+                    };
+                    assert_eq!(output["tags"], tags);
+                    if trace {
+                        assert_eq!(picks.writes[row].len(), 2);
+                        assert_eq!(picks.writes[row][1].0.as_ref(), "tags");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_values_keep_shared_and_distinct_object_handles() {
+        let a = Variable::from(json!({"id":1}));
+        let b = Variable::from(json!({"id":1}));
+        let mut list = List {
+            rows: 3,
+            parts: Vec::new(),
+            parents: Vec::new(),
+        };
+        list.push(&[0, 2], Leaf::Any(Rc::from([a.clone(), b.clone()])));
+        list.push(&[2], Leaf::Any(Rc::from([a.clone()])));
+        // Exercise the offset-overflow fallback without a huge input.
+        for lists in [list.materialized(), list.finish()] {
+            let first = lists.materialize(0).as_array().unwrap();
+            let last = lists.materialize(2).as_array().unwrap();
+            assert!(Rc::ptr_eq(
+                &first.borrow()[0].as_object().unwrap(),
+                &a.as_object().unwrap()
+            ));
+            assert!(Rc::ptr_eq(
+                &first.borrow()[0].as_object().unwrap(),
+                &last.borrow()[1].as_object().unwrap()
+            ));
+            assert!(Rc::ptr_eq(
+                &last.borrow()[0].as_object().unwrap(),
+                &b.as_object().unwrap()
+            ));
+            assert_eq!(lists.materialize(1).to_value(), json!([]));
+        }
+    }
+
+    #[test]
+    fn first_list_route_uses_the_surviving_rows_of_atomic_trials() {
+        use inspect::ColumnEvent::Domain;
+        let table = Lookup::new(
+            Mode::First,
+            vec![],
+            vec![("all".into(), true), ("ok".into(), false)],
+            vec![
+                Rule {
+                    tests: vec![],
+                    values: vec![cell("n", 0), cell("10 / n > 0", 1)],
+                },
+                Rule {
+                    tests: vec![],
+                    values: vec![cell("n + 1", 2), cell("false", 3)],
+                },
+            ],
+        );
+        let columns = Columns::new(3).column("n", Column::new(Values::I64(&[1, 0, 2])));
+        let data = Data::input(&columns);
+        let ctx = EvaluationContext::default();
+        let mut runner = LaneRunner::new();
+        for trace in [false, true] {
+            let mut faults = Faults::empty(3);
+            let mut kernel = Kernel::new(&ctx, &mut runner, &mut faults, trace, false);
+            inspect::record_columns();
+            let mut picks = table.select(&mut kernel, &data, Demand::default());
+            let out = table.publish(&mut kernel, WaveInput::Staged(&data), &mut picks);
+            let log = inspect::columns();
+            assert!(log.contains(&Domain("table list route", 5)));
+            assert!(!faults.any());
+            if trace {
+                assert_eq!(
+                    picks.hits,
+                    Hits::Collect(vec![vec![0, 1], vec![1], vec![0, 1]])
+                );
+            }
+            for (row, expected) in [
+                json!({"all":[1, 2],"ok":true}),
+                json!({"all":[1],"ok":false}),
+                json!({"all":[2, 3],"ok":true}),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                assert_eq!(out.materialize_row(row).to_value(), expected);
+            }
+        }
     }
 
     #[test]
@@ -3177,7 +4469,7 @@ mod tests {
                 }
                 inspect::record_columns();
                 let mut picks = table.select(&mut kernel, &data, Demand::default());
-                let out = table.publish(&mut kernel, &data, &mut picks);
+                let out = table.publish(&mut kernel, WaveInput::Staged(&data), &mut picks);
                 let log = inspect::columns();
                 let count = |event| log.iter().filter(|e| **e == event).count();
                 assert_eq!(count(Domain("table rejection words", 2)), 1, "{log:?}");
@@ -3197,7 +4489,7 @@ mod tests {
                 for (row, number) in numbers.iter().enumerate() {
                     if prior && row == 64 {
                         assert_eq!(faults[row].as_ref().unwrap().stage, 23);
-                        assert!(picks.hits[row].is_empty());
+                        assert!(picks.hits.row(row).is_empty());
                         continue;
                     }
                     let (rule, value) = if *number == 0 {
@@ -3212,7 +4504,7 @@ mod tests {
                     };
                     assert_eq!(out.materialize_row(row).to_value(), expected);
                     if trace {
-                        assert_eq!(picks.hits[row], [rule]);
+                        assert_eq!(picks.hits.row(row), [rule]);
                     }
                 }
             }
@@ -3248,8 +4540,8 @@ mod tests {
                 let mut faults = Faults::empty(5);
                 let mut kernel = Kernel::new(&context, &mut runner, &mut faults, true, enhanced);
                 let picks = table.select(&mut kernel, &data, Demand::default());
-                assert_eq!(picks.hits[0], [0]);
-                assert!(picks.hits[1..].iter().all(Vec::is_empty));
+                assert_eq!(picks.hits.row(0), [0]);
+                assert!((1..5).all(|row| picks.hits.row(row).is_empty()));
                 for row in 0..5 {
                     let cast = mode == Mode::Ordered && matches!(row, 2 | 3);
                     assert_eq!(faults[row].as_ref().map(|f| f.stage), cast.then_some(3));
@@ -3297,7 +4589,7 @@ mod tests {
                 let mut kernel = Kernel::new(&context, &mut runner, &mut faults, true, enhanced);
                 inspect::record_columns();
                 let mut picks = table.select(&mut kernel, &data, Demand::default());
-                let out = table.publish(&mut kernel, &data, &mut picks);
+                let out = table.publish(&mut kernel, WaveInput::Staged(&data), &mut picks);
                 let log = inspect::columns();
                 let count = |event| log.iter().filter(|e| **e == event).count();
                 // The enhanced standard diagnostic shares its single issue
@@ -3361,7 +4653,7 @@ mod tests {
             let mut errors = Faults::empty(3);
             let mut kernel = Kernel::new(&ctx, &mut runner, &mut errors, true, false);
             let mut picks = table.select(&mut kernel, &data, Demand::default());
-            let out = table.publish(&mut kernel, &data, &mut picks);
+            let out = table.publish(&mut kernel, WaveInput::Staged(&data), &mut picks);
             if mode == Mode::Ordered {
                 assert_eq!(errors[1].as_ref().unwrap().stage, 2);
                 assert_eq!(
@@ -3370,7 +4662,7 @@ mod tests {
                 );
             } else {
                 assert!(errors.iter().all(Option::is_none));
-                assert_eq!(picks.hits[1], vec![1]);
+                assert_eq!(picks.hits.row(1), [1]);
                 assert_eq!(picks.cells[1], vec![(1, 0)]);
                 if mode == Mode::First {
                     assert_eq!(out.materialize_row(0).to_value(), json!({"x":10,"ok":true}));
@@ -3407,6 +4699,7 @@ mod tests {
             rules,
         );
         assert!(table.indexes[0].is_some());
+        assert!(!table.single_hit());
         let columns = Columns::new(3).column("n", Column::new(Values::I64(&[5, 10, 8])));
         let data = Data::input(&columns);
         let ctx = EvaluationContext::default();
@@ -3415,10 +4708,13 @@ mod tests {
             let mut errors = Faults::empty(3);
             let mut kernel = Kernel::new(&ctx, &mut runner, &mut errors, trace, false);
             let mut picks = table.select(&mut kernel, &data, Demand::default());
-            let out = table.publish(&mut kernel, &data, &mut picks);
+            let out = table.publish(&mut kernel, WaveInput::Staged(&data), &mut picks);
             assert!(errors.iter().all(Option::is_none));
             if trace {
-                assert_eq!(picks.hits, vec![vec![5, 9], vec![9], vec![8, 9]]);
+                assert_eq!(
+                    picks.hits,
+                    Hits::Collect(vec![vec![5, 9], vec![9], vec![8, 9]])
+                );
             } else {
                 assert!(picks.hits.is_empty() && picks.cells.is_empty());
             }
@@ -3436,6 +4732,283 @@ mod tests {
                 json!({"first":16,"all":[8,0]})
             );
         }
+    }
+
+    #[test]
+    fn collect_codes_identify_committed_literal_lists_until_a_receiver_escapes() {
+        use inspect::ColumnEvent::Domain;
+        let table = Lookup::new(
+            Mode::Collect,
+            vec![None],
+            vec![
+                ("n".into(), false),
+                ("tag".into(), false),
+                ("flag".into(), false),
+            ],
+            vec![
+                Rule {
+                    tests: vec![cell("x > 0", 0)],
+                    values: vec![cell("-1.250", 1), cell("null", 2), None],
+                },
+                Rule {
+                    tests: vec![Some(Cell::invalid(3))],
+                    values: vec![cell("99", 4)],
+                },
+                Rule {
+                    tests: vec![cell("x > 1", 5)],
+                    values: vec![cell("-1.25", 6), None, cell("true", 7)],
+                },
+                Rule {
+                    tests: vec![cell("x == 1", 8)],
+                    values: vec![None, cell("'first'", 9)],
+                },
+            ],
+        );
+        let x: Vec<_> = (0..128).map(|i| i % 4).collect();
+        let columns = Columns::new(x.len()).column("x", Column::new(Values::I64(&x)));
+        let data = Data::input(&columns);
+        let ctx = EvaluationContext::default();
+        let mut runner = LaneRunner::new();
+        for (trace, enhanced) in [(false, false), (true, false), (true, true)] {
+            let mut faults = Faults::empty(x.len());
+            let mut kernel = Kernel::new(&ctx, &mut runner, &mut faults, trace, enhanced);
+            inspect::record_columns();
+            let mut picks = table.select(&mut kernel, &data, Demand::default());
+            let out = table.publish(&mut kernel, WaveInput::Staged(&data), &mut picks);
+            assert!(inspect::columns().contains(&Domain("collect code rows", x.len())));
+            assert!(!faults.any());
+            let leaf = out.root().unwrap();
+            let Leaf::Records(records) = leaf else {
+                panic!()
+            };
+            let (codes, radix) = records.collect_codes().unwrap().view();
+            // The rejected rule contributes no batch. Equal lengths alone
+            // do not identify the same contributing rules.
+            assert_eq!(radix, 8);
+            assert_eq!(codes.len(), x.len());
+            for (row, &code) in codes.iter().enumerate() {
+                assert_eq!(code, [0, 5, 3, 3][row % 4]);
+            }
+            if trace {
+                assert_eq!(picks.hits.row(1), [0, 3]);
+                assert_eq!(picks.hits.row(2), [0, 2]);
+            }
+            assert_eq!(records.materialize(0).to_value(), json!([]));
+            let first = records.materialize(1).to_value();
+            assert_eq!(first[0].get("tag"), Some(&json!(null)));
+            assert_eq!(first[1], json!({"tag":"first"}));
+            let items = records.materialize(2).as_array().unwrap();
+            for (i, scale) in ["-1.250", "-1.25"].into_iter().enumerate() {
+                let n = items.borrow()[i].dot("n").unwrap();
+                assert_eq!(n.as_number().unwrap().to_string(), scale);
+            }
+            let second = items.borrow()[1].to_value();
+            assert!(second.get("tag").is_none());
+            assert_eq!(second["flag"], true);
+            assert!(records.pick(&[1, 2]).unwrap().collect_codes().is_none());
+            assert!(records
+                .retain_fields(|k| k != "n")
+                .unwrap()
+                .collect_codes()
+                .is_none());
+            let masked = Leaf::masked(leaf.clone(), &Rc::from([!1u64, u64::MAX]));
+            assert!(masked.records().unwrap().collect_codes().is_none());
+            assert!(records.collect_codes().is_some());
+            if enhanced {
+                let _ = leaf.materialize_column();
+            } else {
+                let lent = leaf.lane_rows(&Rc::new(()), Some(&[1]));
+                assert!(records.collect_codes().is_none());
+                lent[1].as_array().unwrap().borrow_mut().clear();
+            }
+            assert!(records.collect_codes().is_none());
+        }
+    }
+
+    #[test]
+    fn distinct_collects_group_only_literal_reads_and_scatter_in_caller_order() {
+        use inspect::ColumnEvent::Domain;
+        let table = Lookup::new(
+            Mode::Collect,
+            vec![None],
+            vec![("n".into(), false), ("tag".into(), false)],
+            vec![
+                Rule {
+                    tests: vec![cell("x > 0", 0)],
+                    values: vec![cell("1", 1), cell("'a'", 2)],
+                },
+                Rule {
+                    tests: vec![cell("x > 1", 3)],
+                    values: vec![cell("2", 4), cell("'b'", 5)],
+                },
+            ],
+        );
+        let reads = Expression::from(
+            LaneProgram::compile_many(
+                &[
+                    ("count", "len(res ?? [])"),
+                    ("tags", "map(res ?? [], #.tag)"),
+                    ("total", "sum(map(res ?? [], #.n))"),
+                    ("label", "s + (len(res ?? []) > 1 ? '-many' : '-few')"),
+                ],
+                true,
+            )
+            .unwrap(),
+        );
+        let objects =
+            Expression::from(LaneProgram::standard("{ tags: map(res ?? [], #.tag) }").unwrap());
+        let fails = Expression::from(
+            LaneProgram::compile_many(
+                &[
+                    ("first", "map(res ?? [], #.n == 2 ? #.n + {} : #.n)"),
+                    ("second", "len(res ?? []) > 0 ? 1 + {} : 0"),
+                ],
+                true,
+            )
+            .unwrap(),
+        );
+        let x: Vec<i64> = (0..128).map(|i| i % 3).collect();
+        let cols = Columns::new(x.len()).column("x", Column::new(Values::I64(&x)));
+        let data = Data::input(&cols);
+        let selected: Vec<_> = (0..x.len()).rev().chain([2, 1, 0, 2]).collect();
+        let ctx = EvaluationContext::default();
+        let mut runner = LaneRunner::new();
+        for trace in [false, true] {
+            let mut faults = Faults::empty(x.len());
+            let mut kernel = Kernel::new(&ctx, &mut runner, &mut faults, trace, trace);
+            let mut picks = table.select(&mut kernel, &data, Demand::default());
+            let lists = table.publish(&mut kernel, WaveInput::Staged(&data), &mut picks);
+            let records = lists.root().unwrap();
+            let mut input = Data::one("res".into(), records.clone());
+            for varying in [false, true, false] {
+                let mut labels = vec![Variable::from(json!("base")); x.len()];
+                if varying {
+                    labels[0] = Variable::from(json!("last"));
+                }
+                input.write("s".into(), Leaf::Any(labels.into()));
+                inspect::take_vectors();
+                inspect::record_columns();
+                let out = kernel.eval(&reads, &input, Some(&selected), 0, false);
+                let log = inspect::columns();
+                assert_eq!(
+                    inspect::take_vectors(),
+                    (1, if varying { selected.len() } else { 3 }),
+                    "{log:?}"
+                );
+                assert_eq!(
+                    log.contains(&Domain("distinct collect groups", 3)),
+                    !varying
+                );
+                for (at, &row) in selected.iter().enumerate() {
+                    let n = row % 3;
+                    assert_eq!(out[0].materialize(at).to_value(), n);
+                    assert_eq!(out[1].materialize(at).to_value(), json!(&["a", "b"][..n]));
+                    assert_eq!(out[2].materialize(at).to_value(), [0, 1, 3][n]);
+                    let label = if varying && row == 0 {
+                        "last-few"
+                    } else if n > 1 {
+                        "base-many"
+                    } else {
+                        "base-few"
+                    };
+                    assert_eq!(out[3].materialize(at).to_value(), label);
+                }
+            }
+            // Positions 128 and 131 are the same source row. Neither
+            // their dynamic objects nor their nested arrays may alias.
+            inspect::take_vectors();
+            let out = kernel.eval(&objects, &input, Some(&selected), 0, false);
+            assert_eq!(inspect::take_vectors(), (1, 3));
+            let first = out[0].materialize(128);
+            first
+                .dot("tags")
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .borrow_mut()
+                .clear();
+            first.dot_insert("mark", Variable::Bool(true));
+            assert_eq!(first.to_value(), json!({"tags":[],"mark":true}));
+            for position in [125, 131] {
+                assert_eq!(
+                    out[0].materialize(position).to_value(),
+                    json!({"tags":["a","b"]})
+                );
+            }
+            assert!(!kernel.failures.any());
+            inspect::take_vectors();
+            let _ = kernel.eval(&fails, &input, Some(&selected), 7, false);
+            assert_eq!(inspect::take_vectors(), (1, 3));
+            for row in 0..x.len() {
+                let expected = [None, Some(8), Some(7)][row % 3];
+                assert_eq!(faults[row].as_ref().map(|f| f.stage), expected);
+            }
+            let mut clean = Faults::empty(x.len());
+            let mut kernel = Kernel::new(&ctx, &mut runner, &mut clean, trace, trace);
+            for source in ["len(res ?? []) + rand(10)", "res"] {
+                let code = Expression::from(LaneProgram::standard(source).unwrap());
+                inspect::record_columns();
+                let _ = kernel.eval(&code, &input, None, 0, false);
+                assert!(!inspect::columns()
+                    .iter()
+                    .any(|e| matches!(e, Domain("distinct collect groups", _))));
+            }
+            assert!(!clean.any());
+        }
+    }
+
+    #[test]
+    fn collect_code_admission_bounds_width_and_rejects_nonliteral_or_partial_fields() {
+        use inspect::ColumnEvent::Domain;
+        let make = |value, count, overlap| {
+            let second = if overlap { "a.b" } else { "b" };
+            Lookup::new(
+                Mode::Collect,
+                vec![],
+                vec![("a".into(), false), (second.into(), false)],
+                vec![
+                    Rule {
+                        tests: vec![],
+                        values: vec![value],
+                    };
+                    count
+                ],
+            )
+        };
+        let ctx = EvaluationContext::default();
+        let mut runner = LaneRunner::new();
+        for (table, n, linked) in [
+            (make(cell("1", 0), 1, false), 63, true),
+            (make(cell("1", 0), 5, false), 64, true),
+            (make(cell("1", 0), 13, false), 128, false),
+            (make(cell("1", 0), 1, true), 128, false),
+            (make(cell("x", 0), 1, false), 128, false),
+            (make(cell("[1]", 0), 1, false), 128, false),
+            (make(Some(Cell::invalid(0)), 1, false), 128, false),
+        ] {
+            assert_eq!(table.literal_collect, linked);
+            let values = vec![1; n];
+            let columns = Columns::new(n).column("x", Column::new(Values::I64(&values)));
+            let data = Data::input(&columns);
+            let mut faults = Faults::empty(n);
+            let mut kernel = Kernel::new(&ctx, &mut runner, &mut faults, false, false);
+            inspect::record_columns();
+            let mut picks = table.select(&mut kernel, &data, Demand::default());
+            let out = table.publish(&mut kernel, WaveInput::Staged(&data), &mut picks);
+            assert!(!inspect::columns().contains(&Domain("collect code rows", n)));
+            assert!(out
+                .root()
+                .unwrap()
+                .records()
+                .unwrap()
+                .collect_codes()
+                .is_none());
+        }
+        let partial = Batch {
+            rows: Active::from_slice(&[0, 1]),
+            fields: smallvec::smallvec![(0, Some(Active::from_slice(&[0])), Leaf::nulls(1))],
+        };
+        assert!(CollectCodes::new(128, &[partial]).is_none());
     }
 
     #[test]
@@ -3468,7 +5041,7 @@ mod tests {
         let mut errors = Faults::empty(2);
         let mut kernel = Kernel::new(&ctx, &mut runner, &mut errors, true, true);
         let mut picks = table.select(&mut kernel, &data, Demand::default());
-        let result = table.publish(&mut kernel, &data, &mut picks);
+        let result = table.publish(&mut kernel, WaveInput::Staged(&data), &mut picks);
         assert!(errors.iter().all(Option::is_none));
         let records = result.materialize_field("").records().unwrap();
         assert_eq!(records.offsets(), [0, 2, 3]);
@@ -3514,7 +5087,7 @@ mod tests {
             let mut kernel = Kernel::new(&context, &mut runner, &mut faults, trace, enhanced);
             let mut picks = table.select(&mut kernel, &data, Demand::default());
             assert!(picks.writes.is_empty());
-            let result = table.publish(&mut kernel, &data, &mut picks);
+            let result = table.publish(&mut kernel, WaveInput::Staged(&data), &mut picks);
             let log = inspect::columns();
             assert_eq!(
                 log.contains(&Trace("trace table passes", 2)),
@@ -3683,7 +5256,7 @@ mod tests {
             let mut kernel = Kernel::new(&ctx, &mut runner, &mut faults, trace, true);
             inspect::record_columns();
             let mut picks = table.select(&mut kernel, &data, Demand::default());
-            let result = table.publish(&mut kernel, &data, &mut picks);
+            let result = table.publish(&mut kernel, WaveInput::Staged(&data), &mut picks);
             let log = inspect::columns();
             assert!(log.contains(&Domain("table rejection", 1)));
             assert!(!log.contains(&Domain("failure recorded", 1)));
@@ -3693,7 +5266,7 @@ mod tests {
             expected.next_u64(0, site);
             assert_eq!(ctx.next_u64(0, site), expected.next_u64(0, site));
             if trace {
-                assert_eq!(picks.hits[0], [1]);
+                assert_eq!(picks.hits.row(0), [1]);
                 assert_eq!(picks.cells[0], [(1, 0)]);
             }
         }
@@ -3745,7 +5318,7 @@ mod tests {
             let mut kernel = Kernel::new(&context, &mut runner, &mut faults, true, false);
             inspect::record_columns();
             let mut picks = table.select(&mut kernel, &data, Demand::default());
-            let output = table.publish(&mut kernel, &data, &mut picks);
+            let output = table.publish(&mut kernel, WaveInput::Staged(&data), &mut picks);
             let log = inspect::columns();
             assert_eq!(
                 log.contains(&Domain("table dense index", n)),
@@ -3771,9 +5344,9 @@ mod tests {
                 output.materialize_row(1).to_value(),
                 json!({"a":65,"b":42,"v":65})
             );
-            assert!(picks.hits[3].is_empty());
+            assert!(picks.hits.row(3).is_empty());
             for row in 4..n {
-                assert_eq!(picks.hits[row], [66]);
+                assert_eq!(picks.hits.row(row), [66]);
                 assert_eq!(output.materialize_row(row).to_value()["v"], 66);
             }
         }
@@ -3802,7 +5375,7 @@ mod tests {
             let mut faults = Faults::empty(2);
             let mut kernel = Kernel::new(&context, &mut runner, &mut faults, trace, enhanced);
             let mut picks = table.select(&mut kernel, &data, Demand::default());
-            let output = table.publish(&mut kernel, &data, &mut picks);
+            let output = table.publish(&mut kernel, WaveInput::Staged(&data), &mut picks);
             // V1's ordinary policy selector intersects indexed candidate
             // sets first. Its enhanced observer inspects every column.
             assert_eq!(faults[0].as_ref().unwrap().stage, 17);

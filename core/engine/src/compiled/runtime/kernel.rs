@@ -1,9 +1,11 @@
 //! The only expression call convention in the runtime. The columns own
 //! their buffers through the end of the Lane call, including list children.
+use super::distinct::Distinct;
 use super::faults::Capture;
 use super::scratch::{Bound, Outs, Scopes};
 use super::*;
 use crate::compiled::census::Census;
+use crate::compiled::core::list::Offsets;
 use crate::compiled::leaf::{
     ArmRows, Arms, Array, Bits, Destinations, Leaf, LengthBinding, NativePlan, NativeView,
     PackedList,
@@ -128,7 +130,7 @@ impl Compute {
 }
 
 // A direct table path has no local scope or root reads. The header may
-// borrow a typed field, but a member, missing path or unsupported storage
+// borrow a scalar field, but a member, missing path or unsupported storage
 // still needs Lane. Keep the probe tied to its expression and live input
 // through that issue, including on the unregistered diagnostic path.
 pub(super) struct PathProbe<'d, 'a> {
@@ -154,7 +156,8 @@ impl<'d, 'a> PathProbe<'d, 'a> {
         let [data::Read::Field(slot)] = self.positions.as_slice() else {
             return None;
         };
-        Some(&self.input.fields[*slot].1)
+        let field = &self.input.fields[*slot].1;
+        (field.len() == self.input.rows).then_some(field)
     }
 
     pub(super) fn eval(
@@ -460,7 +463,7 @@ mod predicate_tests {
                 &choice,
                 4,
                 Candidates::Dense(4),
-                plan::ChoiceDelivery::Groups,
+                &plan::ChoiceDelivery::Groups,
                 |_, _, selection, arm, _| {
                     assert!(selection.is_none());
                     assert_eq!(arm, 0);
@@ -746,6 +749,53 @@ struct Invocation<'s, 'a> {
 }
 
 impl Invocation<'_, '_> {
+    fn distinct(
+        &self,
+        columns: &Columns<'_>,
+        objects: &[(usize, RecordBinding<'_>)],
+    ) -> Option<Distinct> {
+        if self.count < Distinct::MIN_ROWS
+            || !self.program.distinct_inputs()
+            || !matches!(self.scopes, Scopes::Blank { .. })
+            || matches!(self.capture, Capture::Resume(_))
+        {
+            return None;
+        }
+        let selection = self.scopes.subset();
+        let operands = columns.iter().map(|(_, col)| *col);
+        if objects.is_empty() {
+            if !self.program.scalar() {
+                return None;
+            }
+            return Distinct::bind(operands, self.count, selection);
+        }
+        // Only packed observations of the original literal directory are
+        // interchangeable. A borrowed return or a shared item would instead
+        // have to name the particular receiver of each logical caller.
+        if !self.program.record_returns().is_empty() {
+            return None;
+        }
+        let mut records = SmallVec::<[_; 2]>::new();
+        for &(slot, ref binding) in objects {
+            if !matches!(binding, RecordBinding::Packed(_))
+                || self.program.exposure(slot) == expression::Exposure::Value
+                || self
+                    .inputs
+                    .register(slot)
+                    .is_some_and(|(file, reg)| file.deferred(reg))
+            {
+                return None;
+            }
+            let Leaf::Records(source) = self.inputs.get(slot) else {
+                return None;
+            };
+            records.push((slot, source.collect_codes()?));
+        }
+        let groups = Distinct::with_records(operands, self.count, selection, &records)?;
+        Census::domain("distinct collect groups", groups.first.len(), 0);
+        Some(groups)
+    }
+
     fn specialize<'d>(
         &self,
         columns: &Columns<'_>,
@@ -1995,6 +2045,7 @@ impl<'k, 'a> Kernel<'k, 'a> {
         objects: &[(usize, RecordBinding<'_>)],
         indexed: Option<&(usize, domain::IndexedReturn<'a>)>,
     ) -> Evaluation<'a> {
+        let grouped = call.distinct(columns, objects);
         let Invocation {
             program,
             inputs,
@@ -2006,6 +2057,13 @@ impl<'k, 'a> Kernel<'k, 'a> {
             ..
         } = call;
         let selection = scopes.subset();
+        let (selection, count) = if let Some(group) = &grouped {
+            Census::domain("distinct expression rows", count, 0);
+            (Some(group.first.as_ref()), group.first.len())
+        } else {
+            (selection, count)
+        };
+        let mut rejected = Vec::<Option<Failure>>::new();
         let code = special.unwrap_or(program.lane());
         Census::movement("program vector", count, 0);
         if Census::on() {
@@ -2044,7 +2102,7 @@ impl<'k, 'a> Kernel<'k, 'a> {
             sites,
             objects,
             selection,
-            !returning,
+            !returning && grouped.is_none(),
             move || {
                 let destination = slot;
                 &mut **destination.insert(Outs::take())
@@ -2053,10 +2111,18 @@ impl<'k, 'a> Kernel<'k, 'a> {
                 if returning {
                     Bits::set(valid.get_or_insert_with(|| Bits::ones(count)), local, false);
                 }
-                capture.record(failures, scopes.caller(local), || {
+                let failure = || {
                     let err = IsolateError::VMError { source: error.vm() };
                     Failure::new(stage.saturating_add(at), Reason::Evaluation(Rc::new(err)))
-                });
+                };
+                if grouped.is_some() {
+                    if rejected.is_empty() {
+                        rejected.resize(count, None);
+                    }
+                    rejected[local].get_or_insert_with(failure);
+                } else {
+                    capture.record(failures, scopes.caller(local), failure);
+                }
             },
         );
         if let Some(value) = cell {
@@ -2064,6 +2130,32 @@ impl<'k, 'a> Kernel<'k, 'a> {
             return Evaluation::Cell(value);
         }
         let mut outs = scratch.expect("Lane column output");
+        if let Some(group) = &grouped {
+            // Every caller retains its own first-error slot and observation.
+            // Scatter failures in logical order, including repeated picks.
+            if !rejected.is_empty() {
+                for (local, &id) in group.groups.iter().enumerate() {
+                    if let Some(fault) = &rejected[id] {
+                        capture.record(failures, scopes.caller(local), || fault.clone());
+                    }
+                }
+            }
+            let mut values: Outputs<'a> = outs
+                .iter_mut()
+                .map(|out| {
+                    let leaf = Leaf::output(out);
+                    if program.scalar() || leaf.known_scalar() {
+                        leaf.borrow_rows(&group.groups)
+                    } else {
+                        leaf.pick(&group.groups)
+                    }
+                })
+                .collect();
+            if !program.scalar() {
+                Leaf::isolate_repeats(&mut values, group.groups.len());
+            }
+            return Evaluation::Columns(values);
+        }
         if !returning {
             return Evaluation::extract(&mut outs);
         }
@@ -2123,7 +2215,7 @@ impl<'k, 'a> Kernel<'k, 'a> {
         &mut self,
         choice: &Choice,
         input: &Data<'a>,
-        delivery: plan::ChoiceDelivery,
+        delivery: &plan::ChoiceDelivery,
     ) -> (Decisions, Vec<Vec<u8>>) {
         let active = if self.failures.any() {
             Candidates::Rows(self.active(input.rows).into())
@@ -2146,7 +2238,7 @@ impl<'k, 'a> Kernel<'k, 'a> {
         choice: &Choice,
         rows: usize,
         active: Candidates,
-        delivery: plan::ChoiceDelivery,
+        delivery: &plan::ChoiceDelivery,
         evaluate: impl FnMut(
             &mut Self,
             &Expression,
@@ -2159,6 +2251,7 @@ impl<'k, 'a> Kernel<'k, 'a> {
         let mut hits = (!group).then(|| Hits::empty(choice.first, rows));
         let (groups, passes) = self.route(
             choice,
+            delivery,
             rows,
             active,
             self.enhanced,
@@ -2177,6 +2270,105 @@ impl<'k, 'a> Kernel<'k, 'a> {
     pub(super) fn route(
         &mut self,
         choice: &Choice,
+        delivery: &plan::ChoiceDelivery,
+        rows: usize,
+        active: Candidates,
+        diagnostics: bool,
+        mut evaluate: impl FnMut(
+            &mut Self,
+            &Expression,
+            Option<&[usize]>,
+            usize,
+            &Capture<'_>,
+        ) -> Evaluation<'a>,
+        mut hit: Option<impl FnMut(usize, usize)>,
+    ) -> (Groups, Vec<Vec<u8>>) {
+        // Enhanced first-hit diagnostics also observe skipped predicates.
+        // Those sites retain their individual, independently masked issues.
+        let program = match delivery {
+            plan::ChoiceDelivery::Switch(p)
+                if active.len() != 0 && !(diagnostics && choice.first) =>
+            {
+                p
+            }
+            _ => return self.route_from(choice, 0, rows, active, diagnostics, evaluate, hit),
+        };
+        let hit = hit.as_mut().expect("routing destination");
+        let selection = active.selection();
+        let row = |i| selection.map_or(i, |rows| rows[i]);
+        // The fused operand follows the original predicates in
+        // the register file. Keep their indices for continuations.
+        let slot = choice.tests.len();
+        Census::domain("fused switch rows", active.len(), 0);
+        if choice.first {
+            use rust_decimal::prelude::ToPrimitive;
+            let pending =
+                std::cell::RefCell::new(std::collections::BTreeMap::<usize, Active>::new());
+            let resume = |row: usize, site: usize| {
+                let next = site - slot + 1;
+                if next < slot {
+                    pending.borrow_mut().entry(next).or_default().push(row);
+                }
+            };
+            match evaluate(self, program, selection, slot, &Capture::Resume(&resume)) {
+                Evaluation::Cell(value) => {
+                    if let Some(arm) = value.as_number() {
+                        hit(row(0), arm.to_usize().expect("linked arm index"));
+                    }
+                }
+                Evaluation::Columns(values) => {
+                    let column = values[0].materialize_lane_column();
+                    for i in 0..active.len() {
+                        if !column.valid(i) {
+                            continue;
+                        }
+                        if let Some((arm, 0)) = column.parts(i) {
+                            hit(row(i), arm as usize);
+                        } else if let Some(arm) = column.number(i) {
+                            hit(row(i), arm.to_usize().expect("linked arm index"));
+                        }
+                    }
+                }
+            }
+            // A graph treats an invalid predicate as a miss. Only
+            // the failing rows visit the remaining tests, once.
+            for (start, rows_at_fault) in pending.into_inner() {
+                Census::domain("switch resumed rows", rows_at_fault.len(), 0);
+                self.route_from(
+                    choice,
+                    start,
+                    rows,
+                    Candidates::Rows(rows_at_fault.into()),
+                    false,
+                    &mut evaluate,
+                    Some(&mut *hit),
+                );
+            }
+            return (Groups::new(), Vec::new());
+        }
+        let results = evaluate(self, program, selection, slot, &Capture::Ignore).columns();
+        let mut passes = if diagnostics {
+            vec![vec![0; slot]; rows]
+        } else {
+            Vec::new()
+        };
+        for (arm, values) in results.iter().enumerate() {
+            for i in 0..active.len() {
+                if values.boolean(i) == Some(true) {
+                    hit(row(i), arm);
+                    if diagnostics {
+                        passes[row(i)][arm] = 1;
+                    }
+                }
+            }
+        }
+        (Groups::new(), passes)
+    }
+
+    fn route_from(
+        &mut self,
+        choice: &Choice,
+        start: usize,
         rows: usize,
         mut active: Candidates,
         diagnostics: bool,
@@ -2215,7 +2407,7 @@ impl<'k, 'a> Kernel<'k, 'a> {
         let mut skipped = Active::new();
         let capture = Capture::suppression(choice.suppress);
 
-        for (arm, test) in choice.tests.iter().enumerate() {
+        for (arm, test) in choice.tests.iter().enumerate().skip(start) {
             // Extra diagnostics can read only untouched rows of a pure
             // predicate. An unreachable failure cannot change the choice.
             if !skipped.is_empty() {
@@ -2491,10 +2683,13 @@ impl Failure {
     }
 }
 
-// First-hit choices carry a single ordinal per row, including across
-// graph edges and lazy policy writers. Only collect needs a list per row.
+// First-hit choices and graph table transitions carry a single
+// ordinal per row. A miss still owns its position in the wave.
+pub(super) type FirstHits = SmallVec<[Option<usize>; 1]>;
+
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(super) enum Hits {
-    First(SmallVec<[Option<usize>; 1]>),
+    First(FirstHits),
     Collect(Vec<Vec<usize>>),
 }
 
@@ -2516,6 +2711,13 @@ impl Hits {
         }
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        match self {
+            Self::First(arms) => arms.is_empty(),
+            Self::Collect(arms) => arms.is_empty(),
+        }
+    }
+
     pub(super) fn push(&mut self, row: usize, arm: usize) {
         match self {
             Self::First(arms) => arms[row] = Some(arm),
@@ -2523,7 +2725,7 @@ impl Hits {
         }
     }
 
-    fn pick(self, rows: &[usize]) -> Self {
+    pub(super) fn pick(self, rows: &[usize]) -> Self {
         match self {
             Self::First(arms) => Self::First(rows.iter().map(|&i| arms[i]).collect()),
             Self::Collect(mut arms) => {
@@ -2565,7 +2767,7 @@ impl<'a> Picks<'a> {
         match &step.action.op {
             Op::Lookup(t) => Self::Table(t.select(kernel, data, step.plan.lookup)),
             Op::Choose(c) => {
-                let (decisions, passes) = kernel.choose(c, data, plan::ChoiceDelivery::Rows);
+                let (decisions, passes) = kernel.choose(c, data, &plan::ChoiceDelivery::Rows);
                 Self::Choice(decisions.into_hits(data.rows), passes)
             }
             _ => Self::None,
@@ -2575,7 +2777,7 @@ impl<'a> Picks<'a> {
     pub(super) fn matched(&self, condition: Condition, i: usize) -> bool {
         match (self, condition) {
             (Self::Choice(hits, _), Condition::Hit(arm)) => hits.row(i).binary_search(&arm).is_ok(),
-            (Self::Table(p), Condition::Hit(arm)) => p.hits[i].binary_search(&arm).is_ok(),
+            (Self::Table(p), Condition::Hit(arm)) => p.hits.row(i).binary_search(&arm).is_ok(),
             (Self::Table(p), Condition::Cell(r, c)) => p.cells[i].binary_search(&(r, c)).is_ok(),
             _ => false,
         }
@@ -2650,12 +2852,14 @@ impl<'a> Kernel<'_, 'a> {
     pub(super) fn apply(
         &mut self,
         step: &LinkedStep,
-        data: &Data<'a>,
+        issue: data::WaveInput<'_, 'a>,
         observations: &mut [Facts<'a>],
         picks: Picks<'a>,
         compact: &mut events::Payload<'a>,
+        collected: Option<(&Offsets, &mut Option<observation::Collected>)>,
     ) -> (Data<'a>, Option<Hits>) {
         let observe = self.trace;
+        let data = issue.read();
         let n = data.rows;
         let result;
         let mut routes = None;
@@ -2663,7 +2867,12 @@ impl<'a> Kernel<'_, 'a> {
             Op::Compute(op) => {
                 let leaves = self.eval(&op.program, data, None, 0, false);
                 if observe {
-                    let columns = observation::Results::columns(&leaves);
+                    let columns = collected
+                        .filter(|_| !self.failures.any())
+                        .and_then(|(offsets, view)| {
+                            observation::Collected::capture(&leaves, offsets, view)
+                        })
+                        .unwrap_or_else(|| observation::Results::columns(&leaves));
                     if observations.is_empty() {
                         debug_assert!(step.observation.full());
                         *compact = events::Payload::Results(columns);
@@ -2681,28 +2890,46 @@ impl<'a> Kernel<'_, 'a> {
                 result = op.result(n, leaves);
             }
             Op::Lookup(lookup) => {
+                let demand = if observe && observations.is_empty() {
+                    lookup::Demand::FirstTrace
+                } else {
+                    step.plan.lookup
+                };
                 let mut picks = match picks {
-                    Picks::None => lookup.select(self, data, step.plan.lookup),
+                    Picks::None => lookup.select(self, data, demand),
                     Picks::Table(picks) => picks,
                     _ => unreachable!("linked table"),
                 };
-                result = lookup.publish(self, data, &mut picks);
+                result = lookup.publish(self, issue, &mut picks);
                 if observe {
-                    for (i, f) in observations.iter_mut().enumerate() {
-                        f.hits = std::mem::take(&mut picks.hits[i]);
-                        f.cells = std::mem::take(&mut picks.cells[i]);
-                        if let Some(passes) = picks.passes.get_mut(i) {
-                            f.passes = std::mem::take(passes);
+                    match picks.hits {
+                        Hits::First(hits) => {
+                            debug_assert!(observations.is_empty());
+                            observation::movement("trace compact table rows", hits.len(), 0);
+                            *compact = events::Payload::Table {
+                                hits,
+                                #[cfg(test)]
+                                table: lookup.clone(),
+                            };
                         }
-                        if let Some(writes) = picks.writes.get_mut(i) {
-                            f.writes = std::mem::take(writes);
+                        Hits::Collect(hits) => {
+                            for (i, (f, ids)) in observations.iter_mut().zip(hits).enumerate() {
+                                f.hits = ids;
+                                f.cells = std::mem::take(&mut picks.cells[i]);
+                                if let Some(passes) = picks.passes.get_mut(i) {
+                                    f.passes = std::mem::take(passes);
+                                }
+                                if let Some(writes) = picks.writes.get_mut(i) {
+                                    f.writes = std::mem::take(writes);
+                                }
+                            }
                         }
                     }
                 }
             }
             Op::Choose(choice) => {
                 let (decisions, flags) = match picks {
-                    Picks::None => self.choose(choice, data, step.plan.choice),
+                    Picks::None => self.choose(choice, data, &step.plan.choice),
                     Picks::Choice(hits, passes) => (Decisions::Rows(hits), passes),
                     _ => unreachable!("linked choice"),
                 };

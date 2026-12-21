@@ -188,7 +188,11 @@ fn imported_match_lengths_keep_disjoint_array_and_string_results() {
         let (out, docs) = plan.evaluate_columns(&artifact, &"main".into(), &input, &context, trace);
         let log = inspect::columns();
         assert!(out.errors.iter().all(Option::is_none), "{log:?}");
-        assert!(log.contains(&Domain("Lane length rows", 4)), "{log:?}");
+        if trace {
+            assert!(log.contains(&Domain("Lane length rows", 4)), "{log:?}");
+        } else {
+            assert!(log.contains(&Domain("fused choice sites", 4)), "{log:?}");
+        }
         assert!(
             !log.iter().any(|e| matches!(e, Domain("woven cells", _))),
             "{log:?}"
@@ -441,7 +445,7 @@ fn different_arms_share_imported_table_but_retain_their_picks() {
 }
 
 #[test]
-fn chained_matches_consume_singleton_predicates_without_publishing_them() {
+fn imported_matches_fuse_or_consume_singleton_predicates_for_tracing() {
     use crate::workspace::EvaluateRequest;
     use inspect::ColumnEvent::Domain;
 
@@ -478,11 +482,17 @@ fn chained_matches_consume_singleton_predicates_without_publishing_them() {
         let log = inspect::columns();
         let count = |name, rows| log.iter().filter(|e| **e == Domain(name, rows)).count();
         assert!(joined.errors.iter().all(Option::is_none), "{log:?}");
-        assert_eq!(count("register choice predicate", 4), 2, "{log:?}");
-        assert_eq!(count("register choice value", 2), 4, "{log:?}");
-        assert_eq!(count("choice typed rows", 4), 2, "{log:?}");
-        assert_eq!(count("choice scaled destination", 4), 2, "{log:?}");
-        assert_eq!(count("Lane inline descriptors", 1), 6, "{log:?}");
+        if trace {
+            assert_eq!(count("register choice predicate", 4), 2, "{log:?}");
+            assert_eq!(count("register choice value", 2), 4, "{log:?}");
+            assert_eq!(count("choice typed rows", 4), 2, "{log:?}");
+            assert_eq!(count("choice scaled destination", 4), 2, "{log:?}");
+            assert_eq!(count("Lane inline descriptors", 1), 6, "{log:?}");
+        } else {
+            assert_eq!(count("fused choice sites", 8), 1, "{log:?}");
+            assert_eq!(count("register choice predicate", 4), 0);
+            assert_eq!(count("Lane inline descriptors", 1), 1, "{log:?}");
+        }
         assert!(
             !log.iter().any(|e| matches!(
                 e,
@@ -514,11 +524,17 @@ fn chained_matches_consume_singleton_predicates_without_publishing_them() {
             assert!(out.errors[0].is_none(), "{:?}", out.errors);
             assert_eq!(out.row(0).to_value(), expected.output.to_value());
             let count = |name| log.iter().filter(|e| **e == Domain(name, 1)).count();
-            assert_eq!(count("register choice predicate"), 2, "{log:?}");
-            assert_eq!(count("Lane predicate cell"), 2, "{log:?}");
-            assert_eq!(count("Lane cell published"), 2, "{log:?}");
-            assert_eq!(count("Lane inline descriptors"), 4, "{log:?}");
-            assert_eq!(count("choice uniform rows"), 2, "{log:?}");
+            if trace {
+                assert_eq!(count("register choice predicate"), 2, "{log:?}");
+                assert_eq!(count("Lane predicate cell"), 2, "{log:?}");
+                assert_eq!(count("Lane cell published"), 2, "{log:?}");
+                assert_eq!(count("Lane inline descriptors"), 4, "{log:?}");
+                assert_eq!(count("choice uniform rows"), 2, "{log:?}");
+            } else {
+                assert!(log.contains(&Domain("fused choice sites", 2)), "{log:?}");
+                assert_eq!(count("Lane inline descriptors"), 1, "{log:?}");
+                assert_eq!(count("Lane predicate cell"), 0);
+            }
             assert_eq!(count("choice output mapping"), 0, "{log:?}");
             if trace {
                 let document = traces[0].as_ref().unwrap().as_v1().unwrap().to_value();
@@ -558,7 +574,11 @@ fn linked_arms_report_the_original_predicate_or_value_without_replay() {
             trace,
         );
         let code = inspect::instructions();
-        assert!(code.contains(&Issued::Choose), "{code:?}");
+        if trace {
+            assert!(code.contains(&Issued::Choose), "{code:?}");
+        } else {
+            assert_eq!(code, [Issued::Compute]);
+        }
         // Division by zero returns null. It is the comparison of
         // that null with a number that raises a type error.
         for (row, seed) in seeds.iter().enumerate() {
@@ -1105,8 +1125,8 @@ fn standalone_member_match_commits_directly_or_retains_traced_indices() {
         assert_eq!(out.row(1).to_value()["acct"]["total"], 0);
         let error = out.errors[2].as_ref().expect("selection fault").to_string();
         assert!(error.contains("10 / (len(item.code) - 4) > 0"), "{error}");
-        assert!(code.contains(&Issued::Choose));
-        assert!(code.contains(&Issued::Commit));
+        assert_eq!(code.contains(&Issued::Choose), trace);
+        assert_eq!(code.contains(&Issued::Commit), trace);
         if trace {
             assert!(traces[0].is_some() && traces[1].is_some());
         }
@@ -1730,6 +1750,234 @@ mod dialects {
     }
 
     #[test]
+    fn indexed_rank_goal_keeps_both_member_writers_projected() {
+        use inspect::ColumnEvent::Domain;
+
+        let main = json!({"blocks":[
+            {"id":"team","type":"dataModel","props":{"data":{
+                "name":"team","scope":"entity","properties":[
+                    {"id":"members","name":"players","type":"relationship","target":"player","array":true}
+                ]
+            }}},
+            {"id":"player","type":"dataModel","props":{"data":{
+                "name":"player","scope":"entity","properties":[
+                    {"id":"points","name":"points","type":"number"}
+                ]
+            }}},
+            {"id":"probe","type":"dataModel","props":{"data":{
+                "name":"probe","scope":"entity","properties":[
+                    {"id":"use","name":"use","type":"boolean"}
+                ]
+            }}},
+            {"id":"score","type":"expression","props":{"data":{
+                "key":"player.score","value":"round(player.points * 1.50, 1) - 31"
+            }}},
+            {"id":"rank","type":"expression","props":{"data":{
+                "key":"player.rank","value":"count(team.players as peer, peer.score <= player.score) + 1"
+            }}},
+            {"id":"ranks","type":"expression","props":{"data":{
+                "key":"team.ranks","value":"map(team.players as p, p.rank)"
+            }}},
+            {"id":"result","type":"expression","props":{"data":{
+                "key":"probe.result","value":"probe.use ? team.ranks : null"
+            }}},
+            {"id":"first","type":"expression","props":{"data":{
+                "key":"team.first","value":"team.players[0].rank ?? 0"
+            }}}
+        ]});
+        let artifact = documents(&[("main", main)]);
+        let goals = [
+            "player.score",
+            "player.rank",
+            "team.ranks",
+            "probe.result",
+            "team.first",
+        ];
+        let points = [2, 4, 2].repeat(98);
+        let offsets: Vec<_> = (0..=98).map(|row| row * 3).chain([294]).collect();
+        let fields = [("points", Column::new(Values::I64(&points)))];
+        let players = Column::new(Values::Struct {
+            fields: &fields,
+            len: points.len(),
+        });
+        let columns = Columns::new(99)
+            .column(
+                "team.players",
+                Column::new(Values::List {
+                    offsets: &offsets,
+                    child: (&players).into(),
+                }),
+            )
+            .column(
+                "probe.use",
+                Column::new(Values::Bool {
+                    bits: &[0x5555_5555_5555_5555; 2],
+                    offset: 0,
+                }),
+            );
+        let inputs: Vec<_> = offsets
+            .windows(2)
+            .enumerate()
+            .map(|(row, span)| {
+                let players: Vec<_> = points[span[0] as usize..span[1] as usize]
+                    .iter()
+                    .map(|points| json!({"points":points}))
+                    .collect();
+                json!({"team":{"players":players},"probe":{"use":row % 2 == 0}})
+            })
+            .collect();
+        let expected = compare(&artifact, &goals, &inputs, &columns);
+        assert_eq!(expected[0]["team"]["first"], 3);
+        assert_eq!(expected[98]["team"]["first"], 0);
+        let goals: Vec<_> = goals.into_iter().map(Arc::<str>::from).collect();
+        let plan = PolicyPlan::compile(&artifact, goals.into());
+        let context = EvaluationContext::default();
+        for trace in [false, true] {
+            inspect::record_columns();
+            let (out, traces) =
+                plan.evaluate_columns(&artifact, &"main".into(), &columns, &context, trace);
+            let log = inspect::columns();
+            let count = |name: &str| {
+                log.iter()
+                    .map(|event| match event {
+                        Domain(key, rows) if *key == name => *rows,
+                        _ => 0,
+                    })
+                    .sum::<usize>()
+            };
+            assert_eq!(count("independent member rows"), 588, "{log:?}");
+            assert_eq!(count("peer field rows"), 294, "{log:?}");
+            assert_eq!(count("record item objects"), 0, "{log:?}");
+            for (row, want) in expected.iter().enumerate() {
+                assert!(out.errors[row].is_none(), "{:?}", out.errors[row]);
+                assert_eq!(&out.row(row).to_value(), want);
+                if trace {
+                    let doc = traces[row].as_ref().unwrap().as_v1().unwrap().to_value();
+                    let events = doc["executions"].as_array().unwrap();
+                    assert!(events.iter().any(|e| e["block"] == "first"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_table_prefix_shares_visits_only_with_its_sole_direct_consumer() {
+        use inspect::ColumnEvent::{Domain, Visit};
+        let main = json!({"blocks":[
+            {"id":"acct","type":"dataModel","props":{"data":{
+                "name":"acct","scope":"entity","properties":[
+                    {"id":"seed","name":"seed","type":"number"}
+                ]
+            }}},
+            {"id":"prices","type":"decisionTable","props":{"data":{
+                "hitPolicy":"first","inputs":[{"id":"s","name":"","field":"acct.seed"}],
+                "outputs":[{"id":"a","name":"","field":"acct.a"},{"id":"b","name":"","field":"acct.b"}],
+                "rules":[
+                    {"_id":"pos","s":"100 / $ > 0","a":"acct.seed * 2","b":"3"},
+                    {"_id":"rest","s":"","a":"0","b":"1"}
+                ]
+            }}},
+            {"id":"sum","type":"expression","props":{"data":{
+                "key":"acct.total","value":"acct.a + acct.b"
+            }}},
+            {"id":"answer","type":"match","props":{"data":{
+                "key":"acct.result","arms":[
+                    {"id":"yes","condition":"acct.seed >= 0","value":"acct.total"},
+                    {"id":"no","condition":"","value":"0"}
+                ]
+            }}},
+            {"id":"other","type":"expression","props":{"data":{
+                "key":"acct.other","value":"acct.a + 1"
+            }}},
+            {"id":"arm","type":"match","props":{"data":{
+                "key":"acct.extra","arms":[
+                    {"id":"yes","condition":"acct.seed < 0","value":"acct.a"},
+                    {"id":"no","condition":"","value":"0"}
+                ]
+            }}}
+        ]});
+        let artifact = documents(&[("main", main)]);
+        let rows = [2, -1, 3].map(|seed| json!({"acct":{"seed":seed}}));
+        let columns = Columns::new(3).column("acct.seed", Column::new(Values::I64(&[2, -1, 3])));
+        for extra in [None, Some("acct.a"), Some("acct.other"), Some("acct.extra")] {
+            let mut goals = vec!["acct.result", "acct.total"];
+            goals.extend(extra);
+            let expected = compare(&artifact, &goals, &rows, &columns);
+            inspect::record_columns();
+            let goals: Vec<Arc<str>> = goals.into_iter().map(Arc::from).collect();
+            let plan = PolicyPlan::compile(&artifact, goals.into());
+            let linked = inspect::columns();
+            assert_eq!(
+                linked.contains(&Domain("policy private predecessors", 1)),
+                extra.is_none(),
+                "{extra:?} {linked:?}"
+            );
+            inspect::record_columns();
+            let (out, traces) = plan.evaluate_columns(
+                &artifact,
+                &"main".into(),
+                &columns,
+                &EvaluationContext::default(),
+                true,
+            );
+            let log = inspect::columns();
+            let visits: Vec<_> = log
+                .iter()
+                .filter_map(|event| match event {
+                    Visit { target, rows } => Some((target, rows.as_slice())),
+                    _ => None,
+                })
+                .collect();
+            let width = if extra.is_none() { 1 } else { 2 };
+            assert_eq!(visits.len(), width * 2, "{extra:?} {log:?}");
+            for (first, later) in visits[..width].iter().zip(&visits[width..]) {
+                assert_eq!(first.0, later.0);
+                assert_eq!(first.1, [0, 2]);
+                assert_eq!(later.1, [1]);
+            }
+            for (row, want) in expected.iter().enumerate() {
+                assert_eq!(&out.row(row).to_value(), want);
+                let doc = traces[row].as_ref().unwrap().as_v1().unwrap().to_value();
+                let events = doc["executions"].as_array().unwrap();
+                let blocks: Vec<_> = events
+                    .iter()
+                    .map(|e| e["block"].as_str().unwrap())
+                    .collect();
+                let mut ordered = if row == 1 {
+                    vec!["answer", "prices", "sum"]
+                } else {
+                    vec!["prices", "sum", "answer"]
+                };
+                match extra {
+                    Some("acct.other") => ordered.push("other"),
+                    Some("acct.extra") => ordered.push("arm"),
+                    _ => {}
+                }
+                assert_eq!(blocks, ordered);
+            }
+        }
+        // The selected table faults before the sum. A later goal still
+        // visits the remaining request without retrying the failed row.
+        let goals = vec!["acct.result".into(), "acct.total".into()];
+        let plan = PolicyPlan::compile(&artifact, goals.into());
+        let columns = Columns::new(3).column("acct.seed", Column::new(Values::I64(&[2, 0, -1])));
+        let (out, _) = plan.evaluate_columns(
+            &artifact,
+            &"main".into(),
+            &columns,
+            &EvaluationContext::default(),
+            true,
+        );
+        let error = out.errors[1].as_ref().unwrap().to_string();
+        assert!(
+            error.contains("prices") && error.contains("100 / $ > 0"),
+            "{error}"
+        );
+        assert_eq!(out.row(0).to_value()["acct"]["total"], 7);
+        assert_eq!(out.row(2).to_value()["acct"]["total"], 1);
+    }
+
+    #[test]
     fn lazy_peer_reductions_read_the_published_scores_across_imports() {
         use crate::compiled::input::Input;
         use inspect::ColumnEvent::Domain;
@@ -1826,7 +2074,13 @@ mod dialects {
             let expected = compare(&artifact, &order, &inputs, &columns);
             assert_eq!(expected[0]["team"]["ranks"], ranks);
             let goals: Vec<_> = order.into_iter().map(Arc::<str>::from).collect();
+            inspect::record_columns();
             let plan = PolicyPlan::compile(&artifact, goals.into());
+            let linked = inspect::columns();
+            assert!(
+                linked.contains(&Domain("policy private predecessors", 2)),
+                "{linked:?}"
+            );
             if order[0] == "probe.result" {
                 check_conditional_peer_rejoin(&artifact, &plan);
             }
@@ -1952,12 +2206,13 @@ mod dialects {
                         _ => None,
                     })
                     .collect();
-                assert_eq!(visits.len(), 6, "{log:?}");
-                for (first, later) in visits[..3].iter().zip(&visits[3..]) {
-                    assert_eq!(first.0, later.0);
-                    assert_eq!(first.1, [0, 3, 4]);
-                    assert_eq!(later.1, [1, 2]);
-                }
+                // Score and rank are private to ranks. Each wave enters
+                // one writer and still executes both member instructions.
+                assert_eq!(visits.len(), 2, "{log:?}");
+                assert_eq!(visits[0].0, visits[1].0);
+                assert_eq!(visits[0].1, [0, 3, 4]);
+                assert_eq!(visits[1].1, [1, 2]);
+                assert_eq!(count("vm frame"), 10, "{log:?}");
                 assert_eq!(count("independent member rows"), 18, "{log:?}");
                 assert_eq!(count("peer field rows"), 9, "{log:?}");
                 assert_eq!(count("scalar list results forwarded"), 3, "{log:?}");
@@ -2581,8 +2836,9 @@ mod dialects {
                 log.iter()
                     .filter(|e| matches!(e, Domain("register choice rows", 4)))
                     .count(),
-                2
+                if trace { 2 } else { 0 }
             );
+            assert_eq!(log.contains(&Domain("fused choice sites", 8)), !trace);
             let (_, controls) = crate::compiled::controls::Controls {
                 separate_blocks: true,
                 ..Default::default()

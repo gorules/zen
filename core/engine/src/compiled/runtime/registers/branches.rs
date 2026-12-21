@@ -285,6 +285,10 @@ impl Link {
                     issue.inputs.push(args);
                 }
                 issue.arms = start..self.mask_last.len();
+                if let plan::ChoiceDelivery::Switch(program) = &step.plan.choice {
+                    let args = self.arguments(&scope, &mut issue, program);
+                    issue.inputs.push(Some(args));
+                }
             }
             Op::Compute(c) => {
                 let mut args = self.arguments(&scope, &mut issue, &c.program);
@@ -1311,6 +1315,7 @@ impl<'a> Masked<'_, 'a> {
                         }
                         (_, passes) = kernel.route(
                             c,
+                            &step.plan.choice,
                             self.file.rows,
                             kernel::Candidates::ordered(self.file.rows, Some(rows)),
                             observe && kernel.enhanced,

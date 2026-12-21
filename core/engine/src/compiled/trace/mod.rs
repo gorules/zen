@@ -6,6 +6,7 @@ pub(crate) mod collect;
 mod format;
 mod frozen;
 mod publication;
+mod reuse;
 mod script;
 mod shape;
 mod v1;
@@ -187,7 +188,7 @@ pub struct TraceBatch<'a> {
     hint: std::cell::Cell<usize>,
     traces: batch::Recorded<'a>,
     mixed: std::cell::OnceCell<Vec<bool>>,
-    requests: crate::compiled::runtime::Data<'a>,
+    requests: crate::compiled::runtime::Requests<'a>,
     failures: Vec<Option<String>>,
     context: zen_expression::context::EvaluationContext,
     header: std::cell::OnceCell<String>,
@@ -198,7 +199,7 @@ impl<'a> TraceBatch<'a> {
         bundle: &crate::compiled::graph::link::Bundle<'_>,
         events: crate::compiled::runtime::Events<'a>,
         logs: Vec<Option<Variable>>,
-        requests: crate::compiled::runtime::Data<'a>,
+        requests: crate::compiled::runtime::Requests<'a>,
         failures: Vec<Option<String>>,
         context: &zen_expression::context::EvaluationContext,
     ) -> Self {
@@ -232,17 +233,30 @@ impl<'a> TraceBatch<'a> {
 
     fn write(&self, row: usize, out: &mut String, defer: bool) -> frozen::Pending {
         let failure = self.failures[row].as_deref().map(Some);
-        let request = self.requests.materialize_row(row);
+        let request = std::cell::OnceCell::new();
         let mixed = self.mixed();
-        let level = self
-            .traces
-            .project(row, failure.is_none(), Some((&request, mixed)));
-        let mut writer = rows::RowWriter::new(&level.template);
+        let root = batch::Request {
+            source: &self.requests,
+            row,
+            value: &request,
+            mixed,
+        };
+        let projected = self.traces.project(root, failure.is_none());
+        let mut writer = rows::RowWriter::new(self.traces.template());
         if defer && failure.is_none() {
             writer.pending = Some(frozen::Pending::default());
+        } else if failure.is_none()
+            && !matches!(&projected, batch::Projected::Records(level) if level.inherited.is_none())
+        {
+            writer.reuse = self.traces.reuse();
         }
         writer.begin(self.header(), self.context.row_seed(row), out);
-        writer.records(&level, &request, failure, mixed, out);
+        match projected {
+            batch::Projected::Shared(series) => writer.root_series(series, out),
+            batch::Projected::Records(ref level) => {
+                writer.records(level, root.get(), failure, mixed, out);
+            }
+        }
         writer.finish(out);
         writer.pending.unwrap_or_default()
     }

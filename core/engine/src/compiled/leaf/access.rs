@@ -152,6 +152,12 @@ impl Leaf<'_> {
         Some(self.scalar_at(row, false)? == other.scalar_at(at, false)?)
     }
 
+    // A singleton has no other cells to prove. Resolve its validity and
+    // dictionary slot without opening a receiver or a deferred adapter.
+    pub(crate) fn singleton_scalar(&self) -> bool {
+        self.len() == 1 && self.scalar_at(0, false).is_some()
+    }
+
     // An actual trace read can resolve a foreign or joined buffer. A date
     // adapter may still need the normal point conversion. Keep its result
     // alive only for the comparison or capture, without lending a handle.

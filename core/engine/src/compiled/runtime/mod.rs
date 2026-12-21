@@ -3,6 +3,7 @@
 mod bindings;
 mod data;
 mod dates;
+mod distinct;
 mod domain;
 mod effects;
 mod events;
@@ -21,7 +22,7 @@ mod link;
 mod observation;
 mod plan;
 mod proof;
-pub(crate) use observation::{Reader, Sample, Written};
+pub(crate) use observation::{Reader, Requests, Sample, Written};
 pub(crate) mod references;
 mod registers;
 mod scratch;
@@ -508,6 +509,7 @@ impl LinkedStep {
 
 pub(crate) struct Program {
     functions: Vec<Function>,
+    request_sharing: observation::RequestSharing,
 }
 struct Function {
     carry_trace: bool,

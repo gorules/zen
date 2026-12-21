@@ -5,7 +5,7 @@ use super::artifact::Artifact;
 use super::requirements::{Requirements, Suffix};
 use super::Key;
 use crate::compiled::census::Census;
-use crate::compiled::leaf::Leaf;
+use crate::compiled::leaf::{Bits, Leaf};
 use crate::compiled::runtime::references::{Binding, Ordinal, Picks};
 use crate::compiled::runtime::{references, shared_receivers, Data, Program, RawLayout};
 use crate::policy::ir::{Property, PropertyTypeIr};
@@ -397,6 +397,7 @@ impl Bound {
         plan: &Plan,
         data: &Data<'_>,
         sure: &mut [bool],
+        pools: super::validator::FlatPools<'_>,
     ) -> Option<Selected> {
         // An absent field is a structural fact. If a previously bound
         // leaf is no longer directly readable, its Linked schema check
@@ -408,9 +409,21 @@ impl Bound {
             column(data, slot)
         };
         let mut selected = Vec::new();
+        let mut flat = smallvec::SmallVec::<[u64; 2]>::new();
         for (bound, pool) in self.0.iter().zip(&plan.pools) {
             let source = match bound.pool {
-                Some(slot) => Some(read(slot, &bound.target)?),
+                Some(slot) => {
+                    // Raw schema slots and executable fields can differ.
+                    // Bind only the exact backing validated on this call.
+                    let column = read(slot, &bound.target)?;
+                    if pools.covers(column) {
+                        if slot.0 / 64 >= flat.len() {
+                            flat.resize(slot.0 / 64 + 1, 0);
+                        }
+                        Bits::on(&mut flat, slot.0);
+                    }
+                    Some(column)
+                }
                 None => None,
             };
             if bound.paths.is_empty() {
@@ -499,7 +512,7 @@ impl Bound {
                 let receivers = lists.iter().filter_map(|(slot, values, picks)| {
                     picks.matched(row).then(|| (*slot, &values[row]))
                 });
-                if shared_receivers(data, row, receivers) {
+                if shared_receivers(data, row, receivers, &flat) {
                     Census::domain("reference shared ID lists", 1, 0);
                     *keep = false;
                 }

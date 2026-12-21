@@ -502,7 +502,7 @@ fn returns(p: &Expression, output: &str, index: usize, aliases: &mut Vec<Alias>)
         aliases.push(Alias::direct(output, path));
     } else if let Some((path, _)) = p.lane().output_read(index) {
         aliases.push(Alias::direct(output, &path));
-    } else if !p.scalar() {
+    } else if !p.scalar() && !p.lane().program().fresh_map_output() {
         // Preserve the full collection as a possible origin of the
         // projected child. A later descendant store can mutate that child.
         let projected = p.projected_items();
@@ -1185,8 +1185,7 @@ impl Effects {
             // Lane can write through a local history handle even under a
             // projection. Resolve that effect before rebasing item paths.
             // A mapped body shares its history with the other ordinals.
-            let writes_history = step.history.body.whole() && !access.items.is_empty();
-            access.history = writes_history;
+            access.history = step.history.body.whole() && !access.items.is_empty();
             // The selector itself can construct a pair of aliases. A patch
             // also preserves the unselected side in the enclosing object.
             // A map borrows its list and handles escapes on the item domain.
@@ -1558,7 +1557,9 @@ impl Effects {
             result.history |= access.history;
             result.barrier |= access.barrier;
             if step.map.is_some() {
-                access.ordered = logical.ordered || shared_parent || writes_history;
+                // A child may write a common ancestor through its inherited
+                // history even when the selected item handles are disjoint.
+                access.ordered = logical.ordered || shared_parent || access.history;
             } else {
                 access.items.clear();
             }
@@ -1795,6 +1796,31 @@ mod tests {
         );
         step.action.publish.mode = Write::Assign;
         step
+    }
+
+    #[test]
+    fn indexed_field_escapes_protect_only_writes_that_can_reach_the_capture() {
+        for (read, write, protect) in [
+            ("players[0].box", "players.rank", false),
+            ("players[0].box", "players.box", false),
+            ("players[0].box", "players.box.n", true),
+            ("players[0].box", "saved.n", true),
+            ("players[0]", "players.rank", true),
+        ] {
+            let (effects, _) = Effects::link(vec![Body {
+                steps: vec![assign("saved", read), assign(write, "1")],
+                result: Slot(0),
+            }]);
+            assert_eq!(
+                effects[0]
+                    .0
+                    .receivers
+                    .iter()
+                    .any(|k| k.as_ref() == "players"),
+                protect,
+                "{read} then {write}"
+            );
+        }
     }
 
     #[test]

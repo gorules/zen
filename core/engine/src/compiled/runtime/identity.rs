@@ -28,11 +28,23 @@ fn handle(value: &Variable) -> Option<Handle> {
 // Iterative even on very deep input. Repeated occurrences of the same
 // receiver in one traversal are visited once.
 fn descendants(root: &Variable, found: &mut Handles) {
-    let mut stack = vec![root.clone()];
+    walk(root, found, |_, _| false);
+}
+
+fn walk(
+    root: &Variable,
+    found: &mut Handles,
+    mut matches: impl FnMut(&Variable, Handle) -> bool,
+) -> bool {
+    let mut stack = smallvec::SmallVec::<[Variable; 2]>::new();
+    stack.push(root.clone());
     while let Some(value) = stack.pop() {
         let Some(id) = handle(&value) else { continue };
         if !found.insert(id) {
             continue;
+        }
+        if matches(&value, id) {
+            return true;
         }
         let container = |v: &&Variable| handle(v).is_some();
         match value {
@@ -41,6 +53,7 @@ fn descendants(root: &Variable, found: &mut Handles) {
             _ => {}
         }
     }
+    false
 }
 
 #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
@@ -88,13 +101,35 @@ fn nested_handles<'a>(items: impl IntoIterator<Item = &'a Variable>, seen: &mut 
     }
 }
 
+// Only storage survives a parent boundary. The shape ID describes keys
+// and order, never the handles currently occupying those slots.
+#[derive(Default)]
+pub(super) struct Promotion {
+    targets: Handles,
+    nested: Handles,
+    last: Option<u64>,
+    reused: usize,
+    retired: usize,
+}
+
+impl Promotion {
+    pub fn finish(self) {
+        if self.reused != 0 {
+            Census::domain("member alias sets reused", self.reused, 0);
+        }
+        if self.retired != 0 {
+            Census::domain("member alias sets retired", self.retired, 0);
+        }
+    }
+}
+
 // A container held outside this request is not an alias in its store.
 // Check only other paths in this row. A sole item handle can be observed
 // through its containing array, but never through a separate path to it.
 pub(super) fn independent<'a>(
     list: Option<&Variable>,
     items: impl ExactSizeIterator<Item = &'a Variable> + Clone,
-    last: &mut Option<u64>,
+    scratch: &mut Promotion,
     observed: impl FnOnce(&Handles) -> bool,
 ) -> bool {
     // An empty list can still be observed through another path. Only a
@@ -102,7 +137,26 @@ pub(super) fn independent<'a>(
     if items.len() == 0 && list.is_none() {
         return true;
     }
-    let mut targets = Handles::default();
+    let Promotion {
+        targets,
+        nested: seen,
+        last,
+        reused,
+        retired,
+    } = scratch;
+    // Clearing a hash table costs capacity. Bound that work by the new
+    // span plus its outer list, allowing slack for normal table growth.
+    let limit = items.len().saturating_add(1).saturating_mul(4);
+    let mut reset = |ids: &mut Handles| {
+        if ids.capacity() > limit {
+            *ids = Handles::default();
+            *retired += 1;
+        } else if !ids.is_empty() {
+            ids.clear();
+            *reused += 1;
+        }
+    };
+    reset(targets);
     if let Some(id) = list.and_then(handle) {
         targets.insert(id);
     }
@@ -142,20 +196,22 @@ pub(super) fn independent<'a>(
         }
     }
     if nested {
-        let mut seen = Handles::default();
-        nested_handles(items, &mut seen);
-        if !seen.is_disjoint(&targets) {
+        reset(seen);
+        nested_handles(items, seen);
+        if !seen.is_disjoint(targets) {
             return false;
         }
     }
-    !observed(&targets)
+    // The caller may also enforce row admission when the span has only
+    // null items. Only the alias query itself can skip an empty target set.
+    !observed(targets)
 }
 
 // Publication needs only the existence of a handle in a row. Alias
 // protection wants every descendant. Both traverse the same storage.
 enum Search<'s> {
     First,
-    Receivers(&'s [Handle], bool, &'s mut usize),
+    Matches(Targets<'s>, &'s mut Reach),
     Collect(&'s mut Handles),
     // An identical stored root already proves identity of its descendants.
     // Ask for the source index only after encountering an actual handle.
@@ -187,11 +243,17 @@ impl Probe<'_> {
         // Its address can be recycled by the next conversion. A previous
         // visit to that address must not hide the new shell's descendants.
         self.inspected += 1;
-        if handle(&value).is_none() {
+        let Some(id) = handle(&value) else {
             return false;
-        }
+        };
         match &mut self.search {
-            Search::Receivers(ids, nested, work) => reaches(&value, ids, *nested, 0, work),
+            Search::Matches(targets, work) => {
+                let mut local = Reach::default();
+                let found = local.reaches(&value, id, *targets, 0);
+                work.visited += local.visited;
+                work.lists += local.lists;
+                found
+            }
             Search::Collect(ids) => {
                 ids.extend(all(&value));
                 false
@@ -209,7 +271,7 @@ impl Probe<'_> {
         };
         match &mut self.search {
             Search::First => true,
-            Search::Receivers(ids, nested, work) => reaches(value, ids, *nested, 0, work),
+            Search::Matches(targets, work) => work.reaches(value, id, *targets, 0),
             Search::Outside(missing) => missing(id),
             Search::Collect(ids) => {
                 descendants(value, ids);
@@ -219,36 +281,68 @@ impl Probe<'_> {
     }
 }
 
-// ID lists are mutated by hydration. Search only for their stored outer
-// shell. Ordinary shallow records need no directory of unrelated handles.
-// Bound recursion and use the iterative cycle-safe walker on deeper input.
-fn reaches(
-    value: &Variable,
-    targets: &[Handle],
-    nested: bool,
-    depth: u8,
-    work: &mut usize,
-) -> bool {
-    let Some(id) = handle(value) else {
-        return false;
-    };
-    *work += 1;
-    if targets.contains(&id) {
-        return true;
+#[derive(Clone, Copy)]
+enum Targets<'s> {
+    Aliases(&'s Handles),
+    // Only arrays are hydrated. Sole owners can still share the same
+    // backing column, but cannot occur inside another stored value.
+    Lists(&'s [Handle], bool),
+}
+
+impl Targets<'_> {
+    fn contains(self, value: &Variable, id: Handle, lists: &mut usize) -> bool {
+        match self {
+            Self::Aliases(ids) => ids.contains(&id),
+            Self::Lists(ids, _) if matches!(value, Variable::Array(_)) => {
+                *lists += 1;
+                ids.contains(&id)
+            }
+            Self::Lists(..) => false,
+        }
     }
-    if !nested {
-        return false;
-    }
-    if depth == 4 {
-        let descendants = all(value);
-        *work += descendants.len().saturating_sub(1);
-        return targets.iter().any(|id| descendants.contains(id));
-    }
-    let found = |child: &Variable| reaches(child, targets, nested, depth + 1, work);
-    match value {
-        Variable::Object(object) => object.borrow().values().any(found),
-        Variable::Array(items) => items.borrow().iter().any(found),
-        _ => false,
+}
+
+// Shallow rows borrow their children without a directory or a work
+// stack. Deeper branches share a single cycle-safe walk per probe.
+#[derive(Default)]
+struct Reach {
+    visited: usize,
+    lists: usize,
+    deep: Option<Handles>,
+}
+
+impl Reach {
+    fn reaches(&mut self, value: &Variable, id: Handle, targets: Targets<'_>, depth: u8) -> bool {
+        // After the root and its immediate children, remember shared
+        // subgraphs even before hitting the recursion limit.
+        let shared = depth > 1
+            && match value {
+                Variable::Array(items) => Rc::strong_count(items) > 1,
+                Variable::Object(object) => Rc::strong_count(object) > 1,
+                _ => false,
+            };
+        if shared || depth == 4 {
+            let deep = self.deep.get_or_insert_with(Handles::default);
+            return walk(value, deep, |value, id| {
+                self.visited += 1;
+                targets.contains(value, id, &mut self.lists)
+            });
+        }
+        self.visited += 1;
+        if targets.contains(value, id, &mut self.lists) {
+            return true;
+        }
+        if matches!(targets, Targets::Lists(_, false)) {
+            return false;
+        }
+        let found = |child: &Variable| {
+            handle(child).is_some_and(|id| self.reaches(child, id, targets, depth + 1))
+        };
+        match value {
+            Variable::Object(object) => object.borrow().values().any(found),
+            Variable::Array(items) => items.borrow().iter().any(found),
+            _ => false,
+        }
     }
 }
 
@@ -256,6 +350,7 @@ pub(crate) fn shared_receivers<'a>(
     data: &Data<'_>,
     row: usize,
     receivers: impl Iterator<Item = (usize, &'a Variable)>,
+    flat_pools: &[u64],
 ) -> bool {
     let mut ids = smallvec::SmallVec::<[Handle; 2]>::new();
     let mut slots = smallvec::SmallVec::<[usize; 2]>::new();
@@ -277,15 +372,20 @@ pub(crate) fn shared_receivers<'a>(
     if ids.is_empty() {
         return false;
     }
-    let mut work = 0;
-    let shared = Search::Receivers(&ids, nested, &mut work).visit(|probe| {
-        data.fields
-            .iter()
-            .enumerate()
-            .any(|(other, (_, leaf))| !slots.contains(&other) && observed_handles(leaf, row, probe))
+    let mut work = Reach::default();
+    let shared = data.fields.iter().enumerate().any(|(other, (_, leaf))| {
+        if slots.contains(&other) || primitive(leaf) {
+            return false;
+        }
+        // An admitted flat pool can contain objects, but none of their
+        // members is an array. Its own array still needs an identity test.
+        let descend = nested && !Bits::get(flat_pools, other);
+        Search::Matches(Targets::Lists(&ids, descend), &mut work)
+            .visit(|probe| observed_handles(leaf, row, probe))
     });
     Census::domain("reference ID sibling probes", 1, 0);
-    Census::domain("reference ID handles visited", work, 0);
+    Census::domain("reference ID handles visited", work.visited, 0);
+    Census::domain("reference ID arrays probed", work.lists, 0);
     shared
 }
 
@@ -330,15 +430,21 @@ fn primitive_column(column: Column<'_>) -> bool {
 // Native shells are fresh on each conversion, so they cannot alias a
 // receiver. Visit only stored handles in this row, including list spans.
 // Considering a shadowed field here is conservative for promotion.
-#[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
 fn native_handles(column: Column<'_>, row: usize, seen: &mut Probe<'_>) -> bool {
     // Foreign numeric and temporal buffers have no handles. Resolving them
     // would normalize the whole column for a single identity lookup.
     if primitive_column(column) || !column.valid(row) {
         return false;
     }
+    if let Values::Any(values) = column.values {
+        return values.get(row).is_some_and(|value| seen.found(value));
+    }
+    native_children(column, row, seen)
+}
+
+#[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
+fn native_children(column: Column<'_>, row: usize, seen: &mut Probe<'_>) -> bool {
     match column.values {
-        Values::Any(values) => values.get(row).is_some_and(|value| seen.found(value)),
         Values::Dict { values, .. } => column
             .code(row)
             .is_some_and(|code| native_handles(values.column(), code, seen)),
@@ -386,6 +492,9 @@ fn observed_at(
             // Reachable handles are a set. Each unique field carries
             // the union of its insertion masks, even after reordering.
             for (_, field, present) in records.receivers() {
+                if primitive(field) {
+                    continue;
+                }
                 for i in start..end {
                     if Bits::get(present, i)
                         && !nulls.as_ref().is_some_and(|b| Bits::get(b, i))
@@ -415,25 +524,49 @@ fn observed_at(
         Leaf::Input(input) => native_handles(input.column, at, seen),
         Leaf::Typed(typed) => native_handles(typed.column(), at, seen),
         Leaf::Joined(_) => false,
-        Leaf::Any(values) => native_handles(Column::new(Values::Any(values)), at, seen),
+        Leaf::Any(values) => values.get(at).is_some_and(|value| seen.found(value)),
         _ => unreachable!("origin peels selections"),
     }
+}
+
+fn siblings<'s, 'a: 's>(
+    data: &'s Data<'a>,
+    writing: Option<&'s str>,
+) -> impl Iterator<Item = &'s Leaf<'a>> {
+    data.fields.iter().filter_map(move |(key, leaf)| {
+        (Some(key.as_ref()) != writing && !primitive(leaf)).then_some(leaf)
+    })
 }
 
 fn collect(data: &Data<'_>, row: usize, writing: Option<&str>) -> Handles {
     let mut seen = Handles::default();
     Search::Collect(&mut seen).visit(|probe| {
-        for (key, leaf) in &data.fields {
-            if Some(key.as_ref()) != writing {
-                observed_handles(leaf, row, probe);
-            }
+        for leaf in siblings(data, writing) {
+            observed_handles(leaf, row, probe);
         }
     });
     seen
 }
 
+fn aliases<'s, 'a: 's>(
+    mut fields: impl Iterator<Item = &'s Leaf<'a>>,
+    row: usize,
+    ids: &Handles,
+) -> bool {
+    if ids.is_empty() {
+        return false;
+    }
+    let mut work = Reach::default();
+    let found = Search::Matches(Targets::Aliases(ids), &mut work)
+        .visit(|probe| fields.any(|leaf| observed_handles(leaf, row, probe)));
+    if work.visited != 0 {
+        Census::movement("alias handles visited", work.visited, 0);
+    }
+    found
+}
+
 pub(super) fn observes(data: &Data<'_>, row: usize, writing: Option<&str>, ids: &Handles) -> bool {
-    !collect(data, row, writing).is_disjoint(ids)
+    aliases(siblings(data, writing), row, ids)
 }
 
 // The mapped return binder preserves the versions of stored children.
@@ -693,9 +826,7 @@ impl<'a> Reusable<'a> {
         if self.input.0.is_empty() || self.excluded(row) {
             return false;
         }
-        let mut sources = Handles::default();
-        self.input.index(row, &mut sources);
-        !sources.is_disjoint(ids)
+        aliases(self.input.0.iter(), row, ids)
     }
 }
 
@@ -1036,5 +1167,110 @@ impl Changes {
             Census::domain("alias cells", replacements.len(), size_of::<Variable>());
             *leaf = leaf.replace_present(data.rows, replacements);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::inspect::{self, ColumnEvent::Domain};
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn aliases_stop_at_the_first_selected_hit_without_hiding_the_same_backing() {
+        let values = [Variable::from_array(Vec::new())];
+        let leaf = Leaf::input(Column::new(Values::Any(&values)), 1);
+        let data = Data::from_fields(
+            1,
+            vec![
+                ("writing".into(), leaf.clone()),
+                ("other".into(), leaf.clone()),
+                ("later".into(), leaf),
+            ],
+        );
+        let ids = all(&values[0]);
+        inspect::record_columns();
+        assert!(observes(&data, 0, Some("writing"), &ids));
+        assert_eq!(
+            inspect::columns(),
+            [Domain("identity row cells inspected", 1)]
+        );
+        // The same array is reachable via two slots with just one Rc.
+        let shared = || shared_receivers(&data, 0, std::iter::once((0, &values[0])), &[0b110]);
+        assert!(shared());
+        let held = values[0].clone();
+        assert!(shared());
+        drop(held);
+        let memo = MemoInput::bind(&data).admit(&data).unwrap();
+        assert!(memo.observes(0, &ids));
+        assert!(!memo.observes(0, &Handles::default()));
+        assert!(!observes(
+            &Data::one("writing".into(), data.fields[0].1.clone()),
+            0,
+            Some("writing"),
+            &ids
+        ));
+    }
+
+    #[test]
+    fn hydration_tests_only_arrays_and_keeps_shallow_search_borrowed() {
+        let target = Variable::from_array(Vec::new());
+        let ids = [handle(&target).unwrap()];
+        let pool = Variable::from_array(
+            (0..150)
+                .map(|id| Variable::from(json!({"id":id, "price":3})))
+                .collect(),
+        );
+        for (nested, count) in [(false, 1), (true, 151)] {
+            let mut work = Reach::default();
+            assert!(!work.reaches(
+                &pool,
+                handle(&pool).unwrap(),
+                Targets::Lists(&ids, nested),
+                0
+            ));
+            assert_eq!((work.visited, work.lists), (count, 1));
+            assert!(work.deep.is_none());
+        }
+        let shared = Variable::from_array(vec![target]);
+        let mut work = Reach::default();
+        assert!(work.reaches(
+            &shared,
+            handle(&shared).unwrap(),
+            Targets::Lists(&ids, true),
+            0
+        ));
+        assert_eq!((work.visited, work.lists), (2, 2));
+        assert!(work.deep.is_none());
+    }
+
+    #[test]
+    fn deep_shared_cycles_are_bounded_and_conversions_have_independent_visits() {
+        let target = Variable::empty_object();
+        let ids = all(&target);
+        let cycle = Variable::from_array(Vec::new());
+        let items = cycle.as_array().unwrap();
+        items.borrow_mut().push(cycle.clone());
+        let mut chain = vec![cycle];
+        for _ in 0..1024 {
+            let child = chain.last().unwrap().clone();
+            chain.push(Variable::from_array(vec![child.clone(), child]));
+        }
+        let root = chain.last().unwrap();
+        let mut work = Reach::default();
+        assert!(!work.reaches(root, handle(root).unwrap(), Targets::Aliases(&ids), 0));
+        assert!(work.visited <= chain.len() + 2);
+        assert!(work.deep.is_some());
+        // The first conversion cannot suppress a later effective value
+        // even when the containing addresses coincide.
+        Search::Matches(Targets::Aliases(&ids), &mut work).visit(|probe| {
+            assert!(!probe.converted(root.clone()));
+            items.borrow_mut().push(target);
+            assert!(probe.converted(root.clone()));
+        });
+        assert!(observes(&Data::whole(vec![root.clone()]), 0, None, &ids));
+        items.borrow_mut().clear();
+        // Keep the test teardown itself iterative.
+        while chain.pop().is_some() {}
     }
 }

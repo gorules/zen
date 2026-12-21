@@ -369,6 +369,21 @@ impl<'a> List<'a> {
     }
 
     pub fn materialize(&self, row: usize) -> Variable {
+        // The array needs an independent shell, but its stored items
+        // already carry the request's identities. Keep them in order.
+        if let Leaf::Any(values) = &self.child {
+            let Some((a, b)) = self.range(row) else {
+                return Variable::Null;
+            };
+            if let Some(items) = values.get(a..b) {
+                Census::domain(
+                    "list items materialized",
+                    items.len(),
+                    size_of::<Variable>(),
+                );
+                return Variable::from_array(items.to_vec());
+            }
+        }
         self.materialize_with(row, Leaf::materialize)
     }
 
@@ -455,6 +470,8 @@ pub(crate) struct Picked<'a> {
     pub(crate) occurrences: Occurrences,
     pub(super) codes: OnceCell<Option<Rc<[i32]>>>,
     pub(super) validity: OnceCell<Rc<[u64]>>,
+    // Immutable field membership, independent of gathered value validity.
+    pub(super) present: OnceCell<Option<Rc<[u64]>>>,
     pub(super) dense: OnceCell<Leaf<'a>>,
 }
 
@@ -467,6 +484,7 @@ pub(crate) struct Stitched<'a> {
     pub(super) occurrences: Occurrences,
     pub(super) structural: OnceCell<bool>,
     pub(super) plain: OnceCell<bool>,
+    pub(super) present: OnceCell<Option<Rc<[u64]>>>,
     // Source zero is an aligned record on these rows. Other rows
     // are explicit nulls, independent of an enclosing presence mask.
     pub(super) record_rows: Option<Rc<[u64]>>,
@@ -624,7 +642,7 @@ impl<'a> Masked<'a> {
 
 #[derive(Debug)]
 pub(crate) struct Scattered<'a> {
-    pub(super) present: OnceCell<Vec<u64>>,
+    pub(super) present: OnceCell<Rc<[u64]>>,
     pub(super) inner: Leaf<'a>,
     pub(super) positions: Rc<[usize]>,
     pub(super) rows: usize,

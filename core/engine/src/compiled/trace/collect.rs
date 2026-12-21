@@ -31,9 +31,11 @@ pub(crate) struct NodeT {
     pub(super) multiple: bool,
     pub(super) order: Vec<ResultKey>,
     pub(super) flat: bool,
+    pub(super) plain_return: bool,
     pub(super) results_tag: bool,
     pub(super) independent: bool,
     pub(super) plain_results: bool,
+    pub(super) receiver_keys: Box<[Arc<str>]>,
     pub(super) table: Option<Box<TablePlan>>,
     pub(super) scope: Option<String>,
     pub(crate) node: Arc<DecisionNode>,
@@ -57,7 +59,11 @@ impl NodeT {
     // Non-flat expressions use the column publication proof. Only a
     // top-level publication has the request needed for inheritance.
     pub(super) fn column_expression(&self, top: bool) -> bool {
-        self.independent && (!self.pass || top && (self.looped || self.at.is_none()))
+        self.independent && (!self.pass || top)
+    }
+
+    pub(super) fn wrapped_patch(&self) -> bool {
+        self.kind == Kind::Expression && self.pass && !self.looped && self.at.is_some()
     }
 
     pub(super) fn result_slot(&self, name: &str) -> Option<usize> {
@@ -151,7 +157,11 @@ impl NodeT {
             && exprs
                 .iter()
                 .all(|(_, key)| zen_types::path::DotPath::plain(key));
-        let flat = plain_results && !looped && attrs.and_then(|a| a.output_path.as_ref()).is_none();
+        let output = attrs.and_then(|a| a.output_path.as_deref());
+        let flat = plain_results && !looped && output.is_none();
+        // A reserved name can be a V1 tag. Check the entire declaration
+        // once, including fields the caller will later discard.
+        let plain_return = flat && !pass && exprs.iter().all(|(_, key)| !key.starts_with('$'));
         let results_tag = flat && pass && super::rows::results_tag_fits(&exprs);
         let mut order = Vec::new();
         if independent {
@@ -167,6 +177,25 @@ impl NodeT {
                 order.push(ResultKey { ordinal, prefix });
             }
         }
+        // Sorted dotted siblings require only one live receiver check.
+        // Deeper paths still need the materialized merge proof.
+        let mut receiver_keys = Vec::new();
+        if independent && pass && !looped && output.is_none() && !plain_results {
+            let mut previous = None;
+            for key in &order {
+                let path = &exprs[key.ordinal].1;
+                if let Some((root, tail)) = path.split_once('.') {
+                    if tail.contains('.') {
+                        receiver_keys.clear();
+                        break;
+                    }
+                    if previous != Some(root) {
+                        receiver_keys.push(path.clone());
+                        previous = Some(root);
+                    }
+                }
+            }
+        }
         let mut bare = String::with_capacity(64);
         bare.push_str("{\"id\":");
         write_str(&node.id, &mut bare);
@@ -179,7 +208,6 @@ impl NodeT {
         let bare = (kind == super::native::Kind::Function).then_some(bare);
         let mut key = String::with_capacity(node.id.len() + 2);
         write_str(&node.id, &mut key);
-        let output = attrs.and_then(|a| a.output_path.as_deref());
         let at = output.map(segments);
         let physical = output.filter(|p| !p.is_empty()).map(Data::field_path);
         let results_at = at
@@ -226,9 +254,11 @@ impl NodeT {
             multiple,
             order,
             flat,
+            plain_return,
             results_tag,
             independent,
             plain_results,
+            receiver_keys: receiver_keys.into_boxed_slice(),
             table,
             scope,
             node,

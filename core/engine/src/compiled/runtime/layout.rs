@@ -27,7 +27,7 @@ pub(super) use item::Item;
 
 // Tiny transient records are common in leaf policies, literals and single
 // row execution. Direct slot comparisons do not require a map or a cache.
-const INLINE: usize = 4;
+pub(super) const INLINE: usize = 4;
 pub(super) type Slots = SmallVec<[usize; INLINE]>;
 pub(super) type Reads = SmallVec<[super::data::Read; INLINE]>;
 
@@ -182,13 +182,54 @@ impl Plans {
 // Forks share this state until their first different insertion.
 #[derive(Clone)]
 struct Tail {
-    versions: Vec<usize>,
+    versions: SmallVec<[usize; INLINE]>,
     slots: BTreeMap<Key, SmallVec<[usize; 1]>>,
     dotted: bool,
     bound: RefCell<(usize, Rc<Plans>)>,
 }
 
 impl Tail {
+    // The field vector already owns the short suffix in order. Keep
+    // only its prefix versions inline until it outgrows a bounded scan.
+    fn append(&mut self, fields: &[(Key, Leaf<'_>)], key: &Key) {
+        let slot = fields.len();
+        self.versions.push(unique());
+        self.dotted |= key.contains('.');
+        if self.versions.len() <= INLINE {
+            return;
+        }
+        if self.slots.is_empty() {
+            count("layout tail fields promoted", INLINE);
+            let start = slot - INLINE;
+            for (offset, (name, _)) in fields[start..].iter().enumerate() {
+                self.slots
+                    .entry(name.clone())
+                    .or_default()
+                    .push(start + offset);
+            }
+        }
+        self.slots.entry(key.clone()).or_default().push(slot);
+    }
+
+    fn inline(&self, end: usize) -> std::ops::Range<usize> {
+        let len = if self.slots.is_empty() {
+            self.versions.len()
+        } else {
+            0
+        };
+        end - len..end
+    }
+
+    fn matching<'s, 'a>(
+        &'s self,
+        fields: &'s Fields<'a>,
+        key: &'s str,
+    ) -> impl DoubleEndedIterator<Item = usize> + use<'s, 'a> {
+        self.inline(fields.len())
+            .filter(move |&i| fields[i].0.as_ref() == key)
+            .chain(self.slots.get(key).into_iter().flatten().copied())
+    }
+
     fn plans(&self, shape: &Shape, fields: &Fields<'_>) -> Rc<Plans> {
         let mut bound = self.bound.borrow_mut();
         if bound.0 < fields.len() {
@@ -204,7 +245,18 @@ impl Tail {
         bound.1.clone()
     }
 
-    fn below(&self, path: &str) -> impl Iterator<Item = usize> + '_ {
+    fn below<'s, 'a>(
+        &'s self,
+        fields: &'s Fields<'a>,
+        path: &'s str,
+    ) -> impl Iterator<Item = usize> + use<'s, 'a> {
+        let indexed = (!self.slots.is_empty()).then(|| self.indexed_below(path));
+        self.inline(fields.len())
+            .filter(move |&i| DotPath::under(&fields[i].0, path))
+            .chain(indexed.into_iter().flatten())
+    }
+
+    fn indexed_below(&self, path: &str) -> impl Iterator<Item = usize> + '_ {
         let mut prefix = String::with_capacity(path.len() + 1);
         prefix.push_str(path);
         prefix.push('.');
@@ -742,16 +794,13 @@ impl<'a> Fields<'a> {
             let slot = self.values.len();
             let tail = self.tail.get_or_insert_with(|| {
                 Rc::new(Tail {
-                    versions: Vec::new(),
+                    versions: SmallVec::new(),
                     slots: BTreeMap::new(),
                     dotted: false,
                     bound: RefCell::new((slot, shape.plans.clone())),
                 })
             });
-            let tail = Rc::make_mut(tail);
-            tail.versions.push(unique());
-            tail.dotted |= entry.0.contains('.');
-            tail.slots.entry(entry.0.clone()).or_default().push(slot);
+            Rc::make_mut(tail).append(&self.values, &entry.0);
             count("layout appended fields", 1);
         }
         self.values.push(entry);
@@ -782,7 +831,7 @@ impl<'a> Fields<'a> {
         match self.shape() {
             Some(shape) => shape
                 .root
-                .or_else(|| self.tail.as_ref()?.slots.get("")?.first().copied()),
+                .or_else(|| self.tail.as_ref()?.matching(self, "").next()),
             None => self.values.iter().position(|(k, _)| k.is_empty()),
         }
     }
@@ -793,7 +842,7 @@ impl<'a> Fields<'a> {
                 .positions()
                 .get(key)
                 .map(|pair| pair.0)
-                .or_else(|| self.tail.as_ref()?.slots.get(key)?.first().copied()),
+                .or_else(|| self.tail.as_ref()?.matching(self, key).next()),
             None => self.values.iter().position(|(k, _)| k.as_ref() == key),
         }
     }
@@ -803,7 +852,7 @@ impl<'a> Fields<'a> {
             Some(shape) => self
                 .tail
                 .as_ref()
-                .and_then(|t| t.slots.get(key)?.last().copied())
+                .and_then(|t| t.matching(self, key).next_back())
                 .or_else(|| shape.positions().get(key).map(|pair| pair.1)),
             None => self.values.iter().rposition(|(k, _)| k.as_ref() == key),
         }
@@ -855,7 +904,7 @@ impl<'a> Fields<'a> {
         };
         let mut slots = Slots::from_slice(shape.below(path));
         if let Some(tail) = self.tail.as_ref().filter(|tail| tail.dotted) {
-            slots.extend(tail.below(path));
+            slots.extend(tail.below(self, path));
         }
         slots.sort_unstable();
         slots
@@ -868,7 +917,7 @@ impl<'a> Fields<'a> {
                     || self
                         .tail
                         .as_ref()
-                        .is_some_and(|t| t.dotted && t.below(path).next().is_some())
+                        .is_some_and(|t| t.dotted && t.below(self, path).next().is_some())
             }
             None => self.iter().any(|(key, _)| DotPath::under(key, path)),
         }
@@ -887,11 +936,107 @@ impl<'a> Fields<'a> {
         }
         if first.is_none_or(|i| i >= shape.names.len()) {
             if let Some(tail) = self.tail.as_ref().filter(|t| t.dotted) {
-                if let Some(slot) = tail.below(path).min() {
+                if let Some(slot) = tail.below(self, path).min() {
                     first = Some(first.map_or(slot, |i| i.min(slot)));
                 }
             }
         }
         first
+    }
+}
+
+#[cfg(test)]
+mod tail_tests {
+    use super::*;
+
+    fn entry(key: &str) -> (Key, Leaf<'static>) {
+        (Key::from(key), Leaf::nulls(1))
+    }
+
+    #[test]
+    fn short_extensions_promote_once_and_keep_duplicate_and_subtree_order() {
+        let mut fields: Fields<'_> = ["p.base", "a", "b", "c", "d"].map(entry).to_vec().into();
+        let base = fields.prefix();
+        record();
+        for key in ["q.b", "q.b", "", "q.a"] {
+            fields.push(entry(key));
+            let tail = fields.tail.as_ref().unwrap();
+            assert!(tail.slots.is_empty());
+            assert!(!tail.versions.spilled());
+        }
+        assert_eq!(fields.root(), Some(7));
+        assert_eq!(fields.first_slot("q.b"), Some(5));
+        assert_eq!(fields.last_slot("q.b"), Some(6));
+        assert_eq!(fields.ancestor("q.b.x", false), Some(5));
+        assert_eq!(fields.ancestor("q.b.x", true), Some(7));
+        assert_eq!(fields.within("q"), Some(5));
+        assert!(fields.below("q"));
+        assert!(!fields.below("q.b"));
+        assert_eq!(fields.descendants("q").as_slice(), &[5, 6, 8]);
+        let short = fields.clone();
+        let prefix = short.prefix();
+        for key in ["q.a", "p.base", "", "q.b.x", "q!other"] {
+            fields.push(entry(key));
+        }
+        for i in 0..128 {
+            fields.push(entry(&format!("other.{i}")));
+        }
+        let tail = fields.tail.as_ref().unwrap();
+        assert!(tail.inline(fields.len()).is_empty());
+        assert!(tail.versions.spilled());
+        assert!(short.tail.as_ref().unwrap().slots.is_empty());
+        assert!(base.matches(&fields, 5));
+        assert!(prefix.matches(&fields, short.len()));
+        assert_eq!(fields.root(), Some(7));
+        assert_eq!(fields.last_slot(""), Some(11));
+        assert_eq!(fields.first_slot("p.base"), Some(0));
+        assert_eq!(fields.last_slot("p.base"), Some(10));
+        assert_eq!(fields.last_slot("q.a"), Some(9));
+        assert_eq!(fields.descendants("q").as_slice(), &[5, 6, 8, 9, 12]);
+        assert_eq!(fields.within("q"), Some(5));
+        assert!(fields.below("q.b"));
+        assert_eq!(fields.first_slot("other.127"), Some(fields.len() - 1));
+        let log = counts();
+        assert_eq!(
+            log.iter()
+                .filter(|(op, _)| *op == "layout tail fields promoted")
+                .count(),
+            1
+        );
+        assert!(!log.iter().any(|(op, _)| *op == "layout names hashed"));
+    }
+
+    #[test]
+    fn short_forks_keep_prefix_lineage_and_bind_only_equal_name_sequences() {
+        let mut base: Fields<'_> = vec![entry("a")].into();
+        base.ordered_shape();
+        let initial = base.prefix();
+        base.push(entry("b"));
+        base.push(entry("c"));
+        let extend = |first, second| {
+            let mut fields = base.map(Clone::clone);
+            fields.push(entry(first));
+            fields.push(entry(second));
+            fields
+        };
+        let left = extend("x", "y");
+        let right = extend("y", "x");
+        let equal = extend("x", "y");
+        let site = Site::<usize>::default();
+        assert_eq!(*site.bind(&left, || left.last_slot("x").unwrap()), 3);
+        assert_eq!(*site.bind(&right, || right.last_slot("x").unwrap()), 4);
+        assert_eq!(*site.bind(&equal, || unreachable!()), 3);
+        let prefix = left.prefix();
+        assert!(initial.matches(&right, 1));
+        assert!(!prefix.matches(&right, left.len()));
+        assert!(!prefix.matches(&equal, left.len()));
+        let mut edited = left.clone();
+        *edited.leaf_mut(3) = Leaf::nulls(2);
+        assert!(prefix.matches(&edited, left.len()));
+        edited.swap(3, 4);
+        assert!(edited.tail.is_none());
+        assert!(!prefix.matches(&edited, left.len()));
+        assert_eq!(*site.bind(&edited, || edited.last_slot("x").unwrap()), 4);
+        assert_eq!(*site.bind(&left, || unreachable!()), 3);
     }
 }

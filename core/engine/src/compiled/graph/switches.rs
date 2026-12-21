@@ -172,6 +172,62 @@ async fn first_hit_restricts_shared_writes_and_later_tests_see_earlier_writes() 
 }
 
 #[tokio::test]
+async fn fused_switches_resume_only_the_rows_of_suppressed_faults() {
+    use crate::compiled::runtime::inspect::{self, ColumnEvent::Domain};
+
+    let tests = ["x == 0", "10 / (x - 1) > 0", "x == 1", ""];
+    for policy in ["first", "collect"] {
+        compare(policy, &tests).await;
+        let graph = Decision::from(graph(policy, &tests)).compiled_engine();
+        let xs: Vec<i64> = (0..131).map(|i| i % 3).collect();
+        let base: Vec<Variable> = xs.iter().map(|_| json!({"rate":2}).into()).collect();
+        let columns = Columns::new(xs.len())
+            .column("x", Column::new(Values::I64(&xs)))
+            .column("base", Column::new(Values::Any(&base)));
+        for trace in [false, true] {
+            inspect::record_columns();
+            let out = graph
+                .evaluate_columns(
+                    &columns,
+                    EvaluationOptions {
+                        trace,
+                        ..Default::default()
+                    },
+                )
+                .await;
+            let log = inspect::columns();
+            assert!(log.contains(&Domain("fused switch rows", 131)), "{log:?}");
+            assert_eq!(
+                log.contains(&Domain("switch resumed rows", 44)),
+                policy == "first"
+            );
+            assert!(out.errors.iter().all(Option::is_none));
+            for (row, x) in xs.iter().enumerate() {
+                let key = match x {
+                    0 => "arm0",
+                    1 => "arm2",
+                    _ => "arm1",
+                };
+                let mut expected = vec![key];
+                if policy == "collect" {
+                    expected.push("arm3");
+                }
+                if trace {
+                    let doc: serde_json::Value =
+                        serde_json::from_str(&out.trace_json(row).unwrap()).unwrap();
+                    assert_eq!(doc["nodes"][1]["branches"], json!(expected));
+                }
+                let output = out.row(row).to_value();
+                assert_eq!(output.as_object().unwrap().len(), expected.len());
+                for key in expected {
+                    assert_eq!(output[key], 2);
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn uniform_switches_preserve_first_hits_and_wide_collections() {
     for policy in ["first", "collect"] {
         let mut conditions = vec!["x < 0"; 66];

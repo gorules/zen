@@ -4,12 +4,13 @@
 use super::collect::{NodeT, Template};
 use super::core::{self, Packing};
 use super::native::{self, Kind, Members};
-use super::rows::{RowWriter, REFERENCE_FROM};
+use super::reuse::Fragment;
+use super::rows::{keep_edits, write_edits, RowWriter, REFERENCE_FROM};
 use super::shape::{ordinal, Order, Pattern, Shape, TablePlan};
 use super::value::{self, FastMap, Obj, Val};
 use crate::compiled::census::Census;
-use crate::compiled::leaf::{Bits, BorrowedScalar, Leaf};
-use crate::compiled::runtime::{Event, Reader, Sample};
+use crate::compiled::leaf::{Bits, BorrowedScalar, Leaf, Records};
+use crate::compiled::runtime::{Event, Sample};
 use rust_decimal::Decimal;
 use std::ops::Range;
 use std::rc::Rc;
@@ -18,7 +19,7 @@ use zen_expression::Variable;
 use zen_types::path::DotPath;
 
 pub(super) enum Publication {
-    Results(String),
+    Results(Fragment),
     Table {
         payload: Payload,
         hits: Vec<u32>,
@@ -30,7 +31,10 @@ pub(super) enum Payload {
     Record(Rows),
     List(Rows),
     Unchanged,
-    Cell { pointer: String, value: Cell },
+    Edits {
+        sets: Vec<(String, Cell)>,
+        deletes: Vec<String>,
+    },
 }
 
 pub(super) enum Cell {
@@ -1096,9 +1100,152 @@ impl Collection {
 }
 
 impl Payload {
-    // Equal lengths and presence masks preserve every ancestor. Compare
-    // the two frozen spans before owning a value. A second change still
-    // needs the ordinary recursive pricer.
+    // Compare the actual before/after directories, never the declared
+    // outputs or rule hits. A missing field, a present null and a null
+    // receiver all have different edits. Physical slot order may differ.
+    fn record_edits(
+        plan: &TablePlan,
+        node: &NodeT,
+        before: &Records<'_>,
+        after: &Records<'_>,
+        prior: Range<usize>,
+        current: Range<usize>,
+    ) -> Option<Self> {
+        let old = before.fields();
+        let fields = after.fields();
+        let shape = plan.bind(None, fields.iter().map(|(name, ..)| name.as_str()))?;
+        let orders = shape.orders(after, current.start, current.end)?;
+        let old_orders = if std::ptr::eq(old, before.ordered_fields()) {
+            Vec::new()
+        } else {
+            Shape::policy(before)?.orders(before, prior.start, prior.end)?
+        };
+        let mut matched = 0;
+        let mut slots = Vec::with_capacity(fields.len());
+        for (key, right, _) in fields {
+            let slot = before.descriptor.record_slot(old, key.as_str());
+            if right.reconstructs_at("") || slot.is_some_and(|j| old[j].1.reconstructs_at("")) {
+                return None;
+            }
+            matched += usize::from(slot.is_some());
+            slots.push(slot);
+        }
+        // An entire missing column can hide a subtree deletion. Keep that
+        // case, and changes of receiver kind, with the explicit writer.
+        if matched != old.len() {
+            return None;
+        }
+        let nulls = after.nulls();
+        let old_nulls = before.nulls();
+        let path = core::to_ptr(node.at.as_deref()?);
+        let count = current.len();
+        let mut literal = 1 + count.max(1);
+        let mut edits = 0;
+        let mut sets = Vec::new();
+        let mut deletes = Vec::new();
+        let mut inspected = 0;
+        let mut comparisons = 0;
+        let proved = (|| {
+            for (i, (l, r)) in prior.zip(current).enumerate() {
+                let null = nulls.as_ref().is_some_and(|bits| Bits::get(bits, r));
+                if null != old_nulls.as_ref().is_some_and(|bits| Bits::get(bits, l)) {
+                    return None;
+                }
+                if null {
+                    literal += 4;
+                    continue;
+                }
+                let start = sets.len() + deletes.len();
+                let mut item = 1;
+                let mut cost = 0;
+                let mut kept = false;
+                for (j, ((_, right, mask), &slot)) in fields.iter().zip(&slots).enumerate() {
+                    inspected += 1;
+                    let live = Bits::get(mask, r);
+                    let was = slot.is_some_and(|k| Bits::get(&old[k].2, l));
+                    if orders.get(i).is_some_and(|o| o.contains(j) != live)
+                        || slot.is_some_and(|k| {
+                            old_orders.get(i).is_some_and(|o| o.contains(k) != was)
+                        })
+                    {
+                        return None;
+                    }
+                    if !live && !was {
+                        continue;
+                    }
+                    let key = &shape.heads[j];
+                    let (mut a, mut b) = (None, None);
+                    let previous = if was {
+                        Some(old[slot?].1.trace_scalar(l, &mut a)?)
+                    } else {
+                        None
+                    };
+                    if live {
+                        // The new scalar costs exactly the same in a $set
+                        // and a literal, so cancel it on both sides. Charge
+                        // just one byte for each retained scalar.
+                        item += key.len() + 4;
+                        let value = right.trace_scalar(r, &mut b)?;
+                        if let Some(previous) = previous {
+                            comparisons += 1;
+                            if previous == value {
+                                kept = true;
+                                item += 1;
+                                continue;
+                            }
+                        }
+                    }
+                    let mut pointer = String::with_capacity(path.len() + key.len() + 8);
+                    pointer.push_str(&path);
+                    pointer.push('/');
+                    pointer.push_str(itoa::Buffer::new().format(i));
+                    core::escape_seg(key, &mut pointer);
+                    if live {
+                        cost += pointer.len() + 4;
+                        sets.push((pointer, j, r));
+                    } else {
+                        cost += pointer.len() + 3;
+                        deletes.push(pointer);
+                    }
+                }
+                let item = item.max(2);
+                if sets.len() + deletes.len() > start + 1
+                    && !keep_edits(
+                        path.len() + 1 + itoa::Buffer::new().format(i).len(),
+                        item,
+                        cost,
+                        kept,
+                    )
+                {
+                    return None;
+                }
+                literal += item;
+                edits += cost;
+            }
+            (sets.len() + deletes.len() <= 1 || keep_edits(path.len(), literal, edits, false))
+                .then_some(())
+        })();
+        Census::domain("trace table cells inspected", inspected, 0);
+        Census::domain("trace table scalar comparisons", comparisons, 0);
+        proved?;
+        Census::domain("trace table prior cell slots", count * old.len(), 0);
+        if sets.is_empty() && deletes.is_empty() {
+            return Some(Self::Unchanged);
+        }
+        // V1 sorts escaped pointers lexically, including numeric ordinals.
+        // Detach only the winning scalar values, after both price checks.
+        sets.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        deletes.sort_unstable();
+        let sets = sets
+            .into_iter()
+            .map(|(pointer, j, r)| Some((pointer, Cell::capture(&fields[j].1, r)?)))
+            .collect::<Option<_>>()?;
+        Some(Self::Edits { sets, deletes })
+    }
+
+    // Compare the frozen spans before owning a value. Flat mapped records
+    // can prove a set of scalar edits. Nested records require equal masks
+    // and at most one change to preserve every ancestor.
     pub(super) fn list<'a>(
         plan: &TablePlan,
         node: &NodeT,
@@ -1120,6 +1267,9 @@ impl Payload {
         let (start, end) = after.range(row)?;
         if b - a != end - start {
             return replace();
+        }
+        if node.looped && before.plain_fields() && after.plain_fields() {
+            return Self::record_edits(plan, node, before, after, a..b, start..end);
         }
         let fields = after.fields();
         if before.fields().len() != fields.len()
@@ -1200,7 +1350,10 @@ impl Payload {
             core::escape_seg(segment, &mut pointer);
         }
         let value = Cell::capture(&fields[j].1, start + i)?;
-        Some(Self::Cell { pointer, value })
+        Some(Self::Edits {
+            sets: vec![(pointer, value)],
+            deletes: Vec::new(),
+        })
     }
 
     pub(super) fn write(&self, node: &NodeT, out: &mut String) {
@@ -1217,13 +1370,18 @@ impl Payload {
                 rows.write(true, out);
                 out.push_str(&plan.close);
             }
-            Self::Cell { pointer, value } => {
-                Census::domain("trace table single edits", 1, 0);
-                out.push_str("{\"$set\":{");
-                value::write_str(pointer, out);
-                out.push(':');
-                value.write(out);
-                out.push_str("}}");
+            Self::Edits { sets, deletes } => {
+                let count = sets.len() + deletes.len();
+                if count == 1 {
+                    Census::domain("trace table single edits", 1, 0);
+                } else {
+                    Census::domain("trace table grouped edits", count, 0);
+                }
+                out.push('{');
+                write_edits(&[], deletes, sets, out, |value, out| {
+                    value.write(out);
+                    true
+                });
             }
             Self::Unchanged => unreachable!(),
         }
@@ -1231,21 +1389,21 @@ impl Payload {
 }
 
 impl Publication {
-    pub fn project(
+    pub fn project<'a>(
         template: &Template,
         node: &NodeT,
-        event: &Event<'_, '_>,
-        previous: &Event<'_, '_>,
-        reader: &mut Reader,
-        request: Option<&Variable>,
+        event: &Event<'_, 'a>,
+        previous: &Event<'_, 'a>,
+        state: &mut super::batch::Projection<'_, '_>,
+        request: Option<super::batch::Request<'_, 'a>>,
     ) -> Option<Self> {
-        if event
-            .facts
-            .iter()
-            .any(|f| f.skipped || f.children.is_some() || f.host.is_some())
-        {
-            return None;
-        }
+        let reader = &mut state.reader;
+        let input = |reader: &mut crate::compiled::runtime::Reader| {
+            node.pass.then(|| match request {
+                Some(r) if r.owns(&event.input) => r.get().clone(),
+                _ => reader.get(&event.input),
+            })
+        };
         match node.kind {
             Kind::Table => {
                 // Direct tables only. Nested rows may prefer an alternative
@@ -1264,15 +1422,16 @@ impl Publication {
                     let ((list, row), old) = match change {
                         Some(changed) => changed,
                         None => {
-                            let input = node.pass.then(|| reader.get(&event.input));
+                            let input = input(reader);
                             (list_field(node, event, input.as_ref())?, None)
                         }
                     };
                     let payload = Payload::list(plan, node, list, row, old)?;
                     if let Payload::List(rows) = &payload {
                         if rows.needs_sources()
-                            && (rows.may_reference(request)
-                                || rows.may_reference(&reader.get(&previous.output)))
+                            && (rows.may_reference(request.get())
+                                || !request.owns(&previous.output)
+                                    && rows.may_reference(&reader.get(&previous.output)))
                         {
                             return None;
                         }
@@ -1293,8 +1452,10 @@ impl Publication {
                             Cell::Missing
                         });
                     }
-                    if rows.object_candidate(request)
-                        || rows.shape.wide() && rows.object_candidate(&reader.get(&previous.output))
+                    if rows.shape.wide()
+                        && (rows.object_candidate(request.get())
+                            || !request.owns(&previous.output)
+                                && rows.object_candidate(&reader.get(&previous.output)))
                     {
                         return None;
                     }
@@ -1306,6 +1467,9 @@ impl Publication {
                     ends.reserve(event.facts.len());
                 }
                 for fact in event.facts.iter() {
+                    if fact.skipped || fact.children.is_some() || fact.host.is_some() {
+                        return None;
+                    }
                     for &rule in fact
                         .hits
                         .iter()
@@ -1321,7 +1485,7 @@ impl Publication {
                 let retained = match &payload {
                     Payload::List(rows) | Payload::Record(rows) => rows.cells.len(),
                     Payload::Unchanged => 0,
-                    Payload::Cell { .. } => 1,
+                    Payload::Edits { sets, .. } => sets.len(),
                 };
                 Census::domain("trace table cells captured", retained, size_of::<Cell>());
                 Census::domain("trace table hits captured", hits.len(), size_of::<u32>());
@@ -1336,21 +1500,49 @@ impl Publication {
                 if event.facts.is_empty() || (!node.looped && event.facts.len() != 1) {
                     return None;
                 }
+                let wrapped = node.wrapped_patch();
+                let mut published = false;
                 let mut columns: Vec<_> = node
                     .exprs
                     .iter()
                     .map(|_| Vec::with_capacity(event.facts.len()))
                     .collect();
                 for fact in event.facts.iter() {
+                    if fact.skipped || fact.children.is_some() || fact.host.is_some() {
+                        return None;
+                    }
+                    if wrapped {
+                        // An absent head installs the entire subtree, even
+                        // its explicit nulls. Never apply the unwrapped
+                        // object proof to a rejected wrapper.
+                        if !fact.values.appended(
+                            request?.source,
+                            &event.output,
+                            &event.input,
+                            node.physical.as_deref()?,
+                            &node.exprs,
+                        ) {
+                            return None;
+                        }
+                        published = true;
+                    }
                     let mut cells = fact.values.observed(reader);
-                    for column in &mut columns {
-                        let v = cells.next()?;
+                    for (index, column) in columns.iter_mut().enumerate() {
+                        let mut v = cells.next()?;
                         if node.pass {
-                            if !matches!(
-                                v,
-                                Variable::Number(_) | Variable::String(_) | Variable::Bool(_)
-                            ) {
-                                return None;
+                            if let Variable::Dynamic(date) = &v {
+                                if !wrapped || !fact.values.native_date(index) {
+                                    return None;
+                                }
+                                v = Variable::from(date.to_value());
+                            }
+                            // A null requires an edit against input. Bound
+                            // every object in the added tree below the size
+                            // where the writer can choose a source reference.
+                            match v {
+                                Variable::Number(_) | Variable::String(_) | Variable::Bool(_) => {}
+                                Variable::Null if wrapped && node.exprs.len() < REFERENCE_FROM => {}
+                                _ => return None,
                             }
                         } else if !plain_literal(&v) {
                             return None;
@@ -1360,15 +1552,32 @@ impl Publication {
                     if cells.next().is_some() {
                         return None;
                     }
+                    // The non-null results above can only overwrite scalar
+                    // leaves. Require the actual patch of the same frozen
+                    // receiver, with no committed collision or later edit.
+                    if !node.receiver_keys.is_empty() {
+                        published = request.is_some_and(|r| {
+                            r.source
+                                .scalar_receivers(r.row, &event.input, &node.receiver_keys)
+                        }) && fact.values.published(
+                            &event.output,
+                            &event.input,
+                            &node.exprs,
+                            true,
+                        );
+                    }
                 }
-                let input = node.pass.then(|| reader.get(&event.input));
                 let items = if node.looped {
+                    let input = input(reader);
                     let (list, row) = list_field(node, event, input.as_ref())?;
                     verify_items(node, list, row, &columns, input.as_ref())?
-                } else if let Some(input) = input.as_ref() {
+                } else if published {
+                    Census::domain("trace published patch fields", columns.len(), 0);
+                    false
+                } else if let Some(input) = input(reader) {
                     let output = reader.get(&event.output);
                     let mut patch = Patch::new(node, &columns, 0);
-                    patch.object(input, &output)?;
+                    patch.object(&input, &output)?;
                     Census::domain("trace verified patch fields", columns.len(), 0);
                     false
                 } else {
@@ -1395,15 +1604,21 @@ impl Publication {
                     }
                     false
                 };
-                let mut writer = RowWriter::new(template);
                 Census::domain(
                     "trace projected results",
                     event.facts.len() * columns.len(),
                     0,
                 );
-                let text = writer.projected_results(node, &columns, items);
-                Census::domain("trace projected result bytes", text.len(), 1);
-                Some(Self::Results(text))
+                let encode = || {
+                    let text = RowWriter::new(template).projected_results(node, &columns, items);
+                    Census::domain("trace projected result bytes", text.len(), 1);
+                    text
+                };
+                let fragment = match state.reuse {
+                    Some(reuse) => reuse.fragment(event.site, &columns, items, encode),
+                    None => Fragment::Local(encode()),
+                };
+                Some(Self::Results(fragment))
             }
             _ => None,
         }

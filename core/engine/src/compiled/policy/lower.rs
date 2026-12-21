@@ -1,8 +1,9 @@
-//! Resolve all imports and reads while compiling. A writer reachable from a
-//! conditional edge needs an invocation-local visitation bit. Other writers
-//! are emitted once in dependency order, adjacent in a single root body.
+//! Resolve all imports and reads while compiling. Conditional and shared
+//! writers track visitation per request. A private, unconditional chain
+//! runs in dependency order in the same body as its only consumer.
 use super::artifact::{Artifact, Iteration};
 use super::{BlockSite, PolicyPlan};
+use crate::compiled::census::Census;
 use crate::compiled::pinning::Located;
 use crate::compiled::runtime::lookup::{Cell, Lookup, Mode, Rule};
 use crate::compiled::runtime::{
@@ -217,9 +218,6 @@ impl PolicyPlan {
 }
 
 fn link(roots: Vec<WriterIndex>, mut writers: Vec<Option<Writer>>) -> Program {
-    // Transitive static predecessors of a conditional writer can themselves
-    // be requested out of order by another arm. Give them the same identity
-    // wherever they are reached, including from a later unconditional root.
     let mut dynamic: Vec<_> = writers
         .iter()
         .flatten()
@@ -228,13 +226,40 @@ fn link(roots: Vec<WriterIndex>, mut writers: Vec<Option<Writer>>) -> Program {
         .collect();
     let mut body = vec![Id::ROOT; writers.len()];
     let mut code = vec![Body::default()];
-    while let Some(id) = dynamic.pop() {
-        if body[id.0] != Id::ROOT {
-            continue;
+    let mut seen = vec![false; writers.len()];
+    if !dynamic.is_empty() {
+        // A single direct predecessor sees exactly its consumer's first
+        // visits. Keep a separate entry if any other route can reach it,
+        // even from another goal or a conditional arm in the same policy.
+        let mut separate = vec![false; writers.len()];
+        for id in roots.iter().chain(&dynamic) {
+            separate[id.0] = true;
         }
-        body[id.0] = Id(code.len());
-        code.push(Body::default());
-        dynamic.extend(writers[id.0].as_ref().unwrap().direct.iter().copied());
+        for writer in writers.iter_mut().flatten() {
+            // Several fields of one table can name the same writer.
+            writer.direct.dedup();
+            for id in &writer.direct {
+                separate[id.0] |= writer.direct.len() != 1 || seen[id.0];
+                seen[id.0] = true;
+            }
+        }
+        seen.fill(false);
+        let mut private = 0;
+        while let Some(id) = dynamic.pop() {
+            if body[id.0] != Id::ROOT {
+                continue;
+            }
+            if separate[id.0] {
+                body[id.0] = Id(code.len());
+                code.push(Body::default());
+            } else {
+                private += 1;
+            }
+            dynamic.extend(writers[id.0].as_ref().unwrap().direct.iter().copied());
+        }
+        if private != 0 {
+            Census::domain("policy private predecessors", private, 0);
+        }
     }
     for writer in writers.iter_mut().flatten() {
         writer.step.action.needs = std::mem::take(&mut writer.needs)
@@ -245,7 +270,6 @@ fn link(roots: Vec<WriterIndex>, mut writers: Vec<Option<Writer>>) -> Program {
             })
             .collect();
     }
-    let mut seen = vec![false; writers.len()];
     let mut stack: Vec<_> = roots.into_iter().rev().map(|i| (i, false)).collect();
     while let Some((id, emit)) = stack.pop() {
         if emit {
@@ -266,14 +290,29 @@ fn link(roots: Vec<WriterIndex>, mut writers: Vec<Option<Writer>>) -> Program {
             }
         }
     }
-    for (id, writer) in writers.into_iter().enumerate() {
-        let Some(writer) = writer else { continue };
-        let steps = &mut code[body[id].0].steps;
-        if !writer.direct.is_empty() {
-            let targets = writer.direct.into_iter().map(|i| body[i.0]).collect();
-            steps.push(Step::new(Slot::INPUT, Slot::INPUT, Op::Demand(targets)));
+    for (mut id, &entry) in body.iter().enumerate() {
+        if entry == Id::ROOT {
+            continue;
         }
-        steps.push(writer.step);
+        let steps = &mut code[entry.0].steps;
+        // Follow the private prefix iteratively. Each original step keeps
+        // its own observation, gate, member domain and failure site.
+        loop {
+            let writer = writers[id].take().expect("unique writer entry");
+            steps.push(writer.step);
+            if let [next] = writer.direct.as_slice() {
+                if body[next.0] == Id::ROOT {
+                    id = next.0;
+                    continue;
+                }
+            }
+            if !writer.direct.is_empty() {
+                let targets = writer.direct.into_iter().map(|i| body[i.0]).collect();
+                steps.push(Step::new(Slot::INPUT, Slot::INPUT, Op::Demand(targets)));
+            }
+            break;
+        }
+        steps.reverse();
     }
     Program::link(code)
 }

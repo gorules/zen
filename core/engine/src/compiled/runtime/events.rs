@@ -5,7 +5,7 @@
 use super::observation::{movement, Results, Sample, View};
 use super::*;
 use crate::compiled::core::list::Offsets;
-use crate::compiled::leaf::Leaf;
+use crate::compiled::leaf::{Bits, Leaf};
 use std::ops::Range;
 
 #[derive(Clone, Debug, Default)]
@@ -38,12 +38,43 @@ pub(super) enum Payload<'a> {
     None,
     Blank,
     Results(Rc<[Leaf<'a>]>),
+    // A bit marks a parent with at least one non-object item.
+    // An object-only wave keeps an empty mask.
+    Patch(Rc<[Leaf<'a>]>, Box<[u64]>),
+    Table {
+        hits: kernel::FirstHits,
+        // Only the test snapshot decoder asks a graph for cell ids.
+        #[cfg(test)]
+        table: Arc<Lookup>,
+    },
     Call(Rc<Events<'a>>),
     Reused(Rc<Events<'a>>),
     Full(Vec<Facts<'a>>),
 }
 
 impl<'a> Payload<'a> {
+    pub fn classify(self, offsets: &Offsets, record: Option<impl Fn(usize) -> bool>) -> Self {
+        let Self::Results(columns) = self else {
+            return self;
+        };
+        movement("trace compact patch items", offsets.len(), 0);
+        let mut mask = Box::<[u64]>::default();
+        if let Some(record) = record {
+            for row in 0..offsets.rows() {
+                if offsets.range(row).all(&record) {
+                    continue;
+                }
+                if mask.is_empty() {
+                    let words = offsets.rows().div_ceil(64);
+                    movement("trace patch mask words", words, size_of::<u64>());
+                    mask = vec![0; words].into_boxed_slice();
+                }
+                Bits::on(&mut mask, row);
+            }
+        }
+        Self::Patch(columns, mask)
+    }
+
     pub fn full(facts: Vec<Facts<'a>>) -> Self {
         if facts.is_empty() {
             Self::None
@@ -576,7 +607,7 @@ impl<'s, 'a> EventRow<'s, 'a> {
                 payload: &column.payload,
                 range,
                 failed: cursor.failed,
-                mapped: column.offsets.is_some(),
+                parent: column.offsets.as_ref().map(|_| row),
             },
             ns: column.ns,
             failed: cursor.failed,
@@ -603,8 +634,13 @@ pub(crate) struct Event<'s, 'a> {
 
 impl<'s, 'a> Event<'s, 'a> {
     pub fn hits(&self) -> &'s [usize] {
+        if self.facts.is_empty() {
+            return &[];
+        }
+        let row = self.facts.range.start;
         match self.facts.payload {
-            Payload::Full(values) if !self.facts.is_empty() => &values[self.facts.range.start].hits,
+            Payload::Table { hits, .. } => hits[row].as_slice(),
+            Payload::Full(values) => &values[row].hits,
             _ => &[],
         }
     }
@@ -614,7 +650,7 @@ pub(crate) struct FactSlice<'s, 'a> {
     payload: &'s Payload<'a>,
     range: Range<usize>,
     failed: bool,
-    mapped: bool,
+    parent: Option<usize>,
 }
 
 #[derive(Default)]
@@ -626,7 +662,6 @@ pub(crate) struct FactView<'s, 'a> {
     pub children: Option<EventRow<'s, 'a>>,
     pub skipped: bool,
     pub reused: bool,
-    pub record_item: bool,
     pub ordinal: Option<usize>,
 }
 
@@ -637,6 +672,16 @@ impl<'s, 'a> FactSlice<'s, 'a> {
 
     pub fn is_empty(&self) -> bool {
         self.range.is_empty()
+    }
+
+    // Inspect the shape in the issuing wave's coordinates, even after
+    // sparse routing. No result cell or child event needs to be opened.
+    pub fn all_records(&self) -> bool {
+        match self.payload {
+            Payload::Patch(_, bits) => !Bits::get(bits, self.parent.expect("mapped patch")),
+            Payload::Full(values) => values[self.range.clone()].iter().all(|f| f.record_item),
+            _ => false,
+        }
     }
 
     // Preflight a whole invocation before opening any child. The compact
@@ -651,9 +696,7 @@ impl<'s, 'a> FactSlice<'s, 'a> {
                 stop.is_some()
             }
             Payload::None | Payload::Blank => false,
-            Payload::Results(_) | Payload::Call(_) | Payload::Reused(_) => {
-                self.failed && !self.is_empty()
-            }
+            _ => self.failed && !self.is_empty(),
         }
     }
 
@@ -665,9 +708,15 @@ impl<'s, 'a> FactSlice<'s, 'a> {
         let facts = self.range.clone().map(|row| match self.payload {
             Payload::None => unreachable!(),
             Payload::Blank => FactView::default(),
-            Payload::Results(columns) => FactView {
+            Payload::Table { hits, .. } => FactView {
+                hits: hits[row].as_slice(),
                 skipped: self.failed,
-                ordinal: self.mapped.then(|| row - self.range.start),
+                ordinal: self.parent.map(|_| row - self.range.start),
+                ..Default::default()
+            },
+            Payload::Results(columns) | Payload::Patch(columns, _) => FactView {
+                skipped: self.failed,
+                ordinal: self.parent.map(|_| row - self.range.start),
                 values: Results::at(columns, row),
                 ..Default::default()
             },
@@ -675,7 +724,7 @@ impl<'s, 'a> FactSlice<'s, 'a> {
                 reused: matches!(self.payload, Payload::Reused(_)),
                 skipped: self.failed,
                 children: source.nonempty(row),
-                ordinal: self.mapped.then(|| row - self.range.start),
+                ordinal: self.parent.map(|_| row - self.range.start),
                 ..Default::default()
             },
             Payload::Full(values) => {
@@ -688,7 +737,6 @@ impl<'s, 'a> FactSlice<'s, 'a> {
                     children: f.children.events(),
                     skipped: f.skipped,
                     reused: f.reused,
-                    record_item: f.record_item,
                     ordinal: f.ordinal,
                 }
             }
@@ -739,14 +787,18 @@ impl<'a> std::ops::Deref for Events<'a> {
                                         }
                                         _ => Children::default(),
                                     };
-                                    Facts {
+                                    let mut fact = Facts {
                                         children,
                                         ordinal: f.ordinal,
                                         reused: f.reused,
                                         values: f.values,
                                         skipped: f.skipped,
                                         ..Default::default()
+                                    };
+                                    if let Payload::Table { table, .. } = e.facts.payload {
+                                        table.restore_hit(&mut fact, f.hits.first().copied());
                                     }
+                                    fact
                                 })
                                 .collect();
                             Snapshot {
@@ -817,7 +869,7 @@ mod tests {
                 payload: &payload,
                 range,
                 failed: false,
-                mapped: true,
+                parent: Some(0),
             };
             inspect::record_columns();
             assert_eq!(facts.has_skipped_or_host(), blocked);

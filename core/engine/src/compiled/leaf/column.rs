@@ -22,6 +22,14 @@ pub(crate) struct OrderedRows {
     rows: usize,
 }
 
+// Several fields returned by the same writer can share both the outer
+// ordinals and the inner routing table. Only the indices are combined.
+pub(crate) struct ScatterUnion {
+    prior: Rc<[usize]>,
+    positions: Rc<[usize]>,
+    locations: Rc<[(usize, usize)]>,
+}
+
 impl OrderedRows {
     pub(crate) fn checked(at: Rc<[usize]>, rows: usize) -> Option<Self> {
         (at.last().is_none_or(|&i| i < rows) && at.is_sorted_by(|a, b| a < b))
@@ -41,6 +49,85 @@ impl OrderedRows {
         &self.at
     }
 
+    // A fresh sparse field has no receiver directory or earlier route
+    // to merge. Keep those on the caller's shared inverse mapping.
+    pub(crate) fn accepts_field(&self, field: &Leaf<'_>) -> bool {
+        self.at.len() == field.len() && !field.routed_fields() && !field.can_lend()
+    }
+
+    fn union(&self, prior: &Rc<[usize]>) -> Option<ScatterUnion> {
+        let len = prior.len().checked_add(self.at.len())?;
+        // Each compact entry retains its outer ordinal plus the pair
+        // used by the dense map. Only pay for it when the map shrinks.
+        if len.saturating_mul(3) >= self.rows.saturating_mul(2)
+            || prior.last().is_some_and(|&row| row >= self.rows)
+            || prior.first() == self.at.first()
+        {
+            return None;
+        }
+        let mut positions = Vec::with_capacity(len);
+        let mut locations = Vec::with_capacity(len);
+        let (mut a, mut b) = (0, 0);
+        while a + b < len {
+            match (prior.get(a), self.at.get(b)) {
+                (Some(x), Some(y)) if x == y => return None,
+                (Some(&x), y) if y.is_none_or(|&y| x < y) => {
+                    positions.push(x);
+                    locations.push((0, a));
+                    a += 1;
+                }
+                _ => {
+                    positions.push(self.at[b]);
+                    locations.push((1, b));
+                    b += 1;
+                }
+            }
+        }
+        crate::compiled::census::Census::domain(
+            "scatter union rows",
+            len,
+            size_of::<(usize, usize, usize)>(),
+        );
+        Some(ScatterUnion {
+            prior: prior.clone(),
+            positions: positions.into(),
+            locations: locations.into(),
+        })
+    }
+
+    pub(crate) fn extend_field<'a>(
+        &self,
+        old: &Scattered<'a>,
+        next: &Leaf<'a>,
+        shared: &OnceCell<Option<ScatterUnion>>,
+    ) -> Option<Leaf<'a>> {
+        // Only combine two direct returns. A third must not walk the
+        // accumulated sources and rebuild their map for every field.
+        if old.rows != self.rows
+            || old.inner.len() != old.positions.len()
+            || old.inner.routed_fields()
+            || !self.accepts_field(next)
+            || !old.inner.known_scalar()
+            || !next.known_scalar()
+        {
+            return None;
+        }
+        let map = shared.get_or_init(|| self.union(&old.positions)).as_ref()?;
+        if !Rc::ptr_eq(&map.prior, &old.positions) {
+            return None;
+        }
+        // Both sides are scalar and each local position occurs once. A
+        // compact stitch can stay inside the scatter without changing
+        // occurrence ownership or routing through unselected rows.
+        let inner = Leaf::stitched(vec![old.inner.clone(), next.clone()], map.locations.clone());
+        crate::compiled::census::Census::domain("scatter union field rows", map.positions.len(), 0);
+        Some(Leaf::ordered_scatter(
+            inner,
+            map.positions.clone(),
+            self.rows,
+        ))
+    }
+
     pub(crate) fn scatter<'a>(&self, inner: Leaf<'a>) -> Leaf<'a> {
         debug_assert_eq!(self.at.len(), inner.len());
         if self.at.len() == self.rows {
@@ -50,6 +137,19 @@ impl OrderedRows {
         } else {
             Leaf::ordered_scatter(inner, self.at.clone(), self.rows)
         }
+    }
+}
+
+impl<'a> Scattered<'a> {
+    pub(crate) fn positions(&self) -> &[usize] {
+        &self.positions
+    }
+
+    // The fresh member merge only deletes nulls. Publish the result at
+    // the same ordinals, with independent caches for the narrower view.
+    pub(crate) fn with_field(&self, field: Leaf<'a>) -> Leaf<'a> {
+        debug_assert_eq!(field.len(), self.positions.len());
+        Leaf::ordered_scatter(field, self.positions.clone(), self.rows)
     }
 }
 
@@ -655,6 +755,7 @@ impl<'a> Leaf<'a> {
     fn contains_stitch(&self) -> bool {
         match self {
             Leaf::Stitched(_) => true,
+            Leaf::Scattered(s) => s.inner.contains_stitch(),
             Leaf::Picked(p) => p.source.contains_stitch(),
             Leaf::Masked(m) => m.inner.contains_stitch(),
             _ => false,
@@ -947,9 +1048,7 @@ impl<'a> Leaf<'a> {
         (matches!(route.occurrences, Occurrences::Borrowed)
             && base.len() == *len
             && cells.len() == positions.len()
-            && object
-                .fields()
-                .all(|(_, field)| field.len() == *len && !field.can_lend()))
+            && object.fields().all(|(_, field)| field.len() == *len))
         .then_some((base, positions, cells))
     }
 
@@ -1095,6 +1194,68 @@ impl<'a> Leaf<'a> {
         .then_some(route)
     }
 
+    // Ordered scalar writers often fill one more disjoint group after
+    // building a dense route. Its earlier sources and coordinates are
+    // already final. Extending requires exclusive ownership of *both*
+    // the descriptor and its addresses. A published or structural view
+    // retains its original occurrence and uses the normal weave.
+    pub(crate) fn fill_holes(&mut self, rows: &[usize], values: &Self) -> bool {
+        let Self::Stitched(view) = self else {
+            return false;
+        };
+        let Some(view) = Rc::get_mut(view) else {
+            return false;
+        };
+        let Locations::Dense(locations) = &mut view.located else {
+            return false;
+        };
+        let Some(locations) = Rc::get_mut(locations) else {
+            return false;
+        };
+        if view.record_rows.is_some()
+            || !matches!(view.occurrences, Occurrences::New(_))
+            || !values.always_present()
+            || values.can_lend()
+            || values.contains_stitch()
+            || *view
+                .structural
+                .get_or_init(|| view.sources.iter().any(Self::can_lend))
+            || !rows.is_sorted_by(|a, b| a < b)
+        {
+            return false;
+        }
+        debug_assert_eq!(rows.len(), values.len());
+        // Only fill previously absent rows. Every new piece then owns at
+        // least one live row, even with repeated writes to the same key.
+        let occupied = |&row: &usize| match view.present.get() {
+            Some(mask) => mask.as_ref().is_none_or(|bits| Bits::get(bits, row)),
+            None => {
+                let (piece, at) = locations[row];
+                view.sources[piece].present_at(at)
+            }
+        };
+        if rows.iter().any(occupied) {
+            return false;
+        }
+        let piece = view.sources.len();
+        view.sources.push(values.clone());
+        for (at, &row) in rows.iter().enumerate() {
+            locations[row] = (piece, at);
+        }
+        if let Some(mask @ Some(_)) = view.present.get_mut() {
+            let bits = Rc::make_mut(mask.as_mut().unwrap());
+            for &row in rows {
+                Bits::set(bits, row, true);
+            }
+            if Bits::full(bits, 0, locations.len()) {
+                *mask = None;
+            }
+        }
+        view.dense.take();
+        crate::compiled::census::Census::domain("scalar route holes filled", rows.len(), 0);
+        true
+    }
+
     pub fn stitched(sources: Vec<Leaf<'a>>, located: Rc<[(usize, usize)]>) -> Leaf<'a> {
         // A fork can rejoin projections of the same packed list, including
         // nested picks. Recover its descriptor only after checking *every*
@@ -1172,6 +1333,7 @@ impl<'a> Leaf<'a> {
             occurrences,
             structural: OnceCell::new(),
             plain: OnceCell::new(),
+            present: OnceCell::new(),
             record_rows,
             dense: OnceCell::new(),
         }))
@@ -1238,7 +1400,7 @@ impl<'a> Leaf<'a> {
             Leaf::List(list) => list.lent(row).unwrap_or_else(|| list.materialize(row)),
             Leaf::Dated(dated) => dated.materialize(row),
             Leaf::Input(input) => super::materialize_native(input.column, row),
-            Leaf::Typed(array) => super::materialize_native(array.column(), row),
+            Leaf::Typed(array) => array.materialize(row),
             Leaf::Joined(join) => join.array().column().variable(row),
         }
     }
@@ -1665,6 +1827,7 @@ impl<'a> Leaf<'a> {
                 .map(|keys| OnceCell::from(Some(keys)))
                 .unwrap_or_default(),
             validity: OnceCell::new(),
+            present: OnceCell::new(),
             dense: OnceCell::new(),
         }))
     }
@@ -1793,6 +1956,96 @@ impl<'a> Leaf<'a> {
         }
     }
 
+    // Only storage or an already completed proof may establish density.
+    // Never ask a value adapter to materialize its cells for this check.
+    fn always_present(&self) -> bool {
+        match self {
+            Self::Any(_) | Self::Typed(_) | Self::Joined(_) | Self::Object(_) => true,
+            Self::Input(input) => Self::unmasked(input.column),
+            Self::Dated(date) => date.raw().always_present(),
+            Self::Stitched(view) => matches!(view.present.get(), Some(None)),
+            Self::Picked(view) => matches!(view.present.get(), Some(None)),
+            _ => false,
+        }
+    }
+
+    // Rank changes and record publication can retain an exact mask. Only
+    // views with immutable routes own a computed proof, never a layout.
+    pub(crate) fn field_presence(&self) -> Option<Rc<[u64]>> {
+        match self {
+            Self::Stitched(view) => view
+                .present
+                .get_or_init(|| {
+                    let rows = view.located.len();
+                    if view.sources.iter().all(Self::always_present)
+                        && (0..rows).all(|row| {
+                            let (piece, at) = view.located.at(row);
+                            view.sources.get(piece).is_some_and(|s| at < s.len())
+                        })
+                    {
+                        return None;
+                    }
+                    crate::compiled::census::Census::domain("stitched field presence", rows, 0);
+                    let bits = Bits::of(rows, |row| self.present_at(row));
+                    (!Bits::full(&bits, 0, rows)).then(|| bits.into())
+                })
+                .clone(),
+            Self::Picked(pick) => {
+                if let Self::Input(input) = &pick.source {
+                    return input
+                        .column
+                        .validity
+                        .or_else(|| input.column.resolved_validity())
+                        .and_then(|_| pick.selected_validity().cloned());
+                }
+                if pick.source.always_present() {
+                    return None;
+                }
+                pick.present
+                    .get_or_init(|| {
+                        let bits = match &pick.source {
+                            Self::Records(records) => pick.positions.gather(records.presence()),
+                            Self::List(list) => pick.positions.gather(list.parents.presence()),
+                            Self::Masked(mask) if mask.inner.always_present() => {
+                                pick.positions.gather(&mask.mask)
+                            }
+                            Self::Stitched(view) => match view.present.get() {
+                                Some(Some(mask)) => pick.positions.gather(mask),
+                                Some(None) => return None,
+                                None => {
+                                    pick.field_bits("selected field presence", Self::present_at)
+                                }
+                            },
+                            _ => pick.field_bits("selected field presence", Self::present_at),
+                        };
+                        // A dense selection of a weave has no missing fields.
+                        (!matches!(pick.source, Self::Stitched(_))
+                            || !Bits::full(&bits, 0, pick.positions.len()))
+                        .then(|| bits.into())
+                    })
+                    .clone()
+            }
+            Self::Dated(date) => date.raw().field_presence(),
+            Self::Masked(view) if view.inner.always_present() => {
+                let rows = view.inner.len();
+                let mask = &view.mask;
+                if mask.len() == rows.div_ceil(64)
+                    && (rows.is_multiple_of(64) || *mask.last()? >> (rows % 64) == 0)
+                {
+                    Some(mask.clone())
+                } else {
+                    Some(Bits::window(mask, 0, rows).into())
+                }
+            }
+            Self::Scattered(view) => Some(
+                view.present
+                    .get_or_init(|| self.presence(view.rows).expect("sparse column").into())
+                    .clone(),
+            ),
+            _ => self.presence(self.len()).map(Into::into),
+        }
+    }
+
     pub fn presence(&self, rows: usize) -> Option<Vec<u64>> {
         match self {
             Leaf::Masked(masked) => {
@@ -1803,6 +2056,9 @@ impl<'a> Leaf<'a> {
                 Some(bits)
             }
             Leaf::Scattered(scattered) => {
+                if let Some(mask) = scattered.present.get() {
+                    return Some(Bits::window(mask, 0, rows));
+                }
                 let inner = scattered.inner.presence(scattered.inner.len());
                 let mut bits = vec![0u64; rows.div_ceil(64)];
                 for (at, &row) in scattered.positions.iter().enumerate() {
@@ -1812,26 +2068,10 @@ impl<'a> Leaf<'a> {
                 }
                 Some(bits)
             }
-            Leaf::Picked(picked) => match &picked.source {
-                Leaf::Input(input) => input
-                    .column
-                    .validity
-                    .or_else(|| input.column.resolved_validity())
-                    .and_then(|_| picked.selected_validity().map(|bits| bits.to_vec())),
-                Leaf::Records(records) => Some(picked.positions.gather(records.presence())),
-                Leaf::List(list) => Some(picked.positions.gather(list.parents.presence())),
-                source if source.routed_fields() => {
-                    let bits = picked.field_bits("selected field presence", Self::present_at);
-                    // A scatter or mask always has an explicit bitmap.
-                    // A dense weave has no missing positions in this issue.
-                    (!matches!(source, Self::Stitched(_))
-                        || !Bits::full(&bits, 0, picked.positions.len()))
-                    .then_some(bits)
-                }
-                source => source
-                    .presence(source.len())
-                    .map(|bits| picked.positions.gather(&bits)),
-            },
+            Leaf::Picked(_) => self.field_presence().map(|bits| bits.to_vec()),
+            Leaf::Stitched(view) if rows == view.located.len() => {
+                self.field_presence().map(|bits| bits.to_vec())
+            }
             Leaf::Stitched(_) => {
                 let bits = Bits::of(rows, |row| self.present_at(row));
                 (!Bits::full(&bits, 0, rows)).then_some(bits)
@@ -1877,15 +2117,25 @@ impl<'a> Leaf<'a> {
             Leaf::Scattered(scattered) => {
                 let mask = scattered
                     .present
-                    .get_or_init(|| self.presence(scattered.rows).expect("sparse column"));
+                    .get_or_init(|| self.presence(scattered.rows).expect("sparse column").into());
                 Bits::get(mask, row)
             }
             Leaf::Picked(picked) => {
-                row >= picked.positions.len() || picked.source.present_at(picked.positions.at(row))
+                row >= picked.positions.len()
+                    || match picked.present.get() {
+                        Some(mask) => mask.as_ref().is_none_or(|bits| Bits::get(bits, row)),
+                        None => picked.source.present_at(picked.positions.at(row)),
+                    }
             }
-            Leaf::Stitched(_) => self
-                .source(row)
-                .is_some_and(|(part, at)| part.present_at(at)),
+            Leaf::Stitched(view) => match view.present.get() {
+                Some(mask) => {
+                    row < view.located.len()
+                        && mask.as_ref().is_none_or(|bits| Bits::get(bits, row))
+                }
+                None => self
+                    .source(row)
+                    .is_some_and(|(part, at)| part.present_at(at)),
+            },
             Leaf::Dated(dated) => dated.raw().present_at(row),
             Leaf::Input(input) => match input.column.validity {
                 Some((_, usize::MAX)) => true,
@@ -2275,6 +2525,29 @@ mod tests {
                 pick.positions.gather(&full.valued(4096))
             );
         }
+    }
+
+    #[test]
+    fn dense_foreign_picks_keep_implicit_presence_and_null_routes_check_coverage() {
+        use zen_expression::lane::{Decimal128, Temporal};
+
+        let days = Temporal::date32(&[0, 1]);
+        let amounts = Decimal128::new(&[2, 7], 0);
+        for values in [Values::Temporal(&days), Values::Decimal128(&amounts)] {
+            let leaf = Leaf::input(Column::new(values), 2);
+            let picked = leaf.pick(&Rc::from([1, 0, 1]));
+            assert!(picked.field_presence().is_none());
+            assert!(picked.presence(3).is_none());
+            let Leaf::Picked(pick) = picked else {
+                unreachable!()
+            };
+            assert!(pick.validity.get().is_none());
+        }
+        // Present null is dense, but a missing source cannot inherit that proof.
+        let route = Leaf::borrowed_route(vec![Leaf::nulls(1)], Rc::from([(0, 0), (1, 0)]));
+        assert_eq!(route.presence(2), Some(vec![1]));
+        assert!(route.present_at(0));
+        assert!(!route.present_at(1));
     }
 
     #[test]

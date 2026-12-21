@@ -862,12 +862,12 @@ impl Program {
     }
 
     pub fn scalar_outputs(&self) -> bool {
-        if self
-            .output_kinds()
+        self.output_kinds()
             .all(|kind| matches!(kind, Kind::Num | Kind::Bool | Kind::Str))
-        {
-            return true;
-        }
+            || self.scalar_binary_output()
+    }
+
+    fn scalar_binary_output(&self) -> bool {
         // A numeric register recycled after coalescing a dynamic value
         // stays loose, and addition can also yield text. Neither binary
         // instruction can return a receiver. Follow only unconditional
@@ -889,6 +889,36 @@ impl Program {
                 Op::Move { dst, src } if dst == result => result = src,
                 Op::Num { dst, .. } | Op::Binary { dst, .. } => return dst == result,
                 _ => return false,
+            }
+        }
+        false
+    }
+
+    /// A map allocates its result but can still return input handles as
+    /// children. Follow only unconditional map results to a scalar producer.
+    /// In particular, a filter exports its input items, not its predicate.
+    #[doc(hidden)]
+    pub fn fresh_map_output(&self) -> bool {
+        if self.shared_writes || self.writes_env || self.chain || self.assembled {
+            return false;
+        }
+        let mut body = self;
+        while let Some(Step {
+            mask: 0,
+            op: Op::Closure(c),
+        }) = body.steps.last()
+        {
+            if body.layout.is_some()
+                || body.output_registers() != [c.dst]
+                || !matches!(c.kind, ClosureFunction::Map | ClosureFunction::FlatMap)
+                || c.select
+                || c.tally.is_some()
+            {
+                return false;
+            }
+            body = &c.body;
+            if body.scalar_binary_output() {
+                return true;
             }
         }
         false
@@ -1377,6 +1407,32 @@ mod tests {
             code.out = src;
             code.steps.last_mut().unwrap().mask = 1;
             assert!(!code.scalar_outputs());
+        }
+    }
+
+    #[test]
+    fn fresh_map_requires_the_exported_items_to_be_independent() {
+        let fresh = |source| {
+            LaneProgram::standard(source)
+                .unwrap()
+                .program()
+                .fresh_map_output()
+        };
+        assert!(fresh("map(xs as x, x + suffix)"));
+        assert!(fresh(
+            "flatMap(groups as g, map(g.values as x, x * g.bias + bias))"
+        ));
+        for source in [
+            "filter(xs as x, x > 0)",
+            "flatMap(groups as g, filter(g.values as x, x > g.bias))",
+            "flatMap(groups as g, map(g.values as x, g.box))",
+            "map(xs as x, x)",
+            "map(xs as x, {n: x.n + 1, item: x})",
+            "map(xs as x, flag ? x.n + 1 : x)",
+            "flag ? map(xs as x, x + 1) : xs",
+            "[map(xs as x, x + 1), xs]",
+        ] {
+            assert!(!fresh(source), "{source}");
         }
     }
 

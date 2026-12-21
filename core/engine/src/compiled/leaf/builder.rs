@@ -13,8 +13,7 @@ pub(crate) struct ColumnBuilder {
     offsets: Vec<i32>,
     data: String,
     any: Vec<Variable>,
-    valid: Vec<u64>,
-    nulls: bool,
+    valid: Option<Vec<u64>>,
     rows: usize,
     capacity: usize,
 }
@@ -27,7 +26,6 @@ impl ColumnBuilder {
 
     pub fn with_capacity(rows: usize) -> Self {
         Self {
-            valid: Vec::with_capacity(rows.div_ceil(64)),
             capacity: rows,
             ..Default::default()
         }
@@ -57,14 +55,20 @@ impl ColumnBuilder {
         column.null(row)
     }
 
+    // Dense fields never allocate or maintain a validity bitmap. The first
+    // missing cell supplies the all-present prefix in push_null.
+    #[inline]
     fn open(&mut self) -> usize {
         let row = self.rows;
         self.rows += 1;
-        if row.is_multiple_of(64) {
-            self.valid.push(0);
-            if self.kind == Some(Self::BOOL) {
-                self.bits.push(0);
+        if self.kind == Some(Self::BOOL) && row.is_multiple_of(64) {
+            self.bits.push(0);
+        }
+        if let Some(valid) = &mut self.valid {
+            if row.is_multiple_of(64) {
+                valid.push(0);
             }
+            Bits::on(valid, row);
         }
         row
     }
@@ -94,7 +98,10 @@ impl ColumnBuilder {
             }
             Self::BOOL => self.bits = vec![0; rows.div_ceil(64)],
             Self::TEXT => self.offsets = vec![0; rows + 1],
-            _ => self.any = vec![Variable::Null; rows],
+            _ => {
+                self.any = Vec::with_capacity(capacity);
+                self.any.resize(rows, Variable::Null);
+            }
         }
     }
 
@@ -113,7 +120,7 @@ impl ColumnBuilder {
                 },
                 _ => Store::Any(Vec::new()),
             },
-            valid: Some(self.valid.clone()),
+            valid: self.valid.clone(),
             rows: self.rows,
         };
         let column = typed.column();
@@ -186,6 +193,7 @@ impl ColumnBuilder {
         }
     }
 
+    #[inline]
     pub fn push_scaled(&mut self, mant: i64, scale: u8) {
         if self.kind.is_none() {
             self.start(Self::NUM);
@@ -193,12 +201,12 @@ impl ColumnBuilder {
         if self.kind != Some(Self::NUM) {
             return self.push_any(Variable::Number(Scaled::decimal(mant, scale)));
         }
-        let row = self.open();
-        self.mark(row);
+        self.open();
         self.mant.push(mant);
         self.scale.push(scale);
     }
 
+    #[inline]
     fn push_number(&mut self, value: Decimal) {
         let parts = Scaled::parts(&value);
         let (mant, scale) = parts.unwrap_or_default();
@@ -220,22 +228,16 @@ impl ColumnBuilder {
         {
             return self.push_any(Variable::String(text.into()));
         }
-        let row = self.open();
-        self.mark(row);
+        self.open();
         self.data.push_str(text);
         self.offsets.push(self.data.len() as i32);
     }
 
     pub fn push_null(&mut self) {
-        self.open();
-        self.nulls = true;
+        let row = self.open();
+        let valid = self.valid.get_or_insert_with(|| Bits::ones(row + 1));
+        Bits::set(valid, row, false);
         self.fill();
-    }
-
-    fn mark(&mut self, row: usize) {
-        if let Some(word) = self.valid.get_mut(row / 64) {
-            *word |= 1 << (row % 64);
-        }
     }
 
     pub fn push_any(&mut self, value: Variable) {
@@ -244,21 +246,48 @@ impl ColumnBuilder {
             Some(Self::ANY) => {}
             Some(_) => self.degrade(),
         }
-        let row = self.open();
-        self.mark(row);
+        self.open();
         self.any.push(value);
     }
 
-    pub fn push_variable(&mut self, value: Variable) {
-        let typed = |kind: u8| self.kind.is_none_or(|k| k == kind);
-        match &value {
-            Variable::Null => return self.push_null(),
-            Variable::Number(n) if typed(Self::NUM) => return self.push_number(*n),
-            Variable::String(text) if typed(Self::TEXT) => return self.push_text(text),
-            Variable::Bool(b) if typed(Self::BOOL) => return self.push_bool(*b),
-            _ => {}
+    #[inline]
+    fn scalar(&mut self, value: &Variable) -> bool {
+        match value {
+            Variable::Number(n) if self.kind.is_none_or(|k| k == Self::NUM) => self.push_number(*n),
+            Variable::Bool(b) if self.kind.is_none_or(|k| k == Self::BOOL) => self.push_bool(*b),
+            Variable::String(s) if self.kind.is_none_or(|k| k == Self::TEXT) => self.push_text(s),
+            _ => return false,
         }
-        self.push_any(value)
+        true
+    }
+
+    // A bound object slot is present even if its value is explicitly null.
+    // Only the general representation needs an owned Variable handle.
+    #[inline]
+    pub fn push_present(&mut self, value: &Variable) {
+        if !self.scalar(value) {
+            self.push_any(value.clone());
+        }
+    }
+
+    // Only for bound object fields built with push_present and push_null.
+    // Explicit nulls are stored values. The bitmap describes missing slots,
+    // so move it to field presence instead of maintaining a second mask.
+    pub fn finish_field<'a>(mut self) -> Leaf<'a> {
+        let present = self.valid.take();
+        let field = Leaf::typed(self.finish());
+        match present {
+            Some(mask) => Leaf::masked(field, &mask.into()),
+            None => field,
+        }
+    }
+
+    pub fn push_variable(&mut self, value: Variable) {
+        if matches!(value, Variable::Null) {
+            self.push_null();
+        } else if !self.scalar(&value) {
+            self.push_any(value);
+        }
     }
 
     pub fn push_bool(&mut self, b: bool) {
@@ -269,7 +298,6 @@ impl ColumnBuilder {
             return self.push_any(Variable::Bool(b));
         }
         let row = self.open();
-        self.mark(row);
         if b {
             if let Some(word) = self.bits.get_mut(row / 64) {
                 *word |= 1 << (row % 64);
@@ -277,7 +305,7 @@ impl ColumnBuilder {
         }
     }
 
-    pub fn finish(mut self) -> Array {
+    pub fn finish(self) -> Array {
         let values = match self.kind {
             Some(Self::NUM) => Store::numbers(self.mant, self.scale, &self.wide),
             Some(Self::BOOL) => Store::Bool(self.bits),
@@ -286,15 +314,69 @@ impl ColumnBuilder {
                 data: self.data,
             },
             Some(_) => Store::Any(self.any),
-            None => {
-                self.nulls = true;
-                Store::Any(vec![Variable::Null; self.rows])
-            }
+            None => Store::Any(vec![Variable::Null; self.rows]),
         };
         Array {
             values,
-            valid: self.nulls.then_some(self.valid),
+            valid: self.valid,
             rows: self.rows,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dense_slots_allocate_validity_only_for_missing_values() {
+        for first in [0, 1, 63, 64, 65, 127, 128] {
+            let mut builder = ColumnBuilder::with_capacity(132);
+            for row in 0..132 {
+                if row <= first {
+                    assert!(builder.valid.is_none());
+                }
+                if row == first || row == 130 {
+                    builder.push_null();
+                } else if row == 129 {
+                    builder.push_present(&Variable::Null);
+                } else {
+                    builder.push_present(&Variable::Bool(row % 2 == 0));
+                }
+            }
+            let result = builder.finish();
+            for row in 0..132 {
+                assert_eq!(result.valid(row), row != first && row != 130);
+                let expected = if row == first || row == 129 || row == 130 {
+                    Variable::Null
+                } else {
+                    Variable::Bool(row % 2 == 0)
+                };
+                assert_eq!(result.column().variable(row), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn numeric_slots_preserve_scale_and_values_when_the_column_becomes_mixed() {
+        let mut builder = ColumnBuilder::with_capacity(4);
+        let values = [
+            Variable::Number(Decimal::new(100, 2)),
+            Variable::Number(Decimal::MAX),
+            Variable::Null,
+            Variable::Bool(false),
+        ];
+        for value in &values {
+            builder.push_present(value);
+        }
+        let array = builder.finish();
+        assert!(array.valid.is_none());
+        for (row, value) in values.iter().enumerate() {
+            assert_eq!(&array.column().variable(row), value);
+        }
+        let Variable::Number(first) = array.column().variable(0) else {
+            panic!("expected decimal")
+        };
+        assert_eq!(first.scale(), 2);
     }
 }

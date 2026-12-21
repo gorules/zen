@@ -1005,6 +1005,7 @@ pub(super) enum ResultView {
     Capture,
     Return,
     Results,
+    Collected,
 }
 
 // The proof describes paths, not ordinal positions or cell ownership.
@@ -1083,10 +1084,50 @@ impl Operands {
 
 // First-hit outputs are disjoint. Traces and deferred writers request
 // row hits even if an immediate value could consume the groups directly.
-#[derive(Clone, Copy)]
 pub(super) enum ChoiceDelivery {
     Rows,
     Groups,
+    Switch(Box<Expression>),
+    // One range per logical match. Lane reports the source stage for
+    // computations and consecutive test/value sites for each arm.
+    Fused(Box<[MatchSite]>),
+}
+
+pub(super) struct MatchSite {
+    pub first: usize,
+    pub stage: usize,
+}
+
+impl ChoiceDelivery {
+    pub fn separate(&self, trace: bool) -> bool {
+        trace && matches!(self, Self::Fused(_))
+    }
+
+    fn arm(&self, site: usize) -> Option<(usize, usize)> {
+        let Self::Fused(sites) = self else {
+            return None;
+        };
+        let end = sites.partition_point(|s| s.first <= site);
+        let source = sites[..end].last()?;
+        Some((source.stage, site - source.first))
+    }
+
+    // Siblings select before any value commits. Within either phase
+    // preserve item order, independent of which arm an item reached.
+    pub fn priority(&self, site: usize) -> (usize, bool) {
+        self.arm(site)
+            .map_or((site, false), |(stage, offset)| (stage, offset % 2 != 0))
+    }
+
+    pub fn locate(&self, site: usize, sources: &[LinkedStep]) -> (usize, usize) {
+        let Some((stage, offset)) = self.arm(site) else {
+            return (site, 0);
+        };
+        let Op::Choose(choice) = &sources[stage].action.op else {
+            unreachable!("linked arm")
+        };
+        (stage, offset / 2 + (offset % 2) * choice.tests.len())
+    }
 }
 
 pub(super) struct Execution {
@@ -1215,25 +1256,35 @@ impl Execution {
             _ => History::local(&a.history.body, HistoryAccess::Private),
         };
         let view = match &a.op {
-            _ if a.map.is_some() => ResultView::Capture,
-            Op::Call(_) => ResultView::Return,
-            Op::Copy if a.select.is_none() => ResultView::Parent,
-            Op::Choose(c) if c.output.is_none() && a.select.is_none() => ResultView::Parent,
             // The raw fact has one frozen column per declared destination.
             // Exclude host projection sites and ambiguous or nested writes.
             Op::Compute(c)
                 if step.observation.full()
                     && !c.program.shared()
                     && a.publish.mode != Write::Assign
-                    && a.publish.path.is_none()
+                    && (a.map.is_none() && a.publish.path.is_none()
+                        || matches!(items, Items::Collect(_))
+                            && a.map.as_ref().is_some_and(|map| !map.singleton)
+                            && a.publish.mode == Write::Replace
+                            && a.publish.path.as_deref().is_none_or(|path| {
+                                path != "$nodes" && zen_types::path::DotPath::plain(path)
+                            }))
                     && !c.outputs.is_empty()
                     && c.outputs.iter().all(|key| {
                         key.as_ref() != "$nodes" && zen_types::path::DotPath::plain(key)
                     })
                     && data::overlaps(c.outputs.iter().map(Key::as_ref), true).is_empty() =>
             {
-                ResultView::Results
+                if a.map.is_some() {
+                    ResultView::Collected
+                } else {
+                    ResultView::Results
+                }
             }
+            _ if a.map.is_some() => ResultView::Capture,
+            Op::Call(_) => ResultView::Return,
+            Op::Copy if a.select.is_none() => ResultView::Parent,
+            Op::Choose(c) if c.output.is_none() && a.select.is_none() => ResultView::Parent,
             _ => ResultView::Capture,
         };
         let publication = match a.publish.mode {
@@ -1290,6 +1341,9 @@ impl Execution {
                 Op::Choose(c) if c.first && c.output.is_some() && c.invalid_values.is_empty() => {
                     ChoiceDelivery::Groups
                 }
+                Op::Choose(c) if proof.columns() && a.map.is_none() => c
+                    .routing()
+                    .map_or(ChoiceDelivery::Rows, ChoiceDelivery::Switch),
                 _ => ChoiceDelivery::Rows,
             },
             lookup: lookup::Demand::link(&a.needs),
@@ -1302,14 +1356,13 @@ impl Execution {
     }
 }
 
-// Forwarding is unconditional for plain independent assignments. A patch
-// or dotted write still needs to see the actual receiver layout. A member
-// region can promote the source in place only with exclusive use.
+// A forwarded match, patch or dotted write needs the actual receiver
+// layout. A member region can promote the source only with exclusive use.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Forward {
     Direct,
     Patch,
-    Dotted,
+    Checked,
     Members,
     Promote,
 }
@@ -1329,8 +1382,10 @@ impl Forward {
             Self::Members
         } else if step.action.publish.mode == Write::Patch {
             Self::Patch
-        } else if c.outputs.iter().any(|k| k.contains('.')) {
-            Self::Dotted
+        } else if c.outputs.iter().any(|k| k.contains('.'))
+            || c.outputs.len() > 1 && matches!(step.plan.choice, ChoiceDelivery::Fused(_))
+        {
+            Self::Checked
         } else {
             Self::Direct
         }

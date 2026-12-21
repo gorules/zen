@@ -98,7 +98,7 @@ impl Shelved {
 // A distinct key per record turns a linear input into a quadratic matrix.
 // Use the existing whole-value path when both the allocation and the
 // amplification over the observed record width are large.
-fn too_sparse(rows: usize, columns: usize, width: usize) -> bool {
+pub(super) fn too_sparse(rows: usize, columns: usize, width: usize) -> bool {
     columns > width.max(1).saturating_mul(16) && rows.saturating_mul(columns) > (1 << 20)
 }
 
@@ -153,12 +153,24 @@ impl<'p> Members<'p> {
     // values. Destination IDs are append-only in this builder, even when
     // a later row introduces order masks. Only bind selected fields.
     pub fn shaped(&mut self, shape: &Shape, values: &[Variable]) -> bool {
+        self.shaped_bounded(shape, values, |_| false)
+    }
+
+    // A reader can require shaped reconstruction. Check its reservation
+    // bound only while binding a new layout or appending an insertion rank.
+    pub fn shaped_bounded(
+        &mut self,
+        shape: &Shape,
+        values: &[Variable],
+        too_wide: impl Fn(usize) -> bool,
+    ) -> bool {
         if shape.len() != values.len() {
             return false;
         }
         let pos = match self.positions.iter().position(|p| p.shape == shape.id()) {
             Some(pos) => pos,
             None => {
+                let mut checked = self.data.fields.nodes.len() - 1;
                 let mut fields = SmallVec::new();
                 let mut bind = |i: usize| {
                     let at = self.data.fields.child(0, shape.keys()[i].as_str());
@@ -169,7 +181,18 @@ impl<'p> Members<'p> {
                         return false;
                     }
                 } else {
+                    if values.len() > checked {
+                        checked = values.len();
+                        if too_wide(checked) {
+                            return false;
+                        }
+                    }
                     (0..values.len()).for_each(bind);
+                }
+                // New IDs have no row-sized payloads until write calls put.
+                let width = self.data.fields.nodes.len() - 1;
+                if width > checked && too_wide(width) {
+                    return false;
                 }
                 crate::compiled::census::Census::domain(
                     "member field positions resolved",
@@ -188,7 +211,7 @@ impl<'p> Members<'p> {
             .fields
             .iter()
             .map(|&(i, at)| Some((at, &values[i])));
-        self.data.write(values.len(), row, |_, at| at)
+        self.data.write(values.len(), row, |_, at| at, too_wide)
     }
 
     // The opener supplies immediate, plain fields in declaration order.
@@ -199,7 +222,7 @@ impl<'p> Members<'p> {
         row: impl Iterator<Item = Option<(&'k str, &'k Variable)>>,
     ) -> bool {
         self.data
-            .write(width, row, |fields, key| fields.child(0, key))
+            .write(width, row, |fields, key| fields.child(0, key), |_| false)
     }
 
     pub fn finish<'a>(
@@ -225,6 +248,7 @@ impl MemberData {
         width: usize,
         row: impl Iterator<Item = Option<(K, &'k Variable)>>,
         resolve: impl Fn(&mut Shredder, K) -> usize,
+        too_wide: impl Fn(usize) -> bool,
     ) -> bool {
         let fields = &mut self.fields;
         let mut previous = 0;
@@ -238,6 +262,11 @@ impl MemberData {
                 return false;
             }
             if at < previous && self.slots.is_none() {
+                // This inversion needs a new rank after the original
+                // columns. Reject before duplicating their masks.
+                if too_wide(fields.columns.len() + 1) {
+                    return false;
+                }
                 self.slots = Some(
                     fields
                         .columns
@@ -252,7 +281,9 @@ impl MemberData {
                 let index = match slots[next..].iter().position(|(id, _)| *id == at) {
                     Some(index) => next + index,
                     None => {
-                        if too_sparse(fields.rows, slots.len() + 1, width) {
+                        if too_wide(slots.len() + 1)
+                            || too_sparse(fields.rows, slots.len() + 1, width)
+                        {
                             return false;
                         }
                         slots.push((at, vec![0; fields.rows.div_ceil(64)]));

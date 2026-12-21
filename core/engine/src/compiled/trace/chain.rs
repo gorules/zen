@@ -7,10 +7,12 @@ use super::bound::{Bound, Capture, Chosen, Detail, Output};
 use super::collect::{Fact, Level, NodeT, Slot, Template};
 use super::native::{self, Kind};
 use super::publication::Publication;
+use super::rows;
 use super::value::{self, FastMap, Obj, Val};
 use crate::compiled::census::Census;
 use crate::compiled::graph::link::Sites;
-use crate::compiled::runtime::{Event, EventRow, Sample};
+use crate::compiled::leaf::BorrowedScalar;
+use crate::compiled::runtime::{Event, EventRow, Reader, Sample};
 use rust_decimal::Decimal;
 use smallvec::SmallVec;
 use std::sync::Arc;
@@ -23,6 +25,29 @@ pub(super) enum Scalar {
 }
 
 impl Scalar {
+    fn borrowed(&self) -> BorrowedScalar<'_> {
+        match self {
+            Self::Bool(v) => BorrowedScalar::Bool(*v),
+            Self::Number(v) => BorrowedScalar::Number(*v),
+            Self::String(v) => BorrowedScalar::Text(v),
+        }
+    }
+
+    fn wire_len(&self) -> Option<usize> {
+        match self {
+            Self::Bool(v) => Some(if *v { 4 } else { 5 }),
+            Self::Number(v) => value::plain_num_len(v),
+            // js_str_quoted_len counts UTF-16 units. Only short ASCII
+            // strings can use it here to prove the byte price.
+            Self::String(v)
+                if rows::literal_fits(v.len(), rows::REFERENCE_FROM) && v.is_ascii() =>
+            {
+                Some(value::js_str_quoted_len(v))
+            }
+            _ => None,
+        }
+    }
+
     fn detach(value: &Variable) -> Option<Self> {
         match value {
             Variable::Bool(v) => Some(Self::Bool(*v)),
@@ -64,19 +89,98 @@ pub(super) struct Step {
     pub edit: Edit,
 }
 
+// A single transition and the ending fit directly into the immutable
+// tail. Longer paths reserve their complete scratch length once.
+type Steps = SmallVec<[Step; 2]>;
+
+fn freeze_steps(steps: Steps) -> Arc<[Step]> {
+    match steps.into_inner() {
+        Ok(pair) => {
+            Census::domain("trace inline projection buffers", 1, 0);
+            Arc::new(pair)
+        }
+        // A rejected root can still retain just the first publication.
+        Err(mut steps) if steps.len() == 1 => Arc::new([steps.pop().unwrap()]),
+        Err(steps) => steps.into_vec().into(),
+    }
+}
+
 // Decoder-local entry and return evidence. Only the immutable steps
 // pass into the wire series. A caller still proves its own return edge.
 #[derive(Clone)]
-pub(super) struct Tail {
+pub(super) struct Tail<T = Variable> {
     pub slot: Slot,
     pub ns: u64,
-    pub input: Variable,
+    pub input: T,
     pub steps: Arc<[Step]>,
 }
 
+impl Tail<Sample<'_>> {
+    pub fn shared(self, template: &Arc<Template>) -> Series {
+        Series {
+            template: template.clone(),
+            slot: self.slot,
+            ns: self.ns,
+            tail: self.steps,
+            entry: None,
+        }
+    }
+
+    pub fn read(self, reader: &mut crate::compiled::runtime::Reader) -> Tail {
+        Tail {
+            slot: self.slot,
+            ns: self.ns,
+            input: reader.get(&self.input),
+            steps: self.steps,
+        }
+    }
+}
+
+// Keep the wire request and the captured invocation distinct even when
+// they denote identical scalar fields. A fallback pricer can need both.
 #[derive(Clone, Copy)]
-pub(super) struct Caller<'r> {
-    pub input: &'r Variable,
+pub(super) enum Argument<'r, 'a> {
+    Root(&'r batch::Request<'r, 'a>, &'r Sample<'a>),
+    Scalar(&'r batch::Request<'r, 'a>, &'r Sample<'a>),
+    Prior(&'r Returned, &'r Sample<'a>),
+    Value(&'r Variable),
+}
+
+impl<'r, 'a> Argument<'r, 'a> {
+    pub fn get(self, reader: &mut Reader) -> Variable {
+        match self {
+            Self::Root(request, _) => request.get().clone(),
+            Self::Scalar(_, sample) | Self::Prior(_, sample) => reader.get(sample),
+            Self::Value(value) => value.clone(),
+        }
+    }
+
+    // Bind the original request or a complete prior return to this
+    // occurrence. A child, even on reuse, must prove its own entry.
+    pub fn scalar<'s>(self, sample: &'s Sample<'a>) -> Option<Argument<'s, 'a>>
+    where
+        'r: 's,
+    {
+        let request = match self {
+            Self::Root(r, first) if r.source.scalar_record(r.row, first) => r,
+            Self::Scalar(r, _) => r,
+            Self::Prior(body, source) => {
+                return sample
+                    .ends_record(source)
+                    .then_some(Argument::Prior(body, sample));
+            }
+            _ => return None,
+        };
+        request
+            .source
+            .scalar_record(request.row, sample)
+            .then_some(Argument::Scalar(request, sample))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Caller<'r, 'a> {
+    pub input: Argument<'r, 'a>,
     pub scalar_return: bool,
 }
 
@@ -91,9 +195,9 @@ pub(super) fn project<'s, 'a>(
     root: &Sites,
     events: EventRow<'s, 'a>,
     state: &mut batch::Projection<'s, 'a>,
-    request: Option<(&Variable, &[bool])>,
-    caller: Option<Caller<'_>>,
-) -> Option<(Tail, Exit<'a>)> {
+    request: Option<batch::Request<'_, 'a>>,
+    caller: Option<Caller<'_, 'a>>,
+) -> Option<(Tail<Sample<'a>>, Exit<'a>)> {
     if root.admission.explicit(events) {
         return None;
     }
@@ -102,25 +206,26 @@ pub(super) fn project<'s, 'a>(
     let slot = first.site.0.checked_sub(root.start.0)? as Slot;
     let ns = first.ns;
     let input = first.output.clone();
-    let mut steps = Vec::new();
+    let mut steps = Steps::new();
     let Some(exit) = project_into(
         root, first, stream, state, request, caller, &input, &mut steps,
     ) else {
         // A frontier that later branches or requires the general pricer
         // cannot invalidate a completed column publication. Keep this
         // prefix and resume at the first unproved transition.
-        if let Some((request, _)) = request {
+        if let Some(request) = request {
             if steps
                 .iter()
                 .any(|step| matches!(&step.edit, Edit::Published(_)))
-                && native::stable_equal(&state.reader.get(&input), request)
+                && (request.owns(&input)
+                    || native::stable_equal(&state.reader.get(&input), request.get()))
             {
                 Census::domain("trace retained transitions", steps.len(), size_of::<Step>());
                 state.prefix = Some(Arc::new(Series {
                     template: root.template.clone(),
                     slot,
                     ns,
-                    tail: steps.into(),
+                    tail: freeze_steps(steps),
                     entry: None,
                 }));
             }
@@ -135,8 +240,8 @@ pub(super) fn project<'s, 'a>(
     let tail = Tail {
         slot,
         ns,
-        input: state.reader.get(&input),
-        steps: steps.into(),
+        input,
+        steps: freeze_steps(steps),
     };
     Some((tail, exit))
 }
@@ -146,10 +251,10 @@ fn project_into<'s, 'a>(
     mut previous: Event<'s, 'a>,
     stream: impl ExactSizeIterator<Item = Event<'s, 'a>>,
     state: &mut batch::Projection<'s, 'a>,
-    request: Option<(&Variable, &[bool])>,
-    caller: Option<Caller<'_>>,
+    request: Option<batch::Request<'_, 'a>>,
+    caller: Option<Caller<'_, 'a>>,
     first_output: &Sample<'a>,
-    steps: &mut Vec<Step>,
+    steps: &mut Steps,
 ) -> Option<Exit<'a>> {
     let mut stream = stream.peekable();
     let rest = stream.len();
@@ -188,7 +293,14 @@ fn project_into<'s, 'a>(
         }
     }
     let mut exit = Exit::Unknown;
-    steps.reserve(rest);
+    steps.reserve_exact(rest);
+    if steps.spilled() {
+        Census::domain(
+            "trace projection heap slots",
+            steps.capacity(),
+            size_of::<Step>(),
+        );
+    }
     let mut table = false;
     let mut object = None;
     for i in 0..rest {
@@ -245,6 +357,7 @@ fn project_into<'s, 'a>(
             }) && event.input.receives_container(&previous.output))
             && !state.reader.selected_input(&event.input, &previous.output)
             && !((table
+                || top && node.wrapped_patch()
                 || matches!(
                     steps.last(),
                     Some(Step {
@@ -301,7 +414,10 @@ fn project_into<'s, 'a>(
                     f.values.observed(&mut state.reader).collect();
                 if node.pass
                     && top
-                    && !*object.get_or_insert_with(|| state.reader.get(first_output).is_object())
+                    && !*object.get_or_insert_with(|| {
+                        request.is_some_and(|r| r.source.scalar_record(r.row, first_output))
+                            || state.reader.get(first_output).is_object()
+                    })
                 {
                     return None;
                 }
@@ -313,9 +429,13 @@ fn project_into<'s, 'a>(
                             Variable::Bool(_) | Variable::String(_) | Variable::Number(_)
                         )
                     })
-                    && (event
-                        .output
-                        .publishes(&event.input, &node.exprs, &values, node.pass)
+                    // Shared frozen result columns prove the entire flat
+                    // publication without materializing the same fields twice.
+                    && (f.values
+                        .published(&event.output, &event.input, &node.exprs, node.pass)
+                        || event
+                            .output
+                            .publishes(&event.input, &node.exprs, &values, node.pass)
                         || (table
                             || steps
                                 .last()
@@ -334,30 +454,34 @@ fn project_into<'s, 'a>(
                 }
             }
             Kind::Decision | Kind::Table if node.kind == Kind::Decision || !top => {
+                let prior = steps.last().and_then(|step| match &step.edit {
+                    Edit::Bound(bound) => match &bound.output {
+                        Output::Returned(body) => Some(Argument::Prior(body, &previous.output)),
+                        _ => None,
+                    },
+                    _ => None,
+                });
                 let (bound, is_object) = Bound::project(
                     state,
                     root,
                     next,
                     node,
                     &event,
-                    request.map(|r| r.0),
-                    caller.map(|c| c.input),
+                    request
+                        .as_ref()
+                        .map(|r| Argument::Root(r, first_output))
+                        .or_else(|| caller.map(|c| c.input)),
+                    prior,
                 )?;
                 object = Some(is_object);
                 Edit::Bound(bound)
             }
             Kind::Table | Kind::Expression => {
-                if node.looped && request.is_some_and(|(_, mixed)| mixed.get(next) == Some(&true)) {
+                if node.looped && request.is_some_and(|r| r.mixed.get(next) == Some(&true)) {
                     return None;
                 }
-                let publication = Publication::project(
-                    &root.template,
-                    node,
-                    &event,
-                    &previous,
-                    &mut state.reader,
-                    request.map(|(v, _)| v),
-                )?;
+                let publication =
+                    Publication::project(&root.template, node, &event, &previous, state, request)?;
                 object = Some(
                     !node.looped && !node.multiple
                         || node.at.as_deref().is_some_and(|p| !p.is_empty()),
@@ -377,6 +501,13 @@ fn project_into<'s, 'a>(
                         Some(Edit::Results(_))
                             if caller.scalar_return
                                 && event.output.ends_results(&previous.output) =>
+                        {
+                            Exit::Results(event.output.clone())
+                        }
+                        Some(Edit::Bound(bound))
+                            if caller.scalar_return
+                                && matches!(&bound.output, Output::Returned(_))
+                                && event.output.ends_record(&previous.output) =>
                         {
                             Exit::Results(event.output.clone())
                         }
@@ -422,6 +553,8 @@ pub(super) struct Returned {
     template: Arc<Template>,
     tail: Arc<[Step]>,
     dictionary: bool,
+    // Equal records still supply their exact terminal values to a relay.
+    pub inherited: bool,
 }
 
 impl Returned {
@@ -429,69 +562,166 @@ impl Returned {
         series: &Series,
         call: &Event<'_, 'a>,
         terminal: &Sample<'a>,
-        input: &Variable,
-        request: Option<&Variable>,
+        input: Argument<'_, 'a>,
+        request: Option<Argument<'_, 'a>>,
+        reader: &mut Reader,
         guarded: &mut usize,
     ) -> Option<Self> {
-        let [.., result, end] = &*series.tail else {
+        let [.., last, end] = &*series.tail else {
             return None;
         };
+        // A relay still owns its complete child series. Borrow the inner
+        // scalar fields only after checking this caller's own ending.
+        if !matches!(end.edit, Edit::Output) || !call.output.returns_results(terminal) {
+            return None;
+        }
+        let (template, tail) = match &last.edit {
+            Edit::Bound(bound) => {
+                let Output::Returned(inner) = &bound.output else {
+                    return None;
+                };
+                (&inner.template, &inner.tail)
+            }
+            _ => (&series.template, &series.tail),
+        };
+        let result = &tail[tail.len() - 2];
         let Edit::Results(values) = &result.edit else {
             return None;
         };
-        let node = series.template.node(result.slot)?;
+        let node = template.node(result.slot)?;
         let width = values.len();
-        if !matches!(end.edit, Edit::Output)
-            || node.pass
-            || !node.flat
+        if !node.plain_return
             || width != node.exprs.len()
-            || !call.output.returns_results(terminal)
+            || matches!(&last.edit, Edit::Bound(_)) && width >= rows::REFERENCE_FROM
         {
             return None;
         }
-        let input_fields = input.as_object()?;
-        let fields = input_fields.borrow();
-        let members = native::Members::bind(&fields)?;
-        if node
-            .exprs
-            .iter()
-            .any(|(_, key)| key.starts_with('$') || members.contains(key))
+        let inherited = if series.entry.is_none()
+            && width < rows::REFERENCE_FROM
+            && matches!(input, Argument::Scalar(..) | Argument::Prior(..))
         {
-            return None;
-        }
-        // A different request may supply a shorter reference. A shallow
-        // source with matching arity or dynamic contents needs the writer.
-        if width >= super::rows::REFERENCE_FROM {
-            let possible = |v: &Variable| match v {
-                Variable::Object(fields) => fields.borrow().len() == width,
-                Variable::Dynamic(_) => true,
-                _ => false,
-            };
-            for source in [request?, input] {
-                if possible(source)
-                    || matches!(source, Variable::Object(o) if o.borrow().iter().any(|(_, v)| possible(v)))
-                {
-                    return None;
-                }
+            let inherited = Self::narrow(input, node, values)?;
+            Census::domain("trace scalar returns bound by name", 1, 0);
+            inherited
+        } else {
+            let value = input.get(reader);
+            let input_fields = value.as_object()?;
+            let fields = input_fields.borrow();
+            let members = native::Members::bind(&fields)?;
+            if node.exprs.iter().any(|(_, key)| members.contains(key)) {
+                return None;
             }
-            *guarded += 1;
-        }
+            // A different request may supply a shorter reference. A shallow
+            // source with matching arity or dynamic contents needs the writer.
+            if width >= rows::REFERENCE_FROM {
+                let possible = |v: &Variable| match v {
+                    Variable::Object(fields) => fields.borrow().len() == width,
+                    Variable::Dynamic(_) => true,
+                    _ => false,
+                };
+                for source in [&request?.get(reader), &value] {
+                    if possible(source)
+                        || matches!(source, Variable::Object(o) if o.borrow().iter().any(|(_, v)| possible(v)))
+                    {
+                        return None;
+                    }
+                }
+                *guarded += 1;
+            }
+            false
+        };
         Census::domain("trace scalar returns shared", 1, 0);
         Some(Self {
-            template: series.template.clone(),
-            tail: series.tail.clone(),
+            template: template.clone(),
+            tail: tail.clone(),
             dictionary: crate::compiled::runtime::Reader::dictionary(width),
+            inherited,
         })
+    }
+
+    // A narrow scalar record cannot be a reference. A disjoint replacement
+    // is literal. With the same complete key set there are no deletes or
+    // nested edits. Only unchanged members cost extra in the literal.
+    fn narrow(input: Argument<'_, '_>, node: &NodeT, values: &[Scalar]) -> Option<bool> {
+        // Resolve the previous terminal once. Repeated invocations of
+        // the same linked node also share its declaration ordinals.
+        let prior = match input {
+            Argument::Prior(body, _) => Some(body.results()),
+            _ => None,
+        };
+        let same = prior.is_some_and(|(source, _)| std::ptr::eq(source, node));
+        let mut matched = 0;
+        let mut kept = 0;
+        let mut bytes = Some(0);
+        for (i, key) in node.order.iter().enumerate() {
+            let slot = key.ordinal;
+            let name = node.exprs[slot].1.as_ref();
+            let mut scratch = None;
+            let old = match (input, prior) {
+                (Argument::Scalar(root, _), _) => {
+                    let Some(field) = root.source.scalar_field(root.row, values.len(), slot, name)
+                    else {
+                        if root.source.fresh_member(name) {
+                            continue;
+                        }
+                        return None;
+                    };
+                    field.trace_scalar(root.row, &mut scratch)?
+                }
+                (_, Some((prior, fields))) => {
+                    let at = if same {
+                        slot
+                    } else if let Some(at) = prior.result_slot(name) {
+                        at
+                    } else {
+                        continue;
+                    };
+                    if fields.len() != values.len() {
+                        return None;
+                    }
+                    fields[at].borrowed()
+                }
+                _ => return None,
+            };
+            matched += 1;
+            if values[slot].borrowed() == old {
+                kept += 1;
+                // The first linked prefix lacks its comma. A changed
+                // member supplies the first position in both candidates.
+                bytes = bytes.and_then(|n| {
+                    Some(n + key.prefix.len() + usize::from(i == 0) + values[slot].wire_len()?)
+                });
+            }
+        }
+        if matched == 0 {
+            return Some(false);
+        }
+        if matched != values.len() {
+            return None;
+        }
+        let changed = matched - kept;
+        if changed != 0 && !rows::literal_fits(bytes?, changed) {
+            return None;
+        }
+        Census::domain("trace scalar overlap returns", 1, 0);
+        Some(changed == 0)
+    }
+
+    fn results(&self) -> (&NodeT, &[Scalar]) {
+        let result = &self.tail[self.tail.len() - 2];
+        let Edit::Results(values) = &result.edit else {
+            unreachable!()
+        };
+        (
+            self.template.node(result.slot).expect("bound result"),
+            values,
+        )
     }
 
     // V1 orders results by name, but a shaped output retains declaration
     // order until the ending spills it into a dictionary.
     fn fields(&self) -> impl Iterator<Item = (&str, &Scalar)> {
-        let result = &self.tail[self.tail.len() - 2];
-        let Edit::Results(values) = &result.edit else {
-            unreachable!()
-        };
-        let node: &NodeT = self.template.node(result.slot).expect("bound result");
+        let (node, values) = self.results();
         (0..values.len()).map(move |at| {
             let i = if self.dictionary {
                 node.order[at].ordinal

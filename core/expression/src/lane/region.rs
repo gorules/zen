@@ -112,10 +112,23 @@ impl Region {
         tests: &[Option<LaneProgram>],
         values: &[Option<LaneProgram>],
     ) -> Option<()> {
+        self.choice_bound(key, first, tests, values, Vec::new())
+    }
+
+    /// The predicates and values see the same pre-commit field versions.
+    /// Resolve their reads exactly as for an embedded expression.
+    pub fn choice_bound(
+        &mut self,
+        key: &str,
+        first: usize,
+        tests: &[Option<LaneProgram>],
+        values: &[Option<LaneProgram>],
+        inputs: Environment,
+    ) -> Option<()> {
         if tests.len() != values.len() {
             return None;
         }
-        self.push_choice(key, tests, |i| {
+        self.push_choice(key, tests, inputs, |i| {
             let site = u32::try_from(first.checked_add(i * 2)?).ok()?;
             site.checked_add(1)?;
             let value = Fragment::arm(values[i].as_ref())?;
@@ -134,7 +147,7 @@ impl Region {
             return None;
         }
         let mut region = Self::default();
-        region.push_choice("", tests, |i| {
+        region.push_choice("", tests, Vec::new(), |i| {
             let index = u32::try_from(i).ok()?;
             Some((index, ArmValue::Index(index)))
         })?;
@@ -145,6 +158,7 @@ impl Region {
         &mut self,
         key: &str,
         tests: &[Option<LaneProgram>],
+        inputs: Environment,
         outcome: impl Fn(usize) -> Option<(u32, ArmValue)>,
     ) -> Option<()> {
         let mut arms = Vec::new();
@@ -165,7 +179,7 @@ impl Region {
         }
         self.entries
             .push((key.to_owned(), Source::Choice(arms.into())));
-        self.environments.push(Vec::new());
+        self.environments.push(inputs);
         Some(())
     }
 

@@ -10,11 +10,26 @@ use crate::compiled::trace::bound::{Capture, Detail, Output, Patch};
 use crate::compiled::trace::chain::{Edit, Field, Group, Paths, Series, Source, Span, Step};
 use crate::compiled::trace::frozen::{Part, Pending};
 use crate::compiled::trace::publication::Publication;
+use crate::compiled::trace::reuse::Reuse;
 use smallvec::SmallVec;
 use zen_types::variable::Variable;
 
 const COLUMNS_FROM: usize = 16;
 pub(in crate::compiled::trace) const REFERENCE_FROM: usize = 8;
+
+// Writers are local to a row or child. Reuse only the two empty buffers
+// used to compare output encodings, never a source or a writer's state.
+const KEEP_CANDIDATE_BYTES: usize = 4 * 1024;
+thread_local! {
+    static OUTPUT_SCRATCH: std::cell::Cell<[String; 2]> =
+        const { std::cell::Cell::new([String::new(), String::new()]) };
+}
+
+// Cancel the changed values, keys and separators common to both objects.
+// Each pointer costs at least one extra slash. Literal wins ties.
+pub(in crate::compiled::trace) fn literal_fits(kept_bytes: usize, sets: usize) -> bool {
+    kept_bytes <= r#"{"$set":{}}"#.len() - 2 + sets
+}
 
 enum ObjectEdits {
     Additions,
@@ -70,6 +85,7 @@ impl Frontier {
 
 pub(crate) struct RowWriter<'t> {
     pub(in crate::compiled::trace) pending: Option<Pending>,
+    pub(in crate::compiled::trace) reuse: Option<&'t Reuse>,
     sources: SmallVec<[(&'t str, Variable); 2]>,
     template: &'t Template,
     open: SmallVec<[Slot; 8]>,
@@ -93,6 +109,7 @@ impl<'t> RowWriter<'t> {
     pub fn new(template: &'t Template) -> Self {
         Self {
             pending: None,
+            reuse: None,
             sources: SmallVec::new(),
             template,
             open: SmallVec::new(),
@@ -279,7 +296,12 @@ impl<'t> RowWriter<'t> {
             return (measured(b, &lens, false), cost, kept);
         }
         let len = measured(b, &lens, true).unwrap_or_default();
-        if path.len() + 4 + len >= cost || kept && matches!(b, Variable::Object(_)) {
+        if keep_edits(
+            path.len(),
+            len,
+            cost,
+            kept && matches!(b, Variable::Object(_)),
+        ) {
             return (Some(len), cost, kept);
         }
         self.sets.truncate(sets);
@@ -311,7 +333,7 @@ impl<'t> RowWriter<'t> {
                     len += key.len() + 3 + child_len;
                     cost += child_cost;
                 }
-                if self.sets.len() == start + 1 || mark + 4 + len >= cost {
+                if self.sets.len() == start + 1 || keep_edits(mark, len, cost, false) {
                     return (len, cost);
                 }
                 self.sets.truncate(start);
@@ -461,6 +483,18 @@ impl<'t> RowWriter<'t> {
         out.push(']');
         true
     }
+}
+
+// The V1 diff keeps ties and preserves a record with an unchanged member.
+// A projected diff can use a lower bound for the literal to prove this same
+// choice. A losing bound must still consult the complete recursive pricer.
+pub(in crate::compiled::trace) fn keep_edits(
+    path: usize,
+    literal: usize,
+    edits: usize,
+    kept_record: bool,
+) -> bool {
+    kept_record || path + 4 + literal >= edits
 }
 
 pub(in crate::compiled::trace) fn write_edits<T>(
@@ -1152,6 +1186,7 @@ struct Shown<'v> {
 }
 
 type ResultSets<'a> = SmallVec<[&'a [(std::sync::Arc<str>, Variable)]; 1]>;
+type ResultBases = SmallVec<[(&'static str, Variable); 4]>;
 
 #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
 fn contains_null(value: &Variable) -> bool {
@@ -1493,7 +1528,7 @@ impl<'t> RowWriter<'t> {
             }
             if let Some(found) = results_fact(shown.fact) {
                 let mut tail = String::new();
-                let mut bases = Vec::new();
+                let mut bases = ResultBases::new();
                 let direct = shown.direct && !shown.failed && node.distinct;
                 let many = matches!(shown.fact, Fact::Items(_));
                 let combine = direct
@@ -1545,7 +1580,7 @@ impl<'t> RowWriter<'t> {
                     return written && ok;
                 }
                 let default = if shown.failed { "null" } else { "results" };
-                let chosen = self.chosen(shown, kind, default, bases, out);
+                let chosen = self.chosen(shown, kind, default, &bases, out);
                 out.push_str(&tail);
                 if matches!(chosen, Some("items+results" | "input+items+results")) {
                     out.push_str(node.items.as_deref().unwrap_or_default());
@@ -1560,7 +1595,7 @@ impl<'t> RowWriter<'t> {
             Kind::Function if function_log(shown.fact) => "empty",
             _ => "input",
         };
-        let chosen = self.chosen(shown, kind, default, Vec::new(), out);
+        let chosen = self.chosen(shown, kind, default, &[], out);
         let ok = if empty {
             self.empty_loop(out);
             true
@@ -1771,12 +1806,11 @@ impl<'t> RowWriter<'t> {
         if map.len() >= REFERENCE_FROM {
             Capture::literal(output, sources)?;
         }
-        const EXTRA: usize = r#"{"$set":{}}"#.len() + 1 - 2;
         let mut min = 0;
         for (k, _) in map.iter() {
             if k.as_str() != key {
                 min += k.len() + 5;
-                if min > EXTRA {
+                if !literal_fits(min, 1) {
                     return Some(true);
                 }
             }
@@ -1789,12 +1823,12 @@ impl<'t> RowWriter<'t> {
         shown: &Shown<'_>,
         kind: Kind,
         default: &'static str,
-        mut bases: Vec<(&'static str, Variable)>,
+        bases: &[(&'static str, Variable)],
         out: &mut String,
     ) -> Option<&'static str> {
         let output = shown.output;
-        // Most records inherit their default value. Do not build candidate
-        // objects, or clone the source values, until an override is required.
+        // Most records inherit their default value. Build alternatives
+        // only when an override is required.
         let by_default = match default {
             "null" => veq(&Variable::Null, output),
             "request" => veq(shown.request, output),
@@ -1818,38 +1852,44 @@ impl<'t> RowWriter<'t> {
             Census::domain("trace direct literals", 1, 0);
             return (!self.output(output, out)).then_some("");
         }
-        if kind == Kind::Input {
-            bases.push(("request", shown.request.clone()));
-        }
-        bases.push(("input", shown.input.clone()));
-        bases.push(("empty", Variable::empty_object()));
-        bases.push(("null", Variable::Null));
-        let exact = bases
-            .iter()
-            .find(|(_, doc)| veq(doc, output))
-            .map(|(label, _)| *label);
-        if let Some(label) = exact {
+        let empty = Variable::empty_object();
+        let common = [
+            ("request", shown.request),
+            ("input", shown.input),
+            ("empty", &empty),
+            ("null", &Variable::Null),
+        ];
+        let common = &common[usize::from(kind != Kind::Input)..];
+        let choices = || {
+            bases
+                .iter()
+                .map(|(label, doc)| (*label, doc))
+                .chain(common.iter().copied())
+        };
+        if let Some((label, _)) = choices().find(|(_, doc)| veq(doc, output)) {
             return self.exact_output(label, output, out);
         }
-        let mut best: Option<(&'static str, String)> = None;
-        let mut text = String::new();
+        // Take both buffers before encoding. A dynamic value can reenter
+        // the trace writer without borrowing or overwriting either string.
+        let [mut text, mut winner] = OUTPUT_SCRATCH.take();
+        let mut best = None;
         let mut skip_empty = false;
-        for (label, doc) in &bases {
-            if (skip_empty && *label == "empty") || disjoint(doc, output) {
+        for (label, doc) in choices() {
+            if (skip_empty && label == "empty") || disjoint(doc, output) {
                 continue;
             }
             let Some(edits) = self.diff_objects(doc, output, false) else {
                 continue;
             };
             text.clear();
-            let ok = match *label == default {
+            let ok = match label == default {
                 true => self.bag("output", &[], &mut text),
                 false => self.bag("output", &["\"$from\":\"", label, "\""], &mut text),
             };
             // Starting from an empty object would repeat every added
             // subtree and also encode all unchanged input fields.
             if ok
-                && *label == "input"
+                && label == "input"
                 && default != "empty"
                 && matches!(edits, ObjectEdits::Additions)
             {
@@ -1857,25 +1897,32 @@ impl<'t> RowWriter<'t> {
             }
             if ok && text.len() < self.cap.get() {
                 self.cap.set(text.len());
-                best = Some((label, std::mem::take(&mut text)));
+                best = Some(label);
+                std::mem::swap(&mut winner, &mut text);
             }
         }
         text.clear();
         let ok = self.output(output, &mut text);
         self.cap.set(usize::MAX);
-        if !ok {
-            return Some("");
-        }
-        match best {
-            Some((label, edits)) if edits.len() < text.len() => {
-                out.push_str(&edits);
+        let selected = match best {
+            _ if !ok => Some(""),
+            Some(label) if winner.len() < text.len() => {
+                out.push_str(&winner);
                 Some(label)
             }
             _ => {
                 out.push_str(&text);
                 None
             }
-        }
+        };
+        OUTPUT_SCRATCH.set([text, winner].map(|mut buffer| {
+            if buffer.capacity() > KEEP_CANDIDATE_BYTES {
+                return String::new();
+            }
+            buffer.clear();
+            buffer
+        }));
+        selected
     }
 
     fn result_facts(
@@ -1884,7 +1931,7 @@ impl<'t> RowWriter<'t> {
         shown: &Shown<'_>,
         found: ResultSets<'_>,
         patch: bool,
-        bases: &mut Vec<(&'static str, Variable)>,
+        bases: &mut ResultBases,
         out: &mut String,
     ) -> bool {
         let many = matches!(shown.fact, Fact::Items(_));
@@ -2473,7 +2520,24 @@ impl<'t> RowWriter<'t> {
         items: bool,
     ) -> String {
         let mut out = String::new();
-        if node.pass {
+        if node.wrapped_patch()
+            && columns.len() < REFERENCE_FROM
+            && columns.iter().any(|c| matches!(c[0], Variable::Null))
+        {
+            // A null disables input+results. The proven fresh head is the
+            // only changed member. Price its additions in commit order,
+            // including the ordinary ancestor replacement and tie rules.
+            // Each leaf contributes once on both sides of every comparison,
+            // so using the wire text of a native date preserves this choice.
+            let path = node.at.as_deref().expect("wrapped result");
+            let fields = Variable::empty_object();
+            for ((_, key), values) in node.exprs.iter().zip(columns) {
+                fields.escaped_insert(key, values[0].clone());
+            }
+            self.touched(&path[0], None, Some(&place_at(&path[1..], fields)));
+            self.bag("output", &["\"$from\":\"input\""], &mut out);
+            Census::domain("trace added result subtrees priced", 1, 0);
+        } else if node.pass {
             let label = if items {
                 "input+items+results"
             } else {
@@ -2509,7 +2573,7 @@ impl<'t> RowWriter<'t> {
 
     fn published(&mut self, slot: Slot, node: &NodeT, publication: &Publication, out: &mut String) {
         let (payload, hits, ends) = match publication {
-            Publication::Results(text) => return out.push_str(text),
+            Publication::Results(fragment) => return out.push_str(fragment.text()),
             Publication::Table {
                 payload,
                 hits,
@@ -2545,6 +2609,16 @@ impl<'t> RowWriter<'t> {
         }
     }
 
+    pub(in crate::compiled::trace) fn root_series(&mut self, series: Series, out: &mut String) {
+        if let Some(pending) = &mut self.pending {
+            pending.push(out.len(), Part::Root(std::sync::Arc::new(series)));
+        } else if let Some(reuse) = self.reuse {
+            reuse.row(&series, out, |out| self.series(&series, out));
+        } else {
+            self.series(&series, out);
+        }
+    }
+
     pub(crate) fn records(
         &mut self,
         level: &Level,
@@ -2554,11 +2628,7 @@ impl<'t> RowWriter<'t> {
         out: &mut String,
     ) -> bool {
         if let Some(series) = Series::bind(level, request) {
-            if let Some(pending) = &mut self.pending {
-                pending.push(out.len(), Part::Root(std::sync::Arc::new(series)));
-            } else {
-                self.series(&series, out);
-            }
+            self.root_series(series, out);
             return true;
         }
         let mut outputs: SmallVec<[Option<&Variable>; 8]> =
@@ -2671,6 +2741,113 @@ impl<'t> RowWriter<'t> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn candidate_buffers_keep_literal_and_base_ties_in_wire_order() {
+        use serde_json::json;
+        let template = Template::new([]);
+        let mut writer = RowWriter::new(&template);
+        let input = Variable::from(json!({"abcde":1}));
+        let output = Variable::from(json!({"abcde":1,"z":2}));
+        let shown = Shown {
+            slot: 0,
+            input: &input,
+            output: &output,
+            request: &output,
+            fact: &Fact::None,
+            failed: false,
+            direct: false,
+            joined: false,
+        };
+        let mut out = String::from("prefix");
+        let buffers = [String::with_capacity(512), String::with_capacity(512)];
+        let pointers = buffers.each_ref().map(|s| s.as_ptr());
+        OUTPUT_SCRATCH.set(buffers);
+        // The literal and the edit setting /z both cost 27 bytes.
+        assert_eq!(
+            writer.chosen(&shown, Kind::Decision, "input", &[], &mut out),
+            None
+        );
+        assert_eq!(out, r#"prefix,"output":{"abcde":1,"z":2}"#);
+        assert_eq!(writer.cap.get(), usize::MAX);
+
+        let kept = "k".repeat(100);
+        let base = Variable::from(json!({"kept":kept,"n/a~":1}));
+        let changed = Variable::from(json!({"kept":kept,"n/a~":2}));
+        let shown = Shown {
+            input: &Variable::Null,
+            output: &changed,
+            request: &changed,
+            ..shown
+        };
+        // The first edit loses to a shorter tagged edit. The last base
+        // ties it. A non-input node must not use the matching request.
+        let bases = [
+            ("results", Variable::from(json!({"kept":""}))),
+            ("input+results", base.clone()),
+            ("input+items+results", Variable::Null),
+            ("items+results", base),
+        ];
+        let mark = out.len();
+        assert_eq!(
+            writer.chosen(&shown, Kind::Expression, "results", &bases, &mut out),
+            Some("input+results")
+        );
+        assert_eq!(
+            &out[mark..],
+            r#","output":{"$from":"input+results","$set":{"/n~1a~0":2}}"#
+        );
+        assert_eq!(writer.cap.get(), usize::MAX);
+        let buffers = OUTPUT_SCRATCH.take();
+        assert!(buffers.iter().all(String::is_empty));
+        assert!(buffers.iter().all(|s| pointers.contains(&s.as_ptr())));
+    }
+
+    #[test]
+    fn candidate_scratch_is_bounded_across_nested_and_failed_records() {
+        use serde_json::json;
+        let template = Template::new([]);
+        let before = Variable::from(json!({"a":"old"}));
+        let after = Variable::from(json!({"a":"x".repeat(KEEP_CANDIDATE_BYTES + 1)}));
+        let shown = Shown {
+            slot: 0,
+            input: &before,
+            output: &after,
+            request: &before,
+            fact: &Fact::None,
+            failed: false,
+            direct: false,
+            joined: false,
+        };
+        // While another writer owns both buffers a nested call gets fresh
+        // storage. Neither the literal nor the losing edit may be retained.
+        OUTPUT_SCRATCH.set([String::with_capacity(128), String::with_capacity(128)]);
+        let mut outer = OUTPUT_SCRATCH.take();
+        outer[0].push_str("outer");
+        let mut child = RowWriter::new(&template);
+        let mut out = String::new();
+        assert_eq!(
+            child.chosen(&shown, Kind::Decision, "input", &[], &mut out),
+            None
+        );
+        assert_eq!(out, format!(r#","output":{}"#, after.to_value()));
+        assert!(OUTPUT_SCRATCH.take().iter().all(|s| s.capacity() == 0));
+        assert_eq!(outer[0], "outer");
+        assert_eq!(child.cap.get(), usize::MAX);
+
+        let failed = Shown {
+            failed: true,
+            output: &Variable::Null,
+            ..shown
+        };
+        let mark = out.len();
+        assert_eq!(
+            child.chosen(&failed, Kind::Decision, "null", &[], &mut out),
+            None
+        );
+        assert_eq!(out.len(), mark);
+        assert!(OUTPUT_SCRATCH.take().iter().all(|s| s.capacity() == 0));
+    }
 
     #[test]
     fn references_require_a_unique_source_path_and_checked_log_and_merge_slots() {

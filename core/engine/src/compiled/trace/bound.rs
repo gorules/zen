@@ -1,7 +1,7 @@
 //! Detached edits for a successful decision path. Keep the caller's choice
 //! of scope, the actual child sites and the values that will appear on the
 //! wire. No access to the input or execution frame is needed at encode time.
-use super::chain::{Caller, Exit, Returned, Series};
+use super::chain::{Argument, Caller, Exit, Returned, Series};
 use super::collect::NodeT;
 use super::core;
 use super::native;
@@ -10,6 +10,7 @@ use super::rows::{self, REFERENCE_FROM};
 use super::value::{self, FastMap, Obj, Val};
 use crate::compiled::census::Census;
 use rust_decimal::Decimal;
+use smallvec::SmallVec;
 use std::rc::Rc;
 use std::sync::Arc;
 use zen_expression::Variable;
@@ -22,7 +23,7 @@ pub(super) struct Bound {
 pub(super) enum Detail {
     Decision {
         scope: Scope,
-        calls: Vec<Series>,
+        calls: SmallVec<[Series; 1]>,
         reused: bool,
     },
     Results(Vec<Literal>),
@@ -343,7 +344,7 @@ impl Output {
     }
 
     pub fn write(&self, out: &mut String) -> Option<Chosen> {
-        if matches!(self, Self::Default) {
+        if matches!(self, Self::Default) || matches!(self, Self::Returned(body) if body.inherited) {
             return None;
         }
         out.push_str(",\"output\":");
@@ -427,28 +428,49 @@ impl Bound {
         index: usize,
         node: &NodeT,
         event: &crate::compiled::runtime::Event<'s, 'a>,
-        request: Option<&Variable>,
-        call_request: Option<&Variable>,
+        source: Option<Argument<'_, 'a>>,
+        prior: Option<Argument<'_, 'a>>,
     ) -> Option<(Box<Self>, bool)> {
         use super::native::Kind;
+        let request = source.filter(|s| matches!(s, Argument::Root(..)));
         let top = request.is_some();
         if event.facts.has_skipped_or_host() || !node.looped && event.facts.len() != 1 {
             return None;
         }
-        let input = state.reader.get(&event.input);
+        let scalar_return =
+            node.kind == Kind::Decision && !node.looped && !node.pass && node.at.is_none();
+        let inherited = prior
+            .or(source)
+            .filter(|_| scalar_return && node.items_at.is_none())
+            .and_then(|s| s.scalar(&event.input));
+        let frozen;
+        let input = if let Some(argument) = inherited {
+            argument
+        } else {
+            frozen = state.reader.get(&event.input);
+            Argument::Value(&frozen)
+        };
         let mut returned = None;
         let mut collection = None;
         let detail = match node.kind {
             Kind::Decision => {
-                let (scope, selected) = Scope::select(node, &input)?;
+                let selected;
+                let (scope, argument) = if !node.looped && node.items_at.is_none() {
+                    (Scope::Input, input)
+                } else {
+                    let (scope, value) = Scope::select(node, &input.get(&mut state.reader))?;
+                    selected = value;
+                    (scope, Argument::Value(&selected))
+                };
                 let items = if node.looped {
-                    selected.as_array()
+                    argument.get(&mut state.reader).as_array()
                 } else {
                     None
                 };
                 let items = items.as_ref().map(|v| v.borrow());
-                let scalar_return = !node.looped && !node.pass && node.at.is_none();
-                let mut calls = Vec::with_capacity(event.facts.len());
+                // The owning Bound is already detached. Store a single
+                // invocation there, including a one-item mapped domain.
+                let mut calls = SmallVec::<[Series; 1]>::with_capacity(event.facts.len());
                 let mut collected = Vec::new();
                 let mut reused = false;
                 for (i, fact) in event.facts.iter().enumerate() {
@@ -457,12 +479,14 @@ impl Bound {
                     }
                     reused = fact.reused;
                     let child_input = if node.looped {
-                        items
-                            .as_ref()
-                            .and_then(|v| v.get(i))
-                            .unwrap_or(&Variable::Null)
+                        Argument::Value(
+                            items
+                                .as_ref()
+                                .and_then(|v| v.get(i))
+                                .unwrap_or(&Variable::Null),
+                        )
                     } else {
-                        &selected
+                        argument
                     };
                     let caller = Caller {
                         input: child_input,
@@ -476,8 +500,9 @@ impl Bound {
                                 &call,
                                 event,
                                 &terminal,
-                                &input,
-                                request.or(call_request),
+                                input,
+                                source,
+                                &mut state.reader,
                                 &mut state.guarded,
                             );
                         }
@@ -520,16 +545,18 @@ impl Bound {
                         ends.push(hits.len());
                     }
                 }
-                collection = Collection::table(node, event, &input);
+                collection = Collection::table(node, event, &input.get(&mut state.reader));
                 Detail::Table { hits, ends }
             }
             _ => return None,
         };
         let collection = collection.and_then(|body| {
+            let input = input.get(&mut state.reader);
+            let source = source.map(|s| s.get(&mut state.reader));
             body.bind(
                 node,
                 &input,
-                request.or(call_request),
+                source.as_ref(),
                 &mut state.guarded,
                 &mut state.capture,
                 event,
@@ -542,10 +569,12 @@ impl Bound {
                 (Output::Collection(Box::new(body)), object)
             }
             (None, None) => {
+                let input = input.get(&mut state.reader);
+                let request = request.map(|s| s.get(&mut state.reader));
                 let output = state.reader.get(&event.output);
                 let mut writer = rows::RowWriter::new(&root.template);
                 let projected =
-                    writer.project_output(&mut state.capture, &input, &output, request)?;
+                    writer.project_output(&mut state.capture, &input, &output, request.as_ref())?;
                 (projected, output.is_object())
             }
         };
@@ -555,6 +584,9 @@ impl Bound {
             }
             Detail::Decision { calls, .. } => {
                 Census::domain("trace projected calls", calls.len(), size_of::<Series>());
+                if !calls.spilled() && !calls.is_empty() {
+                    Census::domain("trace inline call slots", calls.len(), size_of::<Series>());
+                }
             }
             Detail::Results(_) => unreachable!(),
         }

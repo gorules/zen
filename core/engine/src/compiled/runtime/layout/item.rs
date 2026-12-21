@@ -141,6 +141,28 @@ impl Item {
         self.names == other.names
     }
 
+    // Return source slots in the existing output order. A new or reordered
+    // name cannot be represented by a gap in that order.
+    pub fn subset(&self, source: &Self) -> Option<SmallVec<[Option<usize>; INLINE]>> {
+        if source.names.len() >= self.names.len() {
+            return None;
+        }
+        let mut next = 0;
+        let slots = self
+            .names
+            .iter()
+            .map(|name| {
+                if source.names.get(next) != Some(name) {
+                    return None;
+                }
+                let slot = source.slots[next];
+                next += 1;
+                Some(slot)
+            })
+            .collect();
+        (next == source.names.len()).then_some(slots)
+    }
+
     pub fn slots(&self) -> &[usize] {
         &self.slots
     }

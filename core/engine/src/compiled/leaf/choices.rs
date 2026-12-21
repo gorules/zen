@@ -1,6 +1,7 @@
 //! Choices and control-flow joins supply disjoint row sets. A scalar
-//! result can own those sets until its first value consumer. It has no
-//! absent fields or mutable identities, even on unselected rows.
+//! result can own those sets until its first value consumer. A choice
+//! fills holes with null. A sparse field keeps its presence mask outside
+//! the joined values so a selected null remains a member.
 use super::{Array, Bits, Dict, Leaf, Store};
 use crate::compiled::census::Census;
 use rust_decimal::Decimal;
@@ -12,6 +13,8 @@ use zen_expression::Variable;
 
 pub(crate) type ArmRows = SmallVec<[usize; 2]>;
 pub(crate) type Arms<'a> = SmallVec<[(Destinations, Leaf<'a>); 2]>;
+
+type Presence = OnceCell<Option<Rc<[u64]>>>;
 
 #[derive(Debug)]
 pub(crate) enum Destinations {
@@ -120,7 +123,7 @@ impl Layout {
         result
     }
 
-    fn bind(arms: &Arms<'_>, rows: usize) -> Option<Self> {
+    fn bind(arms: &Arms<'_>, rows: usize, masked: bool) -> Option<Self> {
         let mut layout = Self {
             kind: Kind::Null,
             dense: true,
@@ -156,7 +159,10 @@ impl Layout {
             }
             if let Some((bits, _)) = column.validity {
                 layout.dense = false;
-                if Bits::none(bits) {
+                if masked && bits.len() < n.div_ceil(64) {
+                    return None;
+                }
+                if !masked && Bits::none(bits) {
                     continue;
                 }
             }
@@ -168,6 +174,18 @@ impl Layout {
                 Values::Text { offsets, data } => layout.strings(offsets, data)?,
                 Values::Dict { values, .. } => {
                     layout.dense = false;
+                    if masked {
+                        // The sparse route must leave malformed payloads on
+                        // the original weave. Inspect only compact arm rows.
+                        let len = values.len();
+                        if matches!(values, Dictionary::Scaled { scale, .. } if scale.len() < len)
+                            || (0..n).any(|i| {
+                                column.valid(i) && column.code(i).is_none_or(|code| code >= len)
+                            })
+                        {
+                            return None;
+                        }
+                    }
                     match values {
                         Dictionary::Text { offsets, data, .. } => layout.strings(offsets, data)?,
                         Dictionary::Scaled { .. } => layout.include(Kind::Scaled)?,
@@ -179,7 +197,9 @@ impl Layout {
                 _ => return None,
             }
         }
-        layout.dense &= selected == rows && layout.kind != Kind::Null;
+        // Sparse fields always have an outer mask. If all selected values
+        // are valid that shared mask also serves as their Lane validity.
+        layout.dense &= (masked || selected == rows) && layout.kind != Kind::Null;
         Some(layout)
     }
 }
@@ -196,23 +216,61 @@ pub(crate) struct Joined<'a> {
 }
 
 impl<'a> Leaf<'a> {
-    // Only the choice kernel may supply gaps. Its missing wins are
-    // explicit nulls. A control-flow join must cover every destination
-    // because missing groups there denote absent fields instead.
+    // Register merges require a complete partition. Incomplete coverage
+    // can indicate a missing source or rank and must stay on the merge path.
     pub(crate) fn partition(
         rows: usize,
         groups: impl IntoIterator<Item = (Rc<[usize]>, Self)>,
+    ) -> Option<Self> {
+        Self::partition_fields(rows, groups, None)
+    }
+
+    // The caller lends one cell per weave, only to fields contributing
+    // every group in that weave. The mask retains no arms or inverse map.
+    pub(crate) fn partition_fields(
+        rows: usize,
+        groups: impl IntoIterator<Item = (Rc<[usize]>, Self)>,
+        presence: Option<&Presence>,
     ) -> Option<Self> {
         let arms: Arms<'a> = groups
             .into_iter()
             .map(|(at, value)| (Destinations::Shared(at), value))
             .collect();
-        if arms.len() < 2 || arms.iter().map(|(at, _)| at.len()).sum::<usize>() != rows {
+        let selected = arms.iter().map(|(at, _)| at.len()).sum::<usize>();
+        if arms.len() < 2 || selected > rows || (selected != rows && presence.is_none()) {
             return None;
         }
-        let layout = Layout::bind(&arms, rows)?;
-        Census::domain("partition typed rows", rows, 0);
-        Some(Self::joined(rows, arms, layout))
+        let layout = Layout::bind(&arms, rows, selected < rows)?;
+        if selected == rows {
+            Census::domain("partition typed rows", rows, 0);
+            return Some(Self::joined(rows, arms, layout));
+        }
+        if layout.kind == Kind::Date {
+            return None;
+        }
+        let presence = presence?;
+        let reused = presence.get().is_some();
+        let mask = presence
+            .get_or_init(|| {
+                let mut mask: Rc<[u64]> = std::iter::repeat_n(0, rows.div_ceil(64)).collect();
+                let bits = Rc::get_mut(&mut mask).expect("fresh partition mask");
+                for (positions, _) in &arms {
+                    for &row in positions.iter() {
+                        if row >= rows || Bits::get(bits, row) {
+                            return None;
+                        }
+                        Bits::on(bits, row);
+                    }
+                }
+                Census::domain("partition presence words", bits.len(), size_of::<u64>());
+                Some(mask)
+            })
+            .as_ref()?;
+        if reused {
+            Census::domain("partition presence reused", 1, 0);
+        }
+        Census::domain("sparse partition rows", selected, 0);
+        Some(Self::masked(Self::joined(rows, arms, layout), mask))
     }
 
     fn joined(rows: usize, arms: Arms<'a>, layout: Layout) -> Self {
@@ -228,7 +286,7 @@ impl<'a> Leaf<'a> {
         if arms.is_empty() {
             return Self::nulls(rows);
         }
-        if let Some(layout) = Layout::bind(&arms, rows) {
+        if let Some(layout) = Layout::bind(&arms, rows, false) {
             let strategy = match layout.kind {
                 Kind::Null => "choice null rows",
                 _ => "choice typed rows",
@@ -514,6 +572,45 @@ mod tests {
             )),
             "{log:?}"
         );
+    }
+
+    #[test]
+    fn sparse_partitions_require_disjoint_positions_and_complete_scalar_payloads() {
+        let arms = |row, value| -> Vec<(Rc<[usize]>, Leaf<'static>)> {
+            vec![
+                (Rc::from([1]), scaled(vec![4], vec![0], None)),
+                (Rc::from([row]), value),
+            ]
+        };
+        let scalar = || scaled(vec![8], vec![0], None);
+        // Register merges must continue to reject incomplete coverage.
+        assert!(Leaf::partition(4, arms(3, scalar())).is_none());
+        for row in [1, 4] {
+            let mask = OnceCell::new();
+            assert!(Leaf::partition_fields(4, arms(row, scalar()), Some(&mask)).is_none());
+            assert!(matches!(mask.get(), Some(None)));
+        }
+        let mask = OnceCell::new();
+        for rejected in [
+            scaled(vec![8], vec![], None),
+            Leaf::typed(Array::parts(
+                Store::Coded {
+                    codes: Rc::from([1]),
+                    dict: Rc::new(Dict::Scaled {
+                        mant: vec![2],
+                        scale: vec![0],
+                    }),
+                },
+                None,
+                1,
+            )),
+            Leaf::masked(scalar(), &Rc::from([0])),
+            Leaf::Any(Rc::from([Variable::Bool(true)])),
+            Leaf::Any(Rc::from([Variable::from(json!([1]))])),
+        ] {
+            assert!(Leaf::partition_fields(4, arms(3, rejected), Some(&mask)).is_none());
+        }
+        assert!(mask.get().is_none());
     }
 
     #[test]

@@ -347,12 +347,12 @@ impl PolicyPlan {
                     *keep &= !column.valid(row);
                 }
             }
-            schema.admit(&admission.schema, columns, timezone, &mut sure);
+            let pools = schema.admit(&admission.schema, columns, timezone, &mut sure);
             self.inputs
                 .admit(&admission.requirements, columns, &mut sure);
             let selected = admission
                 .references
-                .select(&self.references, &data, &mut sure);
+                .select(&self.references, &data, &mut sure, pools);
             if selected.is_none() {
                 Census::domain("reference layout guard rejected", columns.rows, 0);
                 sure.fill(false);

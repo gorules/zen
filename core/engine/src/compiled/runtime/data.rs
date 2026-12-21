@@ -6,7 +6,8 @@ use super::effects::{Retention, Storage};
 use super::{layout, Key};
 use crate::compiled::core::list::Positions;
 use crate::compiled::leaf::{
-    Bits, Field, FieldLayers, Group, Leaf, NativeRows, Occurrences, Picked, Shape,
+    Bits, Field, FieldLayers, Group, Leaf, NativeRows, Occurrences, OrderedRows, Picked, RowShapes,
+    Shape,
 };
 use crate::compiled::merge::{self, Merge};
 use ahash::{HashMap, HashSet};
@@ -59,7 +60,7 @@ impl Scatter {
     pub fn apply<'a>(&self, base: &mut Data<'a>, part: Data<'a>) {
         debug_assert_eq!(part.rows, self.at.len());
         debug_assert_eq!(base.rows, self.locations.len());
-        base.scatter_bound(&self.at, part, self.locations.clone());
+        base.scatter_bound(&self.at, part, Some(self.locations.clone()));
     }
 }
 
@@ -317,6 +318,34 @@ pub(crate) struct Data<'a> {
     pub(super) tracking: Option<Tracking>,
 }
 
+// An ordered table or call can consume the wave's field vector. A
+// staged member still needs its original coordinates and receiver for
+// the subsequent commit. Read-only instructions need neither a copy nor
+// a replacement record.
+pub(super) enum WaveInput<'s, 'a> {
+    Staged(&'s Data<'a>),
+    Last(&'s mut Data<'a>),
+}
+
+impl<'a> WaveInput<'_, 'a> {
+    pub(super) fn read(&self) -> &Data<'a> {
+        match self {
+            Self::Staged(data) => data,
+            Self::Last(data) => data,
+        }
+    }
+
+    pub(super) fn into_data(self) -> Data<'a> {
+        match self {
+            Self::Staged(data) => data.clone(),
+            Self::Last(data) => {
+                let rows = data.rows;
+                std::mem::replace(data, Data::empty(rows))
+            }
+        }
+    }
+}
+
 // An immutable record version, including the unselected half of a sparse
 // receiver return. Keep fields, insertion masks and presence until a
 // consumer actually asks for a shell. Only fields with stored containers
@@ -330,7 +359,55 @@ pub(crate) struct Object<'a> {
     members: std::cell::RefCell<HashMap<Key, (Data<'a>, Vec<u64>)>>,
     independent: std::cell::OnceCell<bool>,
     group: std::cell::OnceCell<Group<'a>>,
+    row_layout: std::cell::OnceCell<Option<Box<ObjectRows>>>,
     dense: std::cell::OnceCell<Vec<Variable>>,
+}
+
+// Split insertion ranks can refer to a field more than once, with
+// disjoint masks. Resolve those ordinals once, without gathering the
+// values or reading any other row's presence for a point conversion.
+#[derive(Debug)]
+struct ObjectRows {
+    shapes: RowShapes,
+    ranked: Box<[usize]>,
+}
+
+impl ObjectRows {
+    fn bind(data: &Data<'_>) -> Option<Box<Self>> {
+        let fields = &data.fields;
+        let (shapes, ranked) = match &data.order {
+            Some(order) => {
+                let shapes = RowShapes::bind(order.len(), |i| order[i].0.as_ref(), || false)?;
+                let ranked = order
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (key, _))| data.ranked_slot(i, key))
+                    .collect::<Option<Box<[_]>>>()?;
+                (shapes, ranked)
+            }
+            None => {
+                let shapes = RowShapes::bind(
+                    fields.len(),
+                    |i| fields[i].0.as_ref(),
+                    || {
+                        fields.iter().all(|(_, leaf)| {
+                            matches!(
+                                leaf,
+                                Leaf::Any(_) | Leaf::Typed(_) | Leaf::Joined(_) | Leaf::Object(_)
+                            )
+                        })
+                    },
+                )?;
+                (shapes, Box::default())
+            }
+        };
+        crate::compiled::census::Census::domain(
+            "structural row slots bound",
+            data.order.as_ref().map_or(fields.len(), Vec::len),
+            0,
+        );
+        Some(Box::new(Self { shapes, ranked }))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -370,6 +447,7 @@ impl<'a> Object<'a> {
             members: Default::default(),
             independent: Default::default(),
             group: Default::default(),
+            row_layout: Default::default(),
             dense: Default::default(),
         }));
         // A nullable record can occupy its key even on a null row. Keep
@@ -517,9 +595,27 @@ impl<'a> Object<'a> {
     pub(crate) fn materialize_with(
         &self,
         row: usize,
-        read: impl FnMut(&Leaf<'a>) -> Variable,
+        mut read: impl FnMut(&Leaf<'a>) -> Variable,
     ) -> Variable {
         crate::compiled::census::Census::domain("structural receiver materialized", 1, 0);
+        if self.rows() > 1 && row < self.rows() {
+            if let Some(rows) = self.row_layout.get_or_init(|| ObjectRows::bind(&self.data)) {
+                crate::compiled::census::Census::domain("record row materialized", 1, 0);
+                let fields = &self.data.fields;
+                return match &self.data.order {
+                    Some(order) => rows.shapes.object(
+                        |i| order[i].0.as_ref(),
+                        |i| Bits::get(&order[i].1, row),
+                        |i| read(&fields[rows.ranked[i]].1),
+                    ),
+                    None => rows.shapes.object(
+                        |i| fields[i].0.as_ref(),
+                        |i| fields[i].1.present_at(row),
+                        |i| read(&fields[i].1),
+                    ),
+                };
+            }
+        }
         self.data.row_with(row, read)
     }
 
@@ -806,9 +902,8 @@ fn below<'k>(key: &'k str, path: &str) -> Option<&'k str> {
 }
 
 fn exact(leaf: &Leaf<'_>) -> Mask {
-    leaf.presence(leaf.len())
-        .unwrap_or_else(|| Bits::ones(leaf.len()))
-        .into()
+    leaf.field_presence()
+        .unwrap_or_else(|| Bits::ones(leaf.len()).into())
 }
 
 // Each successful collect fragment installs these destinations in order,
@@ -986,11 +1081,15 @@ impl<'a> Data<'a> {
     }
 
     // Split ranks can refer to a field out of its physical position.
-    fn ranked(&self, rank: usize, key: &str) -> Option<&(Key, Leaf<'a>)> {
+    fn ranked_slot(&self, rank: usize, key: &str) -> Option<usize> {
         match self.fields.get(rank) {
-            Some(field) if field.0.as_ref() == key => Some(field),
-            _ => self.fields.last_slot(key).map(|slot| &self.fields[slot]),
+            Some(field) if field.0.as_ref() == key => Some(rank),
+            _ => self.fields.last_slot(key),
         }
+    }
+
+    fn ranked(&self, rank: usize, key: &str) -> Option<&(Key, Leaf<'a>)> {
+        self.ranked_slot(rank, key).map(|slot| &self.fields[slot])
     }
 
     pub fn materialize_row(&self, row: usize) -> Variable {
@@ -1842,12 +1941,28 @@ impl<'a> Data<'a> {
     }
 
     pub(super) fn slots(&self) -> Order {
-        self.order.clone().unwrap_or_else(|| {
-            self.fields
-                .iter()
-                .map(|(key, leaf)| (key.clone(), exact(leaf)))
-                .collect()
-        })
+        self.order.clone().unwrap_or_else(|| self.field_slots(None))
+    }
+
+    // Reuse the field that triggered the first split. Dense siblings can
+    // share one bitmap until a later deletion changes an individual rank.
+    fn field_slots(&self, known: Option<(usize, Mask)>) -> Order {
+        let mut dense: Option<Mask> = None;
+        self.fields
+            .iter()
+            .enumerate()
+            .map(|(i, (key, leaf))| {
+                let mask = match &known {
+                    Some((slot, mask)) if *slot == i => mask.clone(),
+                    _ => leaf.field_presence().unwrap_or_else(|| {
+                        dense
+                            .get_or_insert_with(|| Bits::ones(self.rows).into())
+                            .clone()
+                    }),
+                };
+                (key.clone(), mask)
+            })
+            .collect()
     }
 
     fn normalize(&mut self, path: &str) {
@@ -1915,6 +2030,54 @@ impl<'a> Data<'a> {
         }
         self.replace(destination, Leaf::stitched(sources, locations.into()));
         self
+    }
+
+    // A fork can split one sparse field among several predecessor sets.
+    // Returning the original version requires the very same selected
+    // rows, not just the same count or a common backing buffer.
+    fn rejoin_scatter(
+        rows: usize,
+        groups: &[(Rc<[usize]>, Self)],
+        parts: &[(usize, Leaf<'a>)],
+    ) -> Option<Leaf<'a>> {
+        let (_, Leaf::Picked(first)) = parts.first()? else {
+            return None;
+        };
+        let source = first.parts().0;
+        let Leaf::Scattered(scatter) = source else {
+            return None;
+        };
+        if source.len() != rows || source.can_lend() {
+            return None;
+        }
+        if let [(group, _)] = parts {
+            let at = &groups[*group].0;
+            if !first.returns_to(source, at) || at.as_ref() != scatter.positions() {
+                return None;
+            }
+        } else {
+            let mut ordinals = smallvec::SmallVec::<[usize; 8]>::new();
+            for (group, piece) in parts {
+                let at = &groups[*group].0;
+                if !matches!(piece, Leaf::Picked(p) if p.returns_to(source, at)) {
+                    return None;
+                }
+                ordinals.extend_from_slice(at);
+            }
+            if ordinals.len() != scatter.positions().len() {
+                return None;
+            }
+            ordinals.sort_unstable();
+            if ordinals.as_slice() != scatter.positions() {
+                return None;
+            }
+        }
+        crate::compiled::census::Census::domain(
+            "sparse field rows rejoined",
+            scatter.positions().len(),
+            0,
+        );
+        Some(source.clone())
     }
 
     // Each group at a control-flow join owns disjoint output positions.
@@ -2013,19 +2176,25 @@ impl<'a> Data<'a> {
         Census::domain(slots_op, slots.len(), rows.div_ceil(64) * size_of::<u64>());
         let mut slots: Vec<_> = slots.into_iter().collect();
         slots.sort_unstable_by_key(|((rank, _), _)| *rank);
-        let mut result = Self::empty(rows);
+        let mut result = Self::from_fields(rows, Vec::with_capacity(columns.len()));
         let gaps = result.weave_layout(&groups, kind == Disjoint::Wave && covered < rows);
+        // Explicit ranks can make a value's presence narrower than its
+        // source group. Missing groups likewise need their own routing.
+        let partition = !gaps || groups.iter().all(|(_, part)| part.order.is_none());
+        let presence = std::cell::OnceCell::new();
         let mut positions = None;
         let mut missing = None;
         for (key, parts) in columns {
-            let leaf = if let [(group, leaf)] = parts.as_slice() {
+            let leaf = if let Some(original) = Self::rejoin_scatter(rows, &groups, &parts) {
+                original
+            } else if let [(group, leaf)] = parts.as_slice() {
                 Leaf::scattered(leaf.clone(), groups[*group].0.clone(), rows)
-            } else if let Some(value) = (!gaps && parts.len() == groups.len())
+            } else if let Some(value) = (partition && parts.len() == groups.len())
                 .then(|| {
                     let pieces = parts
                         .iter()
                         .map(|(group, leaf)| (groups[*group].0.clone(), leaf.clone()));
-                    Leaf::partition(rows, pieces)
+                    Leaf::partition_fields(rows, pieces, gaps.then_some(&presence))
                 })
                 .flatten()
             {
@@ -2093,15 +2262,20 @@ impl<'a> Data<'a> {
     }
 
     fn weave_aligned(rows: usize, waves: &[(Rc<[usize]>, Self)]) -> Self {
-        let mut values = Self::empty(rows);
+        let fields = &waves[0].1.fields;
+        let mut values = Self::from_fields(rows, Vec::with_capacity(fields.len()));
         let gaps = values.weave_layout(waves, false);
+        let partition =
+            !gaps || IndependentFields::link(fields.iter().map(|(key, _)| key.as_ref())).is_some();
+        let presence = std::cell::OnceCell::new();
         let mut locations = None;
-        for (i, (key, _)) in waves[0].1.fields.iter().enumerate() {
-            if !gaps {
+        for (i, (key, _)) in fields.iter().enumerate() {
+            if partition {
                 let parts = waves
                     .iter()
                     .map(|(at, d)| (at.clone(), d.fields[i].1.clone()));
-                if let Some(value) = Leaf::partition(rows, parts) {
+                if let Some(value) = Leaf::partition_fields(rows, parts, gaps.then_some(&presence))
+                {
                     values.fields.push((key.clone(), value));
                     continue;
                 }
@@ -2170,15 +2344,23 @@ impl<'a> Data<'a> {
             *self = part;
             return;
         }
-        self.scatter_bound(at, part, Scatter::locations(self.rows, at));
+        self.scatter_bound(at, part, None);
     }
 
-    fn scatter_bound(&mut self, at: &Rc<[usize]>, mut part: Self, loc: Locations) {
+    fn scatter_bound(&mut self, at: &Rc<[usize]>, mut part: Self, mut loc: Option<Locations>) {
+        // A fresh field has no previous value to route. Prove the ordinal
+        // order once per selection and defer the inverse map until a real
+        // collision or receiver requires it.
+        let rows = self.rows;
+        let mut locations = || {
+            loc.get_or_insert_with(|| Scatter::locations(rows, at))
+                .clone()
+        };
         if self.root().is_some() || part.root().is_some() {
             let whole = |d: &Self| d.materialize_field("");
             let mut data = Self::one(
                 Key::from(""),
-                Leaf::stitched(vec![whole(self), whole(&part)], loc),
+                Leaf::stitched(vec![whole(self), whole(&part)], locations()),
             );
             data.tracking = self.tracking.clone();
             *self = data;
@@ -2219,13 +2401,24 @@ impl<'a> Data<'a> {
         }
         let common =
             self.order.is_none() && part.order.is_none() && (prefix || part.fields.is_empty());
+        // Each selected position replaces its earlier bit. Visiting the
+        // input in order also retains the last write on repeated rows.
+        let spread = |prior: Option<&Mask>, next: Option<&Mask>| {
+            let mut bits = prior.map_or_else(
+                || vec![0; rows.div_ceil(64)],
+                |mask| Bits::window(mask, 0, rows),
+            );
+            for (i, &row) in at.iter().enumerate() {
+                Bits::set(&mut bits, row, next.is_some_and(|b| Bits::get(b, i)));
+            }
+            bits
+        };
         if !common {
             let mut slots = Vec::new();
             for (side, data) in [(&*self), &part].into_iter().enumerate() {
                 for (key, mask) in data.slots() {
-                    let present = Bits::of(self.rows, |r| {
-                        loc[r].0 == side && Bits::get(&mask, loc[r].1)
-                    });
+                    let present =
+                        spread((side == 0).then_some(&mask), (side == 1).then_some(&mask));
                     if !Bits::none(&present) {
                         slots.push((key, present.into()));
                     }
@@ -2234,16 +2427,11 @@ impl<'a> Data<'a> {
             self.order = Some(slots);
         }
         if self.nulls.is_some() || part.nulls.is_some() {
-            self.nulls = Some(
-                Bits::of(self.rows, |r| {
-                    let (side, row) = loc[r];
-                    let source = if side == 0 { &self.nulls } else { &part.nulls };
-                    source.as_ref().is_some_and(|bits| Bits::get(bits, row))
-                })
-                .into(),
-            );
+            self.nulls = Some(spread(self.nulls.as_ref(), part.nulls.as_ref()).into());
         }
         let existing = self.fields.len();
+        let ordered = std::cell::OnceCell::new();
+        let union = std::cell::OnceCell::new();
         for (i, (key, left)) in self.fields.values_mut().enumerate() {
             let right = if prefix {
                 part.fields[i].1.clone()
@@ -2257,7 +2445,17 @@ impl<'a> Data<'a> {
                     continue;
                 }
             }
-            *left = Leaf::stitched(vec![left.clone(), right], loc.clone());
+            if let Leaf::Scattered(old) = &*left {
+                let sorted = ordered.get_or_init(|| OrderedRows::checked(at.clone(), rows));
+                if let Some(field) = sorted
+                    .as_ref()
+                    .and_then(|at| at.extend_field(old, &right, &union))
+                {
+                    *left = field;
+                    continue;
+                }
+            }
+            *left = Leaf::stitched(vec![left.clone(), right], locations());
         }
         for (key, right) in part
             .fields
@@ -2265,10 +2463,15 @@ impl<'a> Data<'a> {
             .skip(if prefix { existing } else { 0 })
         {
             if prefix || !self.fields.iter().any(|(k, _)| k == &key) {
-                self.fields.push((
-                    key,
-                    Leaf::stitched(vec![absent(self.rows), right], loc.clone()),
-                ));
+                let sorted = ordered.get_or_init(|| OrderedRows::checked(at.clone(), rows));
+                let field = match sorted {
+                    Some(selected) if selected.accepts_field(&right) => {
+                        crate::compiled::census::Census::domain("fresh scatter rows", at.len(), 0);
+                        selected.scatter(right)
+                    }
+                    _ => Leaf::stitched(vec![absent(rows), right], locations()),
+                };
+                self.fields.push((key, field));
             }
         }
     }
@@ -2301,20 +2504,23 @@ impl<'a> Data<'a> {
         if let Some(i) = index {
             let old = &self.fields[i];
             if old.0 != key {
-                if self.order.is_none() && old.1.presence(self.rows).is_some() {
-                    self.order = Some(self.slots());
+                if self.order.is_none() {
+                    if let Some(previous) = old.1.field_presence() {
+                        self.order = Some(self.field_slots(Some((i, previous))));
+                    }
                 }
                 // Collapsing an entire subtree retains its first slot.
                 if let Some(order) = &mut self.order {
-                    let mut remain = exact(&value).to_vec();
+                    let mut remain = value
+                        .presence(self.rows)
+                        .unwrap_or_else(|| Bits::ones(self.rows));
                     for (k, mask) in order.iter_mut().filter(|(k, _)| DotPath::within(k, &key)) {
                         *k = key.clone();
-                        let mut bits = mask.to_vec();
-                        Bits::and(&mut bits, &remain);
-                        for (rest, &taken) in remain.iter_mut().zip(&bits) {
+                        let bits = Rc::make_mut(mask);
+                        Bits::and(bits, &remain);
+                        for (rest, &taken) in remain.iter_mut().zip(bits.iter()) {
                             *rest &= !taken;
                         }
-                        *mask = bits.into();
                     }
                     if !Bits::none(&remain) {
                         order.push((key.clone(), remain.into()));
@@ -2324,36 +2530,59 @@ impl<'a> Data<'a> {
                 self.fields.insert(i, (key, value));
                 return;
             }
-            if self.order.is_some()
-                || (i + 1 < self.fields.len() && old.1.presence(self.rows).is_some())
-            {
-                let previous = exact(&old.1);
-                let next = exact(&value);
-                let added: Vec<_> = next
-                    .iter()
-                    .zip(previous.iter())
-                    .map(|(n, p)| n & !p)
-                    .collect();
-                let removed = previous.iter().zip(next.iter()).any(|(p, n)| p & !n != 0);
-                // Updating a live slot or filling absent rows leaves every
-                // existing order mask intact. Only deletions need to revisit it.
-                if self.order.is_some() && removed || !Bits::none(&added) {
-                    let mut slots = self.order.take().unwrap_or_else(|| self.slots());
-                    if removed {
-                        for (_, mask) in slots.iter_mut().filter(|(k, _)| k == &key) {
-                            Bits::and(Rc::make_mut(mask), &next);
-                        }
-                    }
-                    if !Bits::none(&added) {
-                        slots.push((key.clone(), added.into()));
-                    }
-                    self.order = Some(slots);
+            if self.order.is_some() || i + 1 < self.fields.len() {
+                if old.1.same(&value) {
+                    return;
+                }
+                let previous = old.1.field_presence();
+                if self.order.is_some() || previous.is_some() {
+                    self.replace_ranks(i, &key, previous, value.field_presence());
                 }
             }
             *self.fields.leaf_mut(i) = value;
         } else {
             self.append(key, value);
         }
+    }
+
+    fn replace_ranks(&mut self, i: usize, key: &Key, previous: Option<Mask>, next: Option<Mask>) {
+        if previous == next {
+            return;
+        }
+        // No bitmap means all rows. A replacement can simultaneously
+        // delete an old occurrence and append the key on another row.
+        let added = previous.as_ref().is_some_and(|old| {
+            next.as_ref().map_or_else(
+                || !Bits::full(old, 0, self.rows),
+                |bits| bits.iter().zip(old.iter()).any(|(n, p)| n & !p != 0),
+            )
+        });
+        if !added && self.order.is_none() {
+            return;
+        }
+        let mut slots = self
+            .order
+            .take()
+            .unwrap_or_else(|| self.field_slots(previous.clone().map(|mask| (i, mask))));
+        if let Some(next) = &next {
+            let removed = previous.as_ref().map_or_else(
+                || !Bits::full(next, 0, self.rows),
+                |bits| bits.iter().zip(next.iter()).any(|(p, n)| p & !n != 0),
+            );
+            if removed {
+                for (_, mask) in slots.iter_mut().filter(|(k, _)| k == key) {
+                    Bits::and(Rc::make_mut(mask), next);
+                }
+            }
+        }
+        if let Some(previous) = previous.filter(|_| added) {
+            let mut mask = next.unwrap_or_else(|| Bits::ones(self.rows).into());
+            for (word, old) in Rc::make_mut(&mut mask).iter_mut().zip(previous.iter()) {
+                *word &= !old;
+            }
+            slots.push((key.clone(), mask));
+        }
+        self.order = Some(slots);
     }
 
     // A proven new field gets its insertion rank from its final presence.
@@ -2488,7 +2717,31 @@ impl<'a> Data<'a> {
             self.write(key, value);
             return;
         }
-        let value = if self.fields.within(&key).is_some() {
+        let value = if let Some(slot) = self.fields.within(&key) {
+            // Read and write must name the same physical column. An
+            // ancestor, an earlier descendant or a repeated declaration
+            // still needs the full receiver and replacement rules.
+            if matches!(self.fields[slot].1, Leaf::Stitched(_))
+                && !key.is_empty()
+                && self.fields.last_slot(&key) == Some(slot)
+                && self.fields.ancestor(&key, false).is_none()
+            {
+                let ranks = self.order.is_some() || slot + 1 < self.fields.len();
+                let previous = ranks
+                    .then(|| self.fields[slot].1.field_presence())
+                    .flatten();
+                if self.fields.leaf_mut(slot).fill_holes(rows, &value) {
+                    if let Some(prior) = previous {
+                        self.replace_ranks(
+                            slot,
+                            &key,
+                            Some(prior),
+                            self.fields[slot].1.field_presence(),
+                        );
+                    }
+                    return;
+                }
+            }
             let previous = self.materialize_field(&key);
             let mut loc: Vec<_> = (0..self.rows).map(|r| (0, r)).collect();
             for (i, &row) in rows.iter().enumerate() {
@@ -2613,12 +2866,22 @@ impl<'a> Data<'a> {
         // siblings of a new object enter intact, including null members.
         let mut updates = smallvec::SmallVec::<[(Key, Leaf<'a>); 2]>::new();
         let mut folded = HashSet::default();
+        let mut absent_top = None;
+        let mut reused = 0;
+        let mut dotted = 0;
         for (path, leaf) in &patch.fields {
             let top = head(path);
-            let slot = self.fields.within(top);
+            let slot = if absent_top == Some(top) {
+                reused += 1;
+                None
+            } else {
+                self.fields.within(top)
+            };
             if top != path.as_ref() {
                 // Absent subtrees are inserted intact, including null leaves.
                 if slot.is_none() {
+                    absent_top = Some(top);
+                    dotted += 1;
                     if let Some(changed) = changed.as_deref_mut() {
                         Bits::or(changed, &exact(leaf));
                     }
@@ -2673,8 +2936,22 @@ impl<'a> Data<'a> {
             }
             self.order.as_ref().unwrap().len()
         });
+        if reused != 0 {
+            Census::domain("merge absent top reused", reused, 0);
+        }
+        // Only absent subtrees still have dotted keys here. For indexed
+        // layouts, prove once that no sibling in this patch can replace
+        // one of them. Append in place to retain prefix IDs.
+        let append = dotted > layout::INLINE && changed.is_none() && patch.fields.record_layout();
+        if append {
+            Census::domain("merge fresh dotted appends", dotted, 0);
+        }
         for (key, leaf) in updates {
-            self.replace(key, leaf);
+            if append && key.contains('.') {
+                self.append(key, leaf);
+            } else {
+                self.replace(key, leaf);
+            }
         }
         // A ranked patch can insert A before B on one row and B before
         // A on another. Reorder just the newly appended occurrences.
@@ -2764,6 +3041,32 @@ impl<'a> Data<'a> {
         self.combine(other, true, opened)
     }
 
+    // Recollect linked plain destinations. Check the physical patch too:
+    // only disjoint stores make the union of member changes exact. A later
+    // write to the same member could undo an earlier one.
+    pub(super) fn patch_sibling(
+        self,
+        patch: &Self,
+        opened: &[Opened<'a>],
+    ) -> (Self, Option<Vec<u64>>) {
+        if self.root().is_some()
+            || self.nulls.is_some()
+            || self.rows != patch.rows
+            || patch.root().is_some()
+            || patch.nulls.is_some()
+            || patch.order.is_some()
+            || !patch.fields.record_layout()
+            || !patch.fields.iter().all(|(_, value)| {
+                value.len() == self.rows && (value.known_scalar() || value.stable_cells())
+            })
+        {
+            return (self.patch_opened(patch, opened), None);
+        }
+        let mut changed = vec![0; self.rows.div_ceil(64)];
+        let items = self.combine_fields(patch, Some(&mut changed), opened);
+        (items, Some(changed))
+    }
+
     // A null table result becomes an empty record at its next join.
     // The producer retains its original value for observation.
     pub(super) fn into_join(self) -> Self {
@@ -2816,11 +3119,13 @@ impl<'a> Data<'a> {
             let sparse: ahash::HashMap<_, _> = self
                 .fields
                 .iter()
-                .filter_map(|(k, v)| Some((k, v.presence(self.rows)?)))
+                .filter_map(|(k, v)| Some((k, v.field_presence()?)))
                 .collect();
             for (key, bits) in order {
                 if let Some(present) = sparse.get(&*key) {
-                    Bits::and(Rc::make_mut(bits), present);
+                    if bits.iter().zip(present.iter()).any(|(a, b)| a & !b != 0) {
+                        Bits::and(Rc::make_mut(bits), present);
+                    }
                 }
             }
         }
@@ -3370,8 +3675,8 @@ fn dynamic(column: Column<'_>) -> bool {
 #[derive(Default)]
 struct Copies {
     // Pin memo keys even when a temporary native container is consumed.
-    // A missing result marks a back edge in the current traversal.
-    shared: ahash::HashMap<*const (), (Variable, Option<Variable>)>,
+    // A back edge reads null until the new container is complete.
+    shared: ahash::HashMap<*const (), (Variable, Variable)>,
     containers: usize,
     slots: usize,
 }
@@ -3385,29 +3690,33 @@ impl Copies {
 }
 
 #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
-fn detach(value: &Variable, seen: &mut Copies, hidden: &[&str]) -> Variable {
-    // Only a nested container can extend this traversal. Copy scalar
-    // slots directly without entering the stack-growth guard.
-    #[inline]
-    fn child(value: &Variable, seen: &mut Copies, hidden: &[&str]) -> Variable {
-        match value {
-            Variable::Object(_) | Variable::Array(_) => detach(value, seen, hidden),
-            _ => value.clone(),
-        }
-    }
-
+fn detach(
+    value: &Variable,
+    seen: &mut Copies,
+    hidden: &[&str],
+    scalar: &mut impl FnMut(&Variable) -> Variable,
+) -> Variable {
     let ptr = match value {
         Variable::Object(o) => (Rc::strong_count(o) > 1).then(|| Rc::as_ptr(o).cast()),
         Variable::Array(a) => (Rc::strong_count(a) > 1).then(|| Rc::as_ptr(a).cast()),
-        _ => return value.clone(),
+        _ => return scalar(value),
     };
     if let Some(ptr) = ptr {
-        if let Some((_, copy)) = seen.shared.get(&ptr) {
-            return copy.clone().unwrap_or(Variable::Null);
+        use std::collections::hash_map::Entry;
+        match seen.shared.entry(ptr) {
+            Entry::Occupied(slot) => return slot.get().1.clone(),
+            Entry::Vacant(slot) => {
+                slot.insert((value.clone(), Variable::Null));
+            }
         }
-        seen.shared.insert(ptr, (value.clone(), None));
     }
     seen.containers += 1;
+    // Only a container re-enters the stack guard. Ordinary publication
+    // clones scalars directly. A trace can inspect them during that copy.
+    let mut child = |value: &Variable, seen: &mut Copies| match value {
+        Variable::Object(_) | Variable::Array(_) => detach(value, seen, hidden, scalar),
+        _ => scalar(value),
+    };
     let copy = match value {
         Variable::Object(object) => {
             let object = object.borrow();
@@ -3424,17 +3733,17 @@ fn detach(value: &Variable, seen: &mut Copies, hidden: &[&str]) -> Variable {
                 &*object
             };
             seen.slots += fields.len();
-            Variable::from_object(fields.map_values(|v| child(v, seen, hidden)))
+            Variable::from_object(fields.map_values(|v| child(v, seen)))
         }
         Variable::Array(items) => {
             let items = items.borrow();
             seen.slots += items.len();
-            Variable::from_array(items.iter().map(|v| child(v, seen, hidden)).collect())
+            Variable::from_array(items.iter().map(|v| child(v, seen)).collect())
         }
         _ => unreachable!(),
     };
     if let Some(ptr) = ptr {
-        seen.shared.get_mut(&ptr).unwrap().1 = Some(copy.clone());
+        seen.shared.get_mut(&ptr).unwrap().1 = copy.clone();
     }
     copy
 }
@@ -3533,6 +3842,94 @@ mod tests {
     use super::*;
     use crate::compiled::leaf::Records;
     use serde_json::json;
+
+    #[test]
+    fn fresh_pass_through_siblings_append_in_rank_order_and_retain_aliases() {
+        use inspect::ColumnEvent::Domain;
+
+        let owner = Variable::from(json!({"n":1}));
+        let shared = Leaf::Any(Rc::from([owner.clone(), owner.clone()]));
+        let number = Leaf::Any(Rc::from([json!(1).into(), json!(2).into()]));
+        let base = Data::from_fields(
+            2,
+            ["a", "b", "c", "d", "gone"]
+                .map(|key| (key.into(), number.clone()))
+                .to_vec(),
+        );
+        let prefix = base.fields.prefix();
+        let mut patch = Data::from_fields(
+            2,
+            vec![
+                ("p0.value".into(), number.clone()),
+                ("p0.link".into(), shared.clone()),
+                ("p0.extra".into(), masked(Leaf::nulls(2), vec![2])),
+                ("gone".into(), Leaf::nulls(2)),
+                ("p1.value".into(), number),
+                ("p1.link".into(), shared),
+                ("p1.inner.null".into(), Leaf::nulls(2)),
+            ],
+        );
+        let mut sequential = base.clone();
+        for (key, value) in &patch.fields {
+            if key.contains('.') {
+                sequential.write(key.clone(), value.clone());
+            } else {
+                sequential = sequential.into_patch(&Data::one(key.clone(), value.clone()));
+            }
+        }
+        inspect::record_columns();
+        let merged = base.patch(&patch);
+        let log = inspect::columns();
+        assert!(
+            log.contains(&Domain("merge absent top reused", 4)),
+            "{log:?}"
+        );
+        assert!(
+            log.contains(&Domain("merge fresh dotted appends", 6)),
+            "{log:?}"
+        );
+        assert!(prefix.matches(&merged.fields, base.fields.len()));
+        for row in 0..2 {
+            let record = merged.materialize_row(row);
+            let value = record.to_value();
+            assert_eq!(value, sequential.materialize_row(row).to_value());
+            assert!(value.get("gone").is_none());
+            assert_eq!(value["p0"].get("extra").is_some(), row == 1);
+            assert_eq!(value["p1"]["inner"], json!({"null":null}));
+            for path in ["p0.link", "p1.link"] {
+                let link = record.dot(path).unwrap();
+                assert!(Rc::ptr_eq(
+                    &link.as_object().unwrap(),
+                    &owner.as_object().unwrap()
+                ));
+            }
+        }
+        let mut order = patch.slots();
+        order.reverse();
+        patch.order = Some(order);
+        let ranked = base.patch(&patch).materialize_row(1).as_object().unwrap();
+        assert!(ranked
+            .borrow()
+            .keys()
+            .map(|k| k.as_str())
+            .eq(["a", "b", "c", "d", "p1", "p0"]));
+
+        patch.order = None;
+        inspect::record_columns();
+        let mut changed = [0u64];
+        let tracked = base.clone().combine_fields(&patch, Some(&mut changed), &[]);
+        assert_eq!(changed[0] & 3, 3);
+        assert_eq!(
+            tracked.materialize_row(0).to_value(),
+            merged.materialize_row(0).to_value()
+        );
+        patch.fields.push(("p0.link".into(), Leaf::nulls(2)));
+        let duplicate = base.patch(&patch).materialize_row(0).to_value();
+        assert_eq!(duplicate["p0"].get("link"), Some(&json!(null)));
+        assert!(!inspect::columns()
+            .iter()
+            .any(|event| matches!(event, Domain("merge fresh dotted appends", _))));
+    }
 
     #[test]
     fn projected_slots_distinguish_absence_from_receiver_construction() {
@@ -3689,6 +4086,400 @@ mod tests {
     }
 
     #[test]
+    fn disjoint_scalar_cells_extend_a_private_route_and_keep_ranks() {
+        use inspect::ColumnEvent::Domain;
+        let mut data = Data::empty(66);
+        let numbers = |n: usize| Leaf::Any(vec![Variable::from(json!(9)); n].into());
+        data.write_rows("a".into(), &[0, 62], numbers(2));
+        data.write_rows("a".into(), &[65], numbers(1));
+        data.write("b".into(), numbers(66));
+        let old = data.fields[0].1.field_presence().unwrap();
+        inspect::record_columns();
+        data.write_rows("a".into(), &[1, 63, 64], numbers(3));
+        let log = inspect::columns();
+        assert!(
+            log.contains(&Domain("scalar route holes filled", 3)),
+            "{log:?}"
+        );
+        let new = data.fields[0].1.field_presence().unwrap();
+        assert_eq!(&*old, &[1 | (1 << 62), 2]);
+        assert_eq!(&*new, &[3 | (3 << 62), 3]);
+        let render = |row| serde_json::to_string(&data.materialize_row(row)).unwrap();
+        assert_eq!(render(0), r#"{"a":9,"b":9}"#);
+        assert_eq!(render(64), r#"{"b":9,"a":9}"#);
+        assert_eq!(render(2), r#"{"b":9}"#);
+        let missing: Vec<_> = (2..62).collect();
+        data.write_rows("a".into(), &missing, numbers(missing.len()));
+        assert!(data.fields[0].1.field_presence().is_none());
+        assert_eq!(data.materialize_row(61).to_value(), json!({"b":9, "a":9}));
+    }
+
+    #[test]
+    fn scalar_routes_never_edit_a_snapshot_or_extend_over_an_existing_value() {
+        use inspect::ColumnEvent::Domain;
+        let value = |n: i64| Leaf::Any(Rc::from([Variable::from(json!(n))]));
+        let mut data = Data::empty(5);
+        data.write_rows("a".into(), &[1], value(1));
+        data.write_rows("a".into(), &[4], value(4));
+        let snapshot = data.clone();
+        inspect::record_columns();
+        data.write_rows("a".into(), &[0], value(0));
+        data.write_rows("a".into(), &[1], value(8));
+        data.write_rows("a".into(), &[3], masked(value(3), vec![0]));
+        let log = inspect::columns();
+        assert!(
+            !log.iter()
+                .any(|e| matches!(e, Domain("scalar route holes filled", _))),
+            "{log:?}"
+        );
+        assert_eq!(snapshot.materialize_row(0).to_value(), json!({}));
+        assert_eq!(snapshot.materialize_row(1).to_value(), json!({"a":1}));
+        assert_eq!(data.materialize_row(0).to_value(), json!({"a":0}));
+        assert_eq!(data.materialize_row(1).to_value(), json!({"a":8}));
+        assert_eq!(data.materialize_row(3).to_value(), json!({}));
+        data.write_rows("a".into(), &[2], Leaf::Any(Rc::from([Variable::Null])));
+        assert_eq!(data.materialize_row(2).to_value(), json!({"a":null}));
+    }
+
+    #[test]
+    fn sparse_table_results_keep_hit_positions_through_join_and_ending() {
+        use inspect::ColumnEvent::Domain;
+
+        let rows = 130;
+        let batch = |name: &str, at: Rc<[usize]>| {
+            let values = Leaf::input(Column::new(Values::I64(&[1, 2, 3])), 3);
+            let mut field = Data::weave(rows, vec![(at.clone(), Data::one(name.into(), values))]);
+            field.nulls = Some(Bits::of(rows, |row| !at.contains(&row)).into());
+            field
+        };
+        inspect::record_columns();
+        let first = batch("left", Rc::from([3, 63, 129]));
+        let second = batch("right", Rc::from([1, 63, 64]));
+        let result = Data::join(&[first, second], false).into_ending();
+        let log = inspect::columns();
+        assert_eq!(
+            log.iter()
+                .filter(|e| **e == Domain("fresh scatter rows", 3))
+                .count(),
+            2,
+            "{log:?}"
+        );
+        assert!(
+            log.contains(&Domain("compact fresh field rows", 3)),
+            "{log:?}"
+        );
+        assert!(
+            !log.iter().any(|e| matches!(
+                e,
+                Domain(
+                    "stitched field presence" | "full scatter" | "field merge masks",
+                    _
+                )
+            )),
+            "{log:?}"
+        );
+        for (row, want) in [
+            (0, json!({})),
+            (1, json!({"right":1})),
+            (3, json!({"left":1})),
+            (63, json!({"left":2, "right":2})),
+            (64, json!({"right":3})),
+            (129, json!({"left":3})),
+        ] {
+            assert_eq!(result.materialize_row(row).to_value(), want);
+        }
+    }
+
+    #[test]
+    fn sparse_join_reuses_complete_writer_coordinates_and_ends_only_selected_rows() {
+        use inspect::ColumnEvent::Domain;
+
+        let rows = 4096;
+        let owner = Variable::from(json!({"n":1}));
+        let cells = Leaf::Any(Rc::from([owner.clone(), Variable::Null, owner.clone()]));
+        let selected: Rc<[usize]> = Rc::from([1, 63, 64]);
+        inspect::record_columns();
+        let mut source = Data::empty(rows);
+        source.scatter(
+            &selected,
+            Data::from_fields(3, vec![("a".into(), cells.clone()), ("b".into(), cells)]),
+        );
+        let left: Rc<[usize]> = Rc::from([1, 64]);
+        let right: Rc<[usize]> = Rc::from([63]);
+        let mut one = source.borrow_rows(&left);
+        one.fields.push(("other".into(), Leaf::nulls(2)));
+        let mut two = source.borrow_rows(&right);
+        two.order = Some(vec![
+            ("b".into(), Rc::from([1])),
+            ("a".into(), Rc::from([1])),
+        ]);
+        let result = Data::projections(
+            rows,
+            vec![
+                (right, two),
+                (left, one),
+                (Rc::from([2048]), Data::empty(1)),
+            ],
+        );
+        for key in ["a", "b"] {
+            assert!(result
+                .materialize_field(key)
+                .same(&source.materialize_field(key)));
+        }
+        let earlier = result.clone();
+        let mut output = result.into_ending();
+        let log = inspect::columns();
+        for name in [
+            "fresh scatter rows",
+            "sparse field rows rejoined",
+            "compact fresh field rows",
+        ] {
+            assert_eq!(
+                log.iter().filter(|e| **e == Domain(name, 3)).count(),
+                2,
+                "{name} {log:?}"
+            );
+        }
+        assert!(
+            !log.iter().any(|event| matches!(
+                event,
+                Domain(
+                    "join output mapping" | "stitched field presence" | "full scatter",
+                    _
+                ) | Domain("field merge masks", 4096)
+            )),
+            "{log:?}"
+        );
+        let prior = earlier.materialize_row(63).as_object().unwrap();
+        assert!(prior.borrow().keys().map(|k| k.as_str()).eq(["b", "a"]));
+        assert_eq!(output.materialize_row(63).to_value(), json!({}));
+        assert_eq!(output.materialize_row(2048).to_value(), json!({}));
+        assert!(!output.materialize_field("a").present_at(0));
+        output.isolate_output(&[]);
+        let first = output.materialize_row(1);
+        first.dot("a").unwrap().dot_insert("n", json!(9).into());
+        assert_eq!(first.to_value()["b"]["n"], 9);
+        assert_eq!(output.materialize_row(64).to_value()["a"]["n"], 1);
+        assert_eq!(owner.to_value()["n"], 1);
+    }
+
+    #[test]
+    fn disjoint_returns_share_only_compact_routes_through_join_and_publication() {
+        use crate::compiled::leaf::ColumnBuilder;
+        use inspect::ColumnEvent::Domain;
+
+        let rows = 4096;
+        let first: Rc<[usize]> = Rc::from([1, 64]);
+        let second: Rc<[usize]> = Rc::from([63, 4095]);
+        let values = Leaf::input(Column::new(Values::I64(&[1, 2])), 2);
+        let mut nullable = ColumnBuilder::default();
+        nullable.push_null();
+        nullable.push_scaled(4, 0);
+        let sparse = Leaf::input(Column::with_validity(Values::I64(&[3, 4]), &[1], 0), 2);
+        let mut source = Data::empty(rows);
+        inspect::record_columns();
+        source.scatter(
+            &first,
+            Data::from_fields(2, vec![("a".into(), values.clone()), ("b".into(), values)]),
+        );
+        let previous = source.clone();
+        source.scatter(
+            &second,
+            Data::from_fields(
+                2,
+                vec![
+                    ("b".into(), sparse),
+                    ("a".into(), Leaf::typed(nullable.finish())),
+                ],
+            ),
+        );
+        let result = Data::projections(
+            rows,
+            vec![
+                (second.clone(), source.borrow_rows(&second)),
+                (first.clone(), source.borrow_rows(&first)),
+                (Rc::from([2048]), Data::empty(1)),
+            ],
+        );
+        for key in ["a", "b"] {
+            assert!(result
+                .materialize_field(key)
+                .same(&source.materialize_field(key)));
+        }
+        let earlier = result.clone();
+        let output = result.into_ending();
+        let log = inspect::columns();
+        for (name, count) in [
+            ("scatter union rows", 1),
+            ("scatter union field rows", 2),
+            ("sparse field rows rejoined", 2),
+            ("compact fresh field rows", 2),
+        ] {
+            assert_eq!(
+                log.iter().filter(|e| **e == Domain(name, 4)).count(),
+                count,
+                "{log:?}"
+            );
+        }
+        assert!(
+            !log.iter().any(|event| matches!(
+                event,
+                Domain(
+                    "stitched field presence" | "full scatter" | "field merge masks",
+                    4096
+                ) | Domain("woven cells", _)
+            )),
+            "{log:?}"
+        );
+        assert_eq!(previous.materialize_row(63).to_value(), json!({}));
+        assert_eq!(
+            earlier.materialize_row(63).to_value(),
+            json!({"b":3, "a":null})
+        );
+        let row = earlier.materialize_row(63).as_object().unwrap();
+        assert!(row.borrow().keys().map(|k| k.as_str()).eq(["b", "a"]));
+        assert!(!earlier.materialize_field("b").present_at(4095));
+        for (row, want) in [
+            (1, json!({"a":1, "b":1})),
+            (63, json!({"b":3})),
+            (64, json!({"a":2, "b":2})),
+            (2048, json!({})),
+            (4095, json!({"a":4})),
+        ] {
+            assert_eq!(output.materialize_row(row).to_value(), want);
+        }
+    }
+
+    #[test]
+    fn scatter_union_requires_matching_prior_ordinals_for_siblings() {
+        use inspect::ColumnEvent::Domain;
+
+        let values = Leaf::input(Column::new(Values::I64(&[1, 2])), 2);
+        let a = Leaf::scattered(values.clone(), Rc::from([1, 64]), 128);
+        let b = Leaf::scattered(values.clone(), Rc::from([2, 64]), 128);
+        let mut data = Data::from_fields(128, vec![("a".into(), a), ("b".into(), b)]);
+        inspect::record_columns();
+        data.scatter(
+            &Rc::from([63, 90]),
+            Data::from_fields(2, vec![("a".into(), values.clone()), ("b".into(), values)]),
+        );
+        assert_eq!(
+            inspect::columns()
+                .iter()
+                .filter(|e| **e == Domain("scatter union field rows", 4))
+                .count(),
+            1
+        );
+        assert_eq!(data.materialize_row(1).to_value(), json!({"a":1}));
+        assert_eq!(data.materialize_row(2).to_value(), json!({"b":1}));
+        assert_eq!(data.materialize_row(63).to_value(), json!({"a":1,"b":1}));
+    }
+
+    #[test]
+    fn third_return_flattens_the_compact_pair_without_reusing_its_map() {
+        use crate::compiled::leaf::ColumnBuilder;
+        use inspect::ColumnEvent::Domain;
+
+        let mut pair = Data::empty(128);
+        for (at, values) in [([1, 64], &[1, 2]), ([63, 90], &[3, 4])] {
+            let leaf = Leaf::input(Column::new(Values::I64(values)), 2);
+            pair.scatter(&Rc::from(at), Data::one("n".into(), leaf));
+        }
+        assert!(matches!(pair.fields[0].1, Leaf::Scattered(_)));
+        inspect::record_columns();
+        for row in [62, 63] {
+            let mut next = ColumnBuilder::default();
+            next.push_null();
+            next.push_scaled(5, 0);
+            let mut data = pair.clone();
+            data.scatter(
+                &Rc::from([row, 127]),
+                Data::one("n".into(), Leaf::typed(next.finish())),
+            );
+            assert!(matches!(data.fields[0].1, Leaf::Stitched(_)));
+            assert_eq!(data.materialize_row(row).to_value(), json!({"n":null}));
+            assert_eq!(data.materialize_row(64).to_value(), json!({"n":2}));
+            assert_eq!(data.materialize_row(127).to_value(), json!({"n":5}));
+            assert_eq!(data.materialize_row(91).to_value(), json!({}));
+            assert_eq!(
+                data.into_ending().materialize_row(row).to_value(),
+                json!({})
+            );
+        }
+        assert_eq!(pair.materialize_row(63).to_value(), json!({"n":3}));
+        assert!(!inspect::columns()
+            .iter()
+            .any(|e| matches!(e, Domain("scatter union rows", _))));
+    }
+
+    #[test]
+    fn intersecting_unordered_and_mutable_returns_keep_original_scatter_semantics() {
+        use inspect::ColumnEvent::Domain;
+
+        let values = Leaf::input(Column::new(Values::I64(&[1, 2])), 2);
+        let mut source = Data::empty(128);
+        source.scatter(&Rc::from([1, 64]), Data::one("n".into(), values));
+        inspect::record_columns();
+        for (at, row, want) in [([1, 63], 1, 3), ([63, 63], 63, 4), ([63, 2], 2, 4)] {
+            let mut data = source.clone();
+            let next = Leaf::input(Column::new(Values::I64(&[3, 4])), 2);
+            data.scatter(&Rc::from(at), Data::one("n".into(), next));
+            assert_eq!(data.materialize_row(row).to_value(), json!({"n":want}));
+            assert_eq!(data.materialize_row(64).to_value(), json!({"n":2}));
+        }
+        let owner = Variable::from(json!({"v":1}));
+        let cells = Leaf::Any(Rc::from([owner.clone(), owner.clone()]));
+        source.scatter(&Rc::from([2, 63]), Data::one("n".into(), cells));
+        owner.dot_insert("v", json!(7).into());
+        assert_eq!(source.materialize_row(63).to_value(), json!({"n":{"v":7}}));
+        assert!(!inspect::columns()
+            .iter()
+            .any(|e| matches!(e, Domain("scatter union rows", _))));
+    }
+
+    #[test]
+    fn scatter_rejects_repetition_and_a_partial_rejoin_cannot_expose_an_omitted_row() {
+        use inspect::ColumnEvent::Domain;
+
+        let values = Leaf::Any(Rc::from([
+            json!(2).into(),
+            json!(3).into(),
+            json!(4).into(),
+        ]));
+        inspect::record_columns();
+        let mut repeated = Data::empty(66);
+        repeated.scatter(
+            &Rc::from([64, 1, 64]),
+            Data::one("n".into(), values.clone()),
+        );
+        assert_eq!(repeated.materialize_row(64).to_value(), json!({"n":4}));
+        assert_eq!(repeated.materialize_row(1).to_value(), json!({"n":3}));
+        assert!(!inspect::columns()
+            .iter()
+            .any(|e| matches!(e, Domain("fresh scatter rows", _))));
+
+        let mut source = Data::empty(66);
+        source.scatter(&Rc::from([1, 63, 64]), Data::one("n".into(), values));
+        let project = |row| {
+            let at: Rc<[usize]> = Rc::from([row]);
+            let part = source.borrow_rows(&at);
+            (at, part)
+        };
+        inspect::record_columns();
+        let result = Data::projections(
+            66,
+            vec![project(64), project(1), (Rc::from([63]), Data::empty(1))],
+        );
+        let log = inspect::columns();
+        assert!(!log
+            .iter()
+            .any(|e| matches!(e, Domain("sparse field rows rejoined", _))));
+        assert!(!result.materialize_field("n").present_at(63));
+        assert_eq!(result.materialize_row(64).to_value(), json!({"n":4}));
+        assert_eq!(source.materialize_row(63).to_value(), json!({"n":3}));
+    }
+
+    #[test]
     fn disjoint_waves_share_ordinals_and_keep_parent_nulls_and_field_ranks() {
         use inspect::ColumnEvent::Domain;
 
@@ -3735,6 +4526,127 @@ mod tests {
                 reverse
             );
             assert_eq!(result.materialize_row(3).to_value(), json!({"a":1,"b":3}));
+        }
+    }
+
+    #[test]
+    fn sparse_scalar_siblings_share_one_mask_across_waves_and_trace() {
+        use super::super::{observation::View, Closed};
+        use inspect::ColumnEvent::Domain;
+
+        for (aligned, projection) in [(true, false), (false, false), (false, true)] {
+            let left = Data::from_fields(
+                2,
+                vec![
+                    (
+                        "grade".into(),
+                        Leaf::Any(Rc::from([json!("A").into(), Variable::Null])),
+                    ),
+                    (
+                        "score".into(),
+                        Leaf::Any(Rc::from([json!(99).into(), json!(91).into()])),
+                    ),
+                ],
+            );
+            let mut right = Data::from_fields(
+                2,
+                vec![
+                    (
+                        "grade".into(),
+                        Leaf::Any(Rc::from([json!("B").into(), json!("B").into()])),
+                    ),
+                    (
+                        "score".into(),
+                        Leaf::Any(Rc::from([json!(85).into(), json!(76).into()])),
+                    ),
+                ],
+            );
+            if !aligned {
+                right.fields.push(("extra".into(), Leaf::nulls(2)));
+            }
+            let parts: Vec<(Rc<[usize]>, _)> =
+                vec![(Rc::from([0, 63]), left), (Rc::from([65, 64]), right)];
+            let hole = if !aligned && !projection {
+                json!(null)
+            } else {
+                json!({})
+            };
+            let mut expected = vec![hole; 67];
+            for (at, part) in &parts {
+                for (i, &row) in at.iter().enumerate() {
+                    expected[row] = part.materialize_row(i).to_value();
+                }
+            }
+            inspect::record_columns();
+            let data = if projection {
+                Data::projections(67, parts)
+            } else {
+                Data::weave(67, parts)
+            };
+            let grade = data.materialize_field("grade");
+            let score = data.materialize_field("score");
+            let (Leaf::Masked(a), Leaf::Masked(b)) = (&grade, &score) else {
+                panic!("sparse fields must have an outer presence mask");
+            };
+            assert!(Rc::ptr_eq(a.parts().1, b.parts().1));
+            assert_eq!(grade.presence(67).unwrap(), [1 | (1u64 << 63), 3]);
+            assert!(grade.present_at(63));
+            assert!(!grade.present_at(62));
+            let log = inspect::columns();
+            let count = |event| log.iter().filter(|e| **e == event).count();
+            assert_eq!(count(Domain("partition presence words", 2)), 1, "{log:?}");
+            assert_eq!(count(Domain("partition presence reused", 1)), 1);
+            assert_eq!(count(Domain("sparse partition rows", 4)), 2);
+            assert_eq!(count(Domain("join output mapping", 67)), 0);
+            assert_eq!(count(Domain("choice scaled destination", 67)), 0);
+            assert_eq!(count(Domain("choice text keys", 67)), 0);
+
+            let trace = View::capture(&data, &Closed);
+            for (row, expected) in expected.into_iter().enumerate() {
+                assert_eq!(data.materialize_row(row).to_value(), expected, "row {row}");
+                assert_eq!(trace.at(row).to_value(), expected, "trace row {row}");
+            }
+            assert!(grade.null(63) && grade.null(62));
+            assert_eq!(
+                score.materialize_column().variable(64).to_value(),
+                json!(76)
+            );
+        }
+    }
+
+    #[test]
+    fn sparse_receiver_and_missing_group_keep_their_routes() {
+        use inspect::ColumnEvent::Domain;
+        let object = Variable::from(json!({"n":1}));
+        let part = |with_value: bool| {
+            let mut data = Data::one("obj".into(), Leaf::Any(Rc::from([object.clone()])));
+            if with_value {
+                data.fields.push(("value".into(), Leaf::nulls(1)));
+            }
+            data
+        };
+        inspect::record_columns();
+        let result = Data::weave(
+            67,
+            vec![
+                (Rc::from([63]), part(true)),
+                (Rc::from([64]), part(false)),
+                (Rc::from([65]), part(true)),
+            ],
+        );
+        let work = inspect::columns();
+        assert!(work.contains(&Domain("join output mapping", 67)));
+        assert!(!work
+            .iter()
+            .any(|e| matches!(e, Domain("partition presence words", _))));
+        let value = result.materialize_field("value");
+        assert!(value.present_at(63) && !value.present_at(64) && value.present_at(65));
+        let receiver = result.materialize_field("obj");
+        for row in [63, 64, 65] {
+            assert!(Rc::ptr_eq(
+                &receiver.materialize(row).as_object().unwrap(),
+                &object.as_object().unwrap()
+            ));
         }
     }
 
@@ -4271,6 +5183,69 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn replacements_share_presence_without_losing_deleted_or_reinserted_ranks() {
+        use inspect::ColumnEvent::Domain;
+        let source = Leaf::stitched(
+            vec![Leaf::nulls(1), absent(1)],
+            (0..130).map(|i| (i % 2, 0)).collect(),
+        );
+        let first = source.pick(&Rc::from([0, 1, 64, 65]));
+        let second = source.pick(&Rc::from([1, 0, 64, 65]));
+        let mut data = Data::from_fields(
+            4,
+            vec![
+                ("a".into(), first.clone()),
+                ("b".into(), Leaf::nulls(4)),
+                ("c".into(), Leaf::nulls(4)),
+            ],
+        );
+        inspect::record_columns();
+        // Delete row zero while adding row one on the first rank split.
+        data.write("a".into(), second.clone());
+        assert_eq!(first.presence(4), Some(vec![5]));
+        assert!(Rc::ptr_eq(&exact(&second), &exact(&data.fields[0].1)));
+        let original = data.slots();
+        assert!(Rc::ptr_eq(&original[1].1, &original[2].1));
+        let log = inspect::columns();
+        assert_eq!(
+            log.iter()
+                .filter(|e| **e == Domain("selected field presence", 4))
+                .count(),
+            2,
+            "{log:?}"
+        );
+        assert!(!log
+            .iter()
+            .any(|e| matches!(e, Domain("stitched field presence", _))));
+        let render =
+            |data: &Data<'_>, row| serde_json::to_string(&data.materialize_row(row)).unwrap();
+        assert_eq!(render(&data, 0), r#"{"b":null,"c":null}"#);
+        assert_eq!(render(&data, 1), r#"{"b":null,"c":null,"a":null}"#);
+        assert_eq!(render(&data, 2), r#"{"a":null,"b":null,"c":null}"#);
+        data.write("b".into(), first);
+        data.write("b".into(), Leaf::nulls(4));
+        assert_eq!(render(&data, 1), r#"{"c":null,"a":null,"b":null}"#);
+        assert_eq!(original[1].1.as_ref(), &[15]);
+
+        inspect::record_columns();
+        let full = exact(&source);
+        assert!(Rc::ptr_eq(&full, &exact(&source.clone())));
+        let repeated = source.pick(&Rc::from([65, 64, 64, 1]));
+        assert_eq!(repeated.presence(4), Some(vec![6]));
+        assert_eq!(second.presence(4), Some(vec![6]));
+        let log = inspect::columns();
+        assert_eq!(
+            log.iter()
+                .filter(|e| **e == Domain("stitched field presence", 130))
+                .count(),
+            1
+        );
+        assert!(!log
+            .iter()
+            .any(|e| matches!(e, Domain("selected field presence", _))));
     }
 
     #[test]

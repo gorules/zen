@@ -115,6 +115,83 @@ fn shared_results_require_fresh_roots_in_the_complete_trace() {
 }
 
 #[test]
+fn collected_facts_keep_sibling_aliases_and_separate_adjacent_parents() {
+    let mut step = Step::compute(
+        Slot(0),
+        Slot(1),
+        LaneProgram::standard("payload").unwrap(),
+        vec!["value".into()],
+    );
+    step.action.map = Some(Map::default());
+    step.action.publish.mode = Write::Replace;
+    step.observation = Observation::Transition(Site(1));
+    let program = Program::link(vec![Body {
+        result: Slot(1),
+        steps: vec![step],
+    }]);
+    let step = &program.functions[0].code[0].step;
+    assert!(matches!(step.plan.view, plan::ResultView::Collected));
+    let offsets = Offsets::new(Rc::from([0, 2, 2, 3]));
+    let held = Variable::from(json!({"a": [], "b": {}}));
+    let values = [Leaf::Any(vec![held.clone(); 3].into())];
+    let output = |key: &str| {
+        let records = Records::new(
+            3,
+            offsets.ends.clone(),
+            vec![7],
+            vec![(Symbol::from(key), values[0].clone(), Rc::from([7]))],
+            None,
+        );
+        Data::one("".into(), Leaf::Records(Rc::new(records)))
+    };
+    let mut shared = None;
+    inspect::record_columns();
+    let columns = Collected::capture(&values, &offsets, &mut shared).unwrap();
+    let payload = Payload::Results(columns.clone());
+    let view = shared
+        .unwrap()
+        .view(step, &output("value"), &payload)
+        .unwrap();
+    let log = inspect::columns();
+    assert!(log.contains(&Trace("trace rows isolated", 2)), "{log:?}");
+    assert!(
+        log.contains(&Trace("trace containers copied", 6)),
+        "{log:?}"
+    );
+    assert!(log.contains(&Trace("trace shared mapped result fields", 1)));
+    assert!(Collected(0)
+        .view(step, &output("other"), &payload)
+        .is_none());
+    let object = |i| columns[0].materialize(i).as_object().unwrap();
+    assert!(Rc::ptr_eq(&object(0), &object(1)));
+    assert!(!Rc::ptr_eq(&object(0), &object(2)));
+    assert!(!Rc::ptr_eq(&object(0), &held.as_object().unwrap()));
+    held.dot_insert("a", json!([42]).into());
+    let expected = json!({"value":{"a": [],"b": {}}});
+    assert_eq!(view.at(0).to_value(), json!([expected, expected]));
+    assert_eq!(view.at(1).to_value(), json!([]));
+    assert_eq!(view.at(2).to_value(), json!([expected]));
+}
+
+#[test]
+fn collected_results_reject_opaque_descendants_and_ambiguous_storage() {
+    let offsets = Offsets::new(Rc::from([0, 2]));
+    let held = Variable::from(json!([]));
+    let date = zen_expression::DateValue::from_text("2025-03-22").unwrap();
+    let opaque = Variable::from_array(vec![Variable::from_array(vec![date])]);
+    let mixed = Leaf::Any(Rc::from([held, opaque]));
+    let mut shared = None;
+    let columns = Collected::capture(&[mixed.clone()], &offsets, &mut shared).unwrap();
+    assert!(shared.is_none());
+    assert!(!columns[0].same(&mixed));
+    let scalar = Leaf::input(Column::new(Values::I64(&[1, 2])), 2);
+    assert!(Collected::capture(&[scalar], &offsets, &mut shared).is_none());
+    assert!(Collected::capture(&[mixed.clone(), mixed], &offsets, &mut shared).is_none());
+    assert!(Collected::capture(&[Leaf::nulls(1)], &offsets, &mut shared).is_none());
+    assert!(shared.is_none());
+}
+
+#[test]
 fn inheritance_tracks_the_selected_cell_and_stops_at_a_join() {
     let input = Data::whole(vec![json!(2).into(), json!(5).into(), json!(8).into()]);
     let base = View::capture(&input, &History::default());
@@ -327,6 +404,468 @@ fn snapshot_comparison_limits_total_work_on_shared_subtrees() {
     let mut remaining = 64;
     assert!(!same_snapshot(&tree, &tree, &mut remaining));
     assert_eq!(remaining, 0);
+}
+
+#[test]
+fn scalar_request_proof_checks_origins_order_holes_and_captured_columns() {
+    let raw = Leaf::input(Column::new(Values::I64(&[1, 2])), 2);
+    let masked = Leaf::input(Column::with_validity(Values::I64(&[5, 6]), &[1], 0), 2);
+    let data = Data::from_fields(
+        2,
+        vec![
+            ("o.amount".into(), masked.clone()),
+            ("keep".into(), raw.clone()),
+        ],
+    );
+    let requests = Requests::capture(&data, &RequestSharing::Separate);
+    let frozen = View::capture(&data, &History::default());
+    let keys = [Key::from("o.amount")];
+    assert!(requests.scalar_receivers(0, &frozen.at(0), &keys));
+    assert!(!requests.scalar_receivers(1, &frozen.at(1), &keys));
+    assert!(requests.scalar_field(0, 2, 0, "keep").is_some());
+    assert!(requests.scalar_field(0, 1, 0, "keep").is_none());
+    assert!(requests.scalar_field(0, 2, 0, "o").is_none());
+    assert!(requests.scalar_field(1, 2, 0, "o.amount").is_none());
+    assert!(requests.scalar_record(1, &frozen.at(1)));
+    assert!(!requests.scalar_record(1, &frozen.at(0)));
+    assert!(!requests.scalar_record(0, &View::capture(&data, &History::default()).at(0)));
+    for fields in [
+        vec![
+            ("keep".into(), raw.clone()),
+            ("o.amount".into(), masked.clone()),
+        ],
+        vec![
+            ("o.amount".into(), raw.clone()),
+            ("keep".into(), raw.clone()),
+        ],
+        vec![("o.amount".into(), masked.clone())],
+    ] {
+        let other = View::new(Source::Columns(Data::from_fields(2, fields)));
+        assert!(!Requests::capture(&data, &RequestSharing::Separate).scalar_record(0, &other.at(0)));
+    }
+    for fields in [
+        vec![
+            ("o".into(), raw.clone()),
+            ("o.amount".into(), masked.clone()),
+        ],
+        vec![
+            ("o.amount".into(), masked.clone()),
+            ("o.amount".into(), raw.clone()),
+        ],
+        vec![("$nodes".into(), raw.clone())],
+        vec![("".into(), raw)],
+        vec![(
+            "o".into(),
+            Leaf::Any(vec![json!({"amount":1}).into(); 2].into()),
+        )],
+    ] {
+        let input = Data::from_fields(2, fields);
+        let view = View::new(Source::Columns(input.clone()));
+        assert!(!Requests::capture(&input, &RequestSharing::Separate).scalar_record(0, &view.at(0)));
+    }
+}
+
+#[test]
+fn scalar_return_inheritance_rechecks_the_frozen_row_and_version() {
+    let raw = Leaf::input(Column::new(Values::I64(&[7, 7])), 2);
+    let data = Data::from_fields(2, vec![("x".into(), raw.clone())]);
+    let first = View::capture(&data, &History::default());
+    let record = first.at(0);
+    assert!(first.joined(false).at(0).ends_record(&record));
+    assert!(!first.at(1).ends_record(&record));
+    assert!(!View::capture(&data, &History::default())
+        .at(0)
+        .ends_record(&record));
+    assert!(!first.clone().child(true).at(0).ends_record(&record));
+    assert!(!first.path("x").at(0).ends_record(&record));
+    assert!(!first.joined(true).at(0).ends_record(&record));
+    let updated = first.committed(vec![("x".into(), raw)]);
+    assert!(!updated.at(0).ends_record(&record));
+}
+
+#[test]
+fn singleton_trace_proof_distinguishes_scalars_from_opaque_or_normalized_cells() {
+    for (cell, scalar) in [
+        (Variable::Null, true),
+        (json!("text").into(), true),
+        (json!({"hidden":1}).into(), false),
+        (json!([]).into(), false),
+        (
+            zen_expression::DateValue::from_text("2025-03-22").unwrap(),
+            false,
+        ),
+    ] {
+        let value = Leaf::Any(Rc::from([cell]));
+        let data = Data::one("x.n".into(), value.clone());
+        let requests = Requests::capture(&data, &RequestSharing::Separate);
+        let view = View::capture(&data, &History::default());
+        assert_eq!(requests.scalar_record(0, &view.at(0)), scalar);
+        assert!(!requests.scalar_record(0, &view.clone().child(true).at(0)));
+        assert!(!requests.scalar_record(0, &view.path("x").at(0)));
+        if scalar {
+            assert!(!requests.fresh_member("x"));
+            assert!(requests.fresh_member("xy"));
+        }
+        let escaped = Data::one(Data::field_path("x\\n"), value);
+        let frozen = View::capture(&escaped, &History::default());
+        assert!(
+            !Requests::capture(&escaped, &RequestSharing::Separate).scalar_record(0, &frozen.at(0))
+        );
+    }
+}
+
+#[test]
+fn appended_results_require_the_exact_commit_in_the_same_row() {
+    let kept = Leaf::input(Column::new(Values::I64(&[1, 2])), 2);
+    let cell = Leaf::input(Column::with_validity(Values::I64(&[1, 2]), &[1], 0), 2);
+    let original = Data::one("x.n".into(), kept.clone());
+    let requests = Requests::capture(&original, &RequestSharing::Separate);
+    let input = View::new(Source::Columns(original));
+    let result = Results::columns(std::slice::from_ref(&cell));
+    let keys = [("field".into(), "v".into())];
+    let output = |old, key: &str, value| {
+        View::new(Source::Columns(Data::from_fields(
+            2,
+            vec![("x.n".into(), old), (key.into(), value)],
+        )))
+    };
+    let after = output(kept.clone(), "o.p.v", cell.clone());
+    let raw = Results::at(&result, 0);
+    inspect::record_columns();
+    assert!(raw.appended(&requests, &after.at(0), &input.at(0), "o.p", &keys));
+    assert!(!raw.appended(&requests, &after.at(0), &input.at(1), "o.p", &keys));
+    assert!(!Results::at(&result, 1).appended(&requests, &after.at(1), &input.at(1), "o.p", &keys));
+    assert_eq!(
+        inspect::columns()
+            .iter()
+            .filter(|e| **e == Domain("trace wrapped prefix fields checked", 1))
+            .count(),
+        1
+    );
+    let other = View::new(Source::Columns(Data::one("x.n".into(), cell.clone())));
+    assert!(!raw.appended(&requests, &after.at(0), &other.at(0), "o.p", &keys));
+    for changed in [
+        output(cell.clone(), "o.p.v", cell.clone()),
+        output(kept.clone(), "o.p.v", kept.clone()),
+        output(kept, "o.pp.v", cell),
+    ] {
+        assert!(!raw.appended(&requests, &changed.at(0), &input.at(0), "o.p", &keys));
+    }
+}
+
+#[test]
+fn empty_program_has_no_request_to_share() {
+    let program = Program::link(Vec::new());
+    assert!(matches!(program.request_sharing, RequestSharing::Separate));
+}
+
+#[test]
+fn record_requests_freeze_order_presence_and_values_before_any_reader() {
+    let a = Symbol::from("a");
+    let b = Symbol::from("b");
+    let amount = rust_decimal::Decimal::new(12300, 4);
+    let held = Variable::from_object(VariableMap::from_shape(
+        Shape::of([&b, &a]),
+        [Variable::Null, Variable::Number(amount)],
+    ));
+    let first = Variable::from_array(vec![
+        held.clone(),
+        Variable::from_object(VariableMap::from_shape(
+            Shape::of([&a, &b]),
+            [Variable::Bool(true), json!("x").into()],
+        )),
+        json!({"b":null}).into(),
+        Variable::Null,
+        json!({}).into(),
+    ]);
+    let values = [
+        first.clone(),
+        json!([]).into(),
+        Variable::Null,
+        json!([{"hidden":[1]}]).into(),
+        Variable::from_array(vec![held.clone()]),
+    ];
+    let column = Column::with_validity(Values::Any(&values), &[0b10111], 0);
+    let data = Data::one("items".into(), Leaf::input(column, values.len()));
+    let expected: Vec<_> = (0..data.rows)
+        .map(|row| data.materialize_row(row).to_value())
+        .collect();
+    inspect::record_columns();
+    let requests = Requests::capture(&data, &RequestSharing::AllowDetached);
+    let log = inspect::columns();
+    assert!(
+        log.contains(&Trace("trace record items frozen", 6)),
+        "{log:?}"
+    );
+    assert!(log.contains(&Trace("trace request rows shared", 5)));
+    assert!(!log.iter().any(|event| matches!(
+        event,
+        Trace("trace containers copied", _)
+            | Domain("snapshot containers copied" | "record item objects", _)
+    )));
+    let view = requests.view();
+    assert!(requests.owns(0, &view.at(0)));
+    assert!(!requests.owns(0, &view.at(4)));
+    assert!(!requests.owns(0, &View::capture(&data, &History::default()).at(0)));
+    held.dot_insert("a", json!([1]).into());
+    first.as_array().unwrap().borrow_mut().clear();
+    for (row, expected) in expected.into_iter().enumerate() {
+        assert_eq!(requests.materialize_row(row).to_value(), expected);
+        assert_eq!(view.at(row).to_value(), expected);
+    }
+    let list = requests
+        .materialize_row(0)
+        .dot("items")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    let left = list.borrow()[0].as_object().unwrap();
+    let right = list.borrow()[1].as_object().unwrap();
+    assert!(left.borrow().keys().eq([&b, &a]));
+    assert!(right.borrow().keys().eq([&a, &b]));
+    let Variable::Number(value) = left.borrow().get_str("a").unwrap().clone() else {
+        panic!("decimal")
+    };
+    assert_eq!(value.serialize(), amount.serialize());
+    list.borrow_mut().clear();
+    assert_eq!(view.at(0).to_value()["items"].as_array().unwrap().len(), 5);
+}
+
+#[test]
+fn record_requests_stop_at_the_first_dictionary_width_or_rank() {
+    let limit = (1..).find(|&width| Reader::dictionary(width)).unwrap() - 1;
+    let keys: Vec<_> = (0..=limit)
+        .map(|i| Symbol::from(format!("field{i}")))
+        .collect();
+    let record = |names: &[Symbol]| {
+        Variable::from_object(VariableMap::from_shape(
+            Shape::of(names),
+            vec![Variable::Null; names.len()],
+        ))
+    };
+    let first = record(&keys[..limit]);
+    let accepted = Leaf::Any(Rc::from([Variable::from_array(vec![first])]));
+    assert!(accepted.frozen_records().is_some());
+
+    // A new name grows the union. Reversing names grows only the rank
+    // directory, crossing the limit on the first or second extra slot.
+    for (width, crossing) in [
+        (limit, record(&keys[limit..])),
+        (limit, record(&[keys[1].clone(), keys[0].clone()])),
+        (
+            limit - 1,
+            record(&[keys[2].clone(), keys[1].clone(), keys[0].clone()]),
+        ),
+    ] {
+        let list = Variable::from_array(vec![record(&keys[..width]), crossing, record(&keys[..4])]);
+        let input = Data::one("items".into(), Leaf::Any(Rc::from([list.clone()])));
+        let expected = input.materialize_row(0).to_value();
+        inspect::record_columns();
+        let requests = Requests::capture(&input, &RequestSharing::AllowDetached);
+        let events = inspect::columns();
+        assert!(requests.owns(0, &requests.view().at(0)));
+        assert!(events.contains(&Trace("trace detached request rows shared", 1)));
+        assert!(events.contains(&Domain("member field positions resolved", width)));
+        assert!(!events.contains(&Domain("member field positions resolved", 4)));
+        assert!(events.contains(&Domain("snapshot containers copied", 4)));
+        list.as_array().unwrap().borrow_mut().clear();
+        assert_eq!(requests.materialize_row(0).to_value(), expected);
+    }
+}
+
+#[test]
+fn detached_requests_keep_aliases_but_never_share_host_projections() {
+    let held = Variable::from(json!({"n":1}));
+    let twice = Variable::from_array(vec![held.clone(), held.clone()]);
+    let data = Data::one("items".into(), Leaf::Any(Rc::from([twice])));
+    inspect::record_columns();
+    let requests = Requests::capture(&data, &RequestSharing::AllowDetached);
+    let log = inspect::columns();
+    assert!(requests.owns(0, &requests.view().at(0)));
+    assert!(log.contains(&Trace("trace detached request rows shared", 1)));
+    assert!(log.contains(&Domain("snapshot containers copied", 2)));
+    let frozen = requests
+        .materialize_row(0)
+        .dot("items")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    let a = frozen.borrow()[0].as_object().unwrap();
+    let b = frozen.borrow()[1].as_object().unwrap();
+    assert!(Rc::ptr_eq(&a, &b));
+    assert!(!Rc::ptr_eq(&a, &held.as_object().unwrap()));
+    let event = Reader::default().get(&requests.view().at(0));
+    assert!(Rc::ptr_eq(
+        &frozen,
+        &event.dot("items").unwrap().as_array().unwrap()
+    ));
+
+    let host = History {
+        context: held.clone(),
+        ..Default::default()
+    };
+    let input = Data::from_fields(
+        1,
+        vec![
+            (
+                "items".into(),
+                Leaf::Any(Rc::from([Variable::from_array(vec![held.clone()])])),
+            ),
+            ("$nodes".into(), Leaf::Any(Rc::from([held.clone()]))),
+        ],
+    );
+    let requests = Requests::capture(&input, &RequestSharing::AllowDetached);
+    assert!(!requests.view().present());
+    let row = requests.materialize_row(0);
+    let array = row.dot("items").unwrap().as_array().unwrap();
+    assert!(Rc::ptr_eq(
+        &array.borrow()[0].as_object().unwrap(),
+        &row.dot("$nodes").unwrap().as_object().unwrap(),
+    ));
+    let projected = View::capture(&input, &host);
+    held.dot_insert("n", json!(9).into());
+    assert_eq!(projected.at(0).to_value(), json!({"items":[{"n":1}]}));
+    assert_eq!(row.to_value()["$nodes"]["n"], 1);
+    assert_eq!(event.to_value()["items"], json!([{"n":1},{"n":1}]));
+}
+
+#[test]
+fn detached_request_sharing_respects_masks_row_boundaries_and_opaque_values() {
+    let list = Variable::from(json!([{"value":[null, 3]}, null, {}]));
+    let date = zen_expression::DateValue::from_text("2025-03-22").unwrap();
+    let opaque = Variable::from_array(vec![Variable::from_array(vec![date.clone()])]);
+    let cells = [
+        list.clone(),
+        list.clone(),
+        opaque.clone(),
+        json!([]).into(),
+        Variable::Null,
+    ];
+    let raw = Column::with_validity(Values::Any(&cells), &[0b11011], 0);
+    let input = Data::from_fields(
+        5,
+        vec![
+            ("payload".into(), Leaf::input(raw, 5)),
+            (
+                "code".into(),
+                Leaf::input(Column::new(Values::I64(&[1, 2, 3, 4, 5])), 5),
+            ),
+        ],
+    );
+    let before: Vec<_> = (0..5)
+        .map(|i| input.materialize_row(i).to_value())
+        .collect();
+    assert!(!Requests::capture(&input, &RequestSharing::Separate)
+        .view()
+        .present());
+    inspect::record_columns();
+    let requests = Requests::capture(&input, &RequestSharing::AllowDetached);
+    let log = inspect::columns();
+    assert!(
+        log.contains(&Trace("trace detached request rows shared", 5)),
+        "{log:?}"
+    );
+    assert!(
+        log.contains(&Domain("snapshot containers copied", 9)),
+        "{log:?}"
+    );
+    let view = requests.view();
+    let row = |i| {
+        requests
+            .materialize_row(i)
+            .dot("payload")
+            .unwrap()
+            .as_array()
+            .unwrap()
+    };
+    assert!(!Rc::ptr_eq(&row(0), &row(1)));
+    assert!(!Rc::ptr_eq(&row(0), &list.as_array().unwrap()));
+    for cell in [opaque, date] {
+        let input = Data::one("payload".into(), Leaf::Any(Rc::from([list.clone(), cell])));
+        let requests = Requests::capture(&input, &RequestSharing::AllowDetached);
+        assert!(!requests.view().present());
+        assert_eq!(
+            requests.materialize_row(0).to_value()["payload"],
+            list.to_value()
+        );
+    }
+    for name in ["", "$nodes", "parent.child"] {
+        let input = Data::one(name.into(), Leaf::Any(Rc::from([list.clone()])));
+        assert!(!Requests::capture(&input, &RequestSharing::AllowDetached)
+            .view()
+            .present());
+    }
+    list.as_array().unwrap().borrow_mut().clear();
+    for (i, expected) in before.into_iter().enumerate() {
+        assert!(requests.owns(i, &view.at(i)));
+        assert_eq!(requests.materialize_row(i).to_value(), expected);
+        assert_eq!(view.at(i).to_value(), expected);
+    }
+}
+
+#[test]
+fn native_columns_and_scalar_any_do_not_need_detached_request_sharing() {
+    let items = Column::new(Values::I64(&[1, 2, 3]));
+    let lists = Column::new(Values::List {
+        offsets: &[0, 3],
+        child: (&items).into(),
+    });
+    for (leaf, scalar) in [
+        (Leaf::input(lists, 1), false),
+        (Leaf::Any(Rc::from([json!(7).into()])), true),
+    ] {
+        let input = Data::one("payload".into(), leaf);
+        inspect::record_columns();
+        let requests = Requests::capture(&input, &RequestSharing::AllowDetached);
+        let log = inspect::columns();
+        assert!(!requests.view().present());
+        assert!(!log.iter().any(|v| matches!(
+            v,
+            Domain("snapshot cells adapted" | "snapshot containers copied", _)
+                | Trace("trace detached request rows shared", _)
+        )));
+        let view = View::capture(&input, &History::default());
+        assert_eq!(
+            requests.materialize_row(0).to_value(),
+            view.at(0).to_value()
+        );
+        assert_eq!(requests.scalar_record(0, &view.at(0)), scalar);
+    }
+}
+
+#[test]
+fn record_requests_recheck_descendants_arity_and_keys_for_each_item() {
+    let key = Symbol::from("n");
+    let shape = Shape::of([&key]);
+    let plain = Variable::from_object(VariableMap::from_shape(shape.clone(), [Variable::Null]));
+    let child: Variable = json!([1, 2]).into();
+    let nested = Variable::from_object(VariableMap::from_shape(shape.clone(), [child.clone()]));
+    for item in [
+        nested,
+        Variable::from_object(VariableMap::from_shape(shape, [])),
+        Variable::from_object(VariableMap::from_shape(
+            Shape::of([&key, &key]),
+            [Variable::Null, Variable::Bool(true)],
+        )),
+        json!({"a.b":1}).into(),
+        json!({"n":{"nested":true}}).into(),
+        json!(1).into(),
+    ] {
+        let list = Variable::from_array(vec![plain.clone(), item]);
+        let leaf = Leaf::Any(Rc::from([list]));
+        assert!(leaf.frozen_records().is_none());
+    }
+    let list = Variable::from_array(vec![
+        json!({"n":null}).into(),
+        Variable::from_object(VariableMap::from_shape(Shape::of([&key]), [child.clone()])),
+    ]);
+    let input = Data::one("items".into(), Leaf::Any(Rc::from([list])));
+    let view = View::capture(&input, &History::default());
+    child.as_array().unwrap().borrow_mut().clear();
+    assert_eq!(
+        view.at(0).to_value(),
+        json!({"items":[{"n":null},{"n":[1,2]}]})
+    );
 }
 
 #[test]

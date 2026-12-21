@@ -58,7 +58,7 @@ impl<C> Op<C> {
     // Preserve declaration order and mark the programs whose result can
     // escape. A header, assertion or predicate can still draw or mutate.
     // Visitors borrow the original operands, even for a large shared table.
-    pub(crate) fn expressions(&self, mut visit: impl FnMut(&Expression, bool)) {
+    pub(crate) fn expressions<'e>(&'e self, mut visit: impl FnMut(&'e Expression, bool)) {
         match self {
             Self::Compute(c) => visit(&c.program, true),
             Self::Assert(a) => {
@@ -521,7 +521,11 @@ enum Issue {
 pub(super) enum Recollect {
     Replace(Key),
     // Both complete lists survive, with each unchanged receiver shared.
-    Sibling(Key),
+    Sibling {
+        path: Key,
+        // Nested outputs can still forward, but require item comparisons.
+        flat: bool,
+    },
 }
 
 impl Recollect {
@@ -580,10 +584,16 @@ impl Recollect {
                 if scalar_tail
                     && input.as_ref() == source
                     && input != path
-                    && DotPath::plain(source)
-                    && matches!(a.op, Op::Compute(_)) =>
+                    && DotPath::plain(source) =>
             {
-                Some(Self::Sibling(input.clone()))
+                let Op::Compute(compute) = &a.op else {
+                    return None;
+                };
+                Some(Self::Sibling {
+                    path: input.clone(),
+                    flat: !compute.outputs.is_empty()
+                        && compute.outputs.iter().all(|key| DotPath::plain(key)),
+                })
             }
             _ => None,
         }
@@ -591,7 +601,7 @@ impl Recollect {
 
     pub fn path(&self) -> &str {
         match self {
-            Self::Replace(path) | Self::Sibling(path) => path,
+            Self::Replace(path) | Self::Sibling { path, .. } => path,
         }
     }
 }
@@ -642,8 +652,20 @@ impl Operation {
             } else {
                 Issue::Conditional
             }
-        } else if matches!(&a.op, Op::Compute(c) if c.outputs.len() == 1
-            && !c.outputs[0].is_empty() && !c.program.record_roots())
+        } else if !record
+            && matches!(a.op.columns_written(), [key] if !key.is_empty())
+            && match &a.op {
+                Op::Compute(_) => true,
+                Op::Choose(c) => {
+                    a.publish.mode == Write::Assign
+                        && c.first
+                        && !c.suppress
+                        && c.invalid_values.is_empty()
+                        && c.tests.len() == c.values.len()
+                        && c.tests.iter().all(|t| !matches!(t, Test::Invalid(_)))
+                }
+                _ => false,
+            }
             && a.publish.mode != Write::Replace
             && !a.terminal
             && (a.map.is_none() || member.as_ref().is_some_and(|m| !m.peers()))

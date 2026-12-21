@@ -6,8 +6,9 @@ use super::super::observation::movement;
 use super::super::Domain;
 use super::{contains_handles, detach, masked, Copies, Data, Leaf, Rc, Variable};
 use crate::compiled::census::Census;
-use crate::compiled::core::list::Positions;
+use crate::compiled::core::list::{Offsets, Positions};
 use crate::compiled::leaf::{Bits, List, ListMask, NativeRows, ObservedRows, Occurrences, Records};
+use crate::compiled::shred::Members;
 use std::ops::Range;
 use zen_types::path::DotPath;
 
@@ -343,18 +344,15 @@ impl<'a> Transfer<'a> {
         }
         // An unchanged receiver in a mapped sibling occupies one sorted
         // override. Its surrounding item columns can stay in place even
-        // when both outputs share those receivers. Never reuse a base
-        // with a hidden field, latent list directory or stored handle.
+        // when both outputs share those receivers. Seal unopened list
+        // directories separately so a later loan cannot edit the output.
         if matches!(site, Site::Member) {
             if let Some((base, positions, cells)) = leaf.captured_objects() {
                 if !contains_handles(base) && (hidden.is_empty() || !base.holds_key(hidden)) {
                     Census::domain("transfer captured items", positions.len(), 0);
                     let changes = Self::projected(cells.clone(), hidden, destination, site);
-                    return Some(Self::Captures(
-                        base.clone(),
-                        positions.clone(),
-                        Box::new(changes),
-                    ));
+                    let base = base.fresh_lists().unwrap_or_else(|| base.clone());
+                    return Some(Self::Captures(base, positions.clone(), Box::new(changes)));
                 }
             }
         }
@@ -772,7 +770,7 @@ impl Request<'_> {
             // detach memo pin all prevent transfer. Only a proven parent
             // can start a new group for its children.
             if shared(first) {
-                *first = detach(first, &mut self.copies, self.hidden);
+                *first = detach(first, &mut self.copies, self.hidden, &mut Variable::clone);
             } else {
                 self.aliased += usize::from(!aliases.is_empty());
                 self.root(first);
@@ -805,7 +803,7 @@ impl Request<'_> {
                 }
                 pending.push(Some(value));
             } else {
-                *value = detach(value, &mut self.copies, self.hidden);
+                *value = detach(value, &mut self.copies, self.hidden, &mut Variable::clone);
             }
             return;
         }
@@ -909,13 +907,7 @@ impl Data<'_> {
                 transfer.consume(&empty);
             }
         }
-        destination.copy_rows(self.rows, hidden, |row, request| {
-            let mut pending = Pending::new();
-            for (_, transfer) in &mut work {
-                transfer.append(row..row + 1, request, &mut pending, unchanged);
-            }
-            request.resolve(&mut pending);
-        });
+        destination.copy_fields(self.rows, hidden, &mut work);
         for (i, transfer) in work {
             *self.fields.leaf_mut(i) = transfer.finish(destination);
         }
@@ -923,6 +915,189 @@ impl Data<'_> {
 }
 
 impl Leaf<'_> {
+    // Expanded typed lists already have distinct occurrences. A dynamic
+    // Lane result can hold real mutable handles, shared by several outputs.
+    // Copy only those fields, using one memo per logical caller.
+    pub(in crate::compiled::runtime) fn isolate_repeats(values: &mut [Self], rows: usize) {
+        let destination = Destination::Snapshot;
+        let mut work = Vec::new();
+        for (slot, leaf) in values.iter().enumerate() {
+            if leaf.known_scalar() || leaf.immutable_scalar_list() {
+                continue;
+            }
+            if let Some(transfer) = Transfer::bind(leaf, rows, &[], destination, Site::Root) {
+                work.push((slot, transfer));
+            }
+        }
+        if work.is_empty() {
+            return;
+        }
+        destination.copy_fields(rows, &[], &mut work);
+        for (slot, transfer) in work {
+            values[slot] = transfer.finish(destination);
+        }
+    }
+
+    // The only handle-bearing column of a plain request. Keep the normal
+    // snapshot even on rejection. Shared container identity short-circuits
+    // V1 equality, so it must never hide a call into an opaque descendant.
+    pub(in crate::compiled::runtime) fn request_snapshot(&self) -> Option<(Self, bool)> {
+        self.shared_snapshot(Destination::Snapshot, None)
+    }
+
+    pub(in crate::compiled::runtime) fn item_snapshot(
+        &self,
+        offsets: &Offsets,
+    ) -> Option<(Self, bool)> {
+        self.shared_snapshot(Destination::Observation, Some(offsets))
+    }
+
+    fn shared_snapshot(
+        &self,
+        destination: Destination,
+        offsets: Option<&Offsets>,
+    ) -> Option<(Self, bool)> {
+        let zen_expression::lane::Values::Any(values) = self.native_storage()?.values else {
+            return None;
+        };
+        if values.len() < self.len() {
+            return None;
+        }
+        let Some(mut transfer) = Transfer::bind(self, self.len(), &[], destination, Site::Root)
+        else {
+            // Scalar-only Any columns still use the scalar request proof.
+            return Some((self.clone(), false));
+        };
+        let Transfer::Selected(cells, _, None) = &mut transfer else {
+            return None;
+        };
+        let mut opaque = false;
+        let mut detached = false;
+        // An item field can contain aliases between siblings of one
+        // parent. Preserve the very same memo scope as a Records capture.
+        let rows = offsets.map_or(self.len(), Offsets::rows);
+        destination.copy_rows(rows, &[], |row, request| {
+            let range = offsets.map_or(row..row + 1, |offsets| offsets.range(row));
+            for value in &mut cells[range] {
+                match value {
+                    Variable::Array(_) | Variable::Object(_) => {
+                        *value = detach(value, &mut request.copies, &[], &mut |v| {
+                            opaque |= matches!(v, Variable::Dynamic(_));
+                            v.clone()
+                        });
+                        detached = true;
+                    }
+                    Variable::Dynamic(_) => opaque = true,
+                    _ => {}
+                }
+            }
+        });
+        Some((transfer.finish(destination), detached && !opaque))
+    }
+
+    // An observation owns values, never the mutable array or map shells.
+    // Bind offsets before opening items so sparse field and insertion masks
+    // use the same ordinals, including null items and empty objects. Only
+    // direct dynamic storage is authoritative here, never a dense cache.
+    pub(in crate::compiled::runtime) fn frozen_records(&self) -> Option<Self> {
+        if !matches!(self, Self::Any(_) | Self::Input(_) | Self::Typed(_)) {
+            return None;
+        }
+        let column = self.native_storage()?;
+        let zen_expression::lane::Values::Any(values) = column.values else {
+            return None;
+        };
+        let rows = self.len();
+        let values = values.get(..rows)?;
+        // Probe without reserving a parent directory for scalar columns,
+        // whole objects, all-null rows or ordinary lists of scalar items.
+        let records = values.iter().enumerate().find_map(|(row, value)| {
+            if !column.valid(row) || matches!(value, Variable::Null) {
+                return None;
+            }
+            let Variable::Array(items) = value else {
+                return Some(false);
+            };
+            items.borrow().iter().find_map(|item| match item {
+                Variable::Null => None,
+                _ => Some(matches!(item, Variable::Object(_))),
+            })
+        });
+        if records != Some(true) {
+            return None;
+        }
+        let mut valid = vec![0; rows.div_ceil(64)];
+        let mut offsets = Vec::with_capacity(rows + 1);
+        let mut total = 0i32;
+        offsets.push(total);
+        for (row, value) in values.iter().enumerate() {
+            if column.valid(row) {
+                match value {
+                    Variable::Null => {}
+                    Variable::Array(items) => {
+                        total = total.checked_add(i32::try_from(items.borrow().len()).ok()?)?;
+                        Bits::on(&mut valid, row);
+                    }
+                    _ => return None,
+                }
+            }
+            offsets.push(total);
+        }
+        let count = total as usize;
+        let mut members = Members::new(count, None);
+        let mut nulls = None;
+        let mut last = None;
+        let mut shared = ahash::HashSet::default();
+        for row in Bits::rows(&valid) {
+            let Variable::Array(items) = &values[row] else {
+                unreachable!()
+            };
+            shared.clear();
+            for item in items.borrow().iter() {
+                let object = match item {
+                    Variable::Null => {
+                        members.push_null(&mut nulls);
+                        continue;
+                    }
+                    Variable::Object(object) => object,
+                    _ => return None,
+                };
+                // A second external owner is harmless. Two occurrences in
+                // this request need the normal identity-preserving detach.
+                if Rc::strong_count(object) > 1 && !shared.insert(Rc::as_ptr(object)) {
+                    return None;
+                }
+                let object = object.borrow();
+                let (shape, slots) = object.slots()?;
+                // Bound both fields and insertion ranks. A dictionary-sized
+                // reservation could reorder even a narrow shaped record.
+                if !super::layout::Item::plain_slots(shape, slots.len(), &mut last)
+                    || !slots.iter().all(|field| {
+                        matches!(
+                            field,
+                            Variable::Null
+                                | Variable::Number(_)
+                                | Variable::Bool(_)
+                                | Variable::String(_)
+                        )
+                    })
+                    || !members.shaped_bounded(shape, slots, super::super::Reader::dictionary)
+                {
+                    return None;
+                }
+            }
+        }
+        let (fields, order) = members.finish();
+        let mut data = Data::from_fields(count, fields);
+        data.order = order;
+        let (fields, order) = data.record_fields();
+        let parents = ListMask::bind(valid, self);
+        let records =
+            Records::new(rows, offsets, parents, fields, nulls.map(Into::into)).with_order(order);
+        movement("trace record items frozen", count, 0);
+        Some(Self::Records(Rc::new(records)))
+    }
+
     // No current handles remain on these rows. Typed leaves can be
     // shared forever, but an as-yet empty loan directory cannot.
     fn seal_lists(&mut self) {
@@ -977,6 +1152,16 @@ impl Leaf<'_> {
 }
 
 impl Destination {
+    fn copy_fields(self, rows: usize, hidden: &[&str], work: &mut [(usize, Transfer<'_>)]) {
+        self.copy_rows(rows, hidden, |row, request| {
+            let mut pending = Pending::new();
+            for (_, transfer) in work.iter_mut() {
+                transfer.append(row..row + 1, request, &mut pending, unchanged);
+            }
+            request.resolve(&mut pending);
+        });
+    }
+
     fn copy_rows(
         self,
         len: usize,
@@ -1425,6 +1610,153 @@ mod tests {
                 _ => None,
             })
             .sum()
+    }
+
+    #[test]
+    fn mapped_siblings_keep_unopened_list_spans_and_share_only_captured_items() {
+        let counts = Leaf::input(Column::new(Values::I64(&[4, 6, 8])), 3);
+        let nested = List::leaf(counts.clone(), Rc::from([0, 2, 2, 3, 3]), Rc::from([15]));
+        let caller = Variable::from(json!({"n":2,"l":[9],"$nodes":"hidden"}));
+        let captured = Leaf::Any(Rc::from([caller.clone(), caller.clone()]));
+        let positions: Rc<[usize]> = Rc::from([1, 3]);
+        let sibling = |n: i64| {
+            let items = Data::from_fields(
+                4,
+                vec![
+                    ("n".into(), Leaf::Any(vec![json!(n).into(); 4].into())),
+                    ("l".into(), nested.clone()),
+                ],
+            )
+            .history_object()
+            .with_captures(positions.clone(), captured.clone());
+            List::leaf(items, Rc::from([0, 2, 2, 4]), Rc::from([7]))
+        };
+        let data = Data::from_fields(
+            3,
+            vec![("old".into(), sibling(1)), ("new".into(), sibling(3))],
+        );
+        inspect::record_columns();
+        let out = publish(data);
+        let log = inspect::columns();
+        assert_eq!(work(&log, "transfer captured items"), 4, "{log:?}");
+        assert_eq!(work(&log, "output containers copied"), 4, "{log:?}");
+        for op in [
+            "transfer routed rows",
+            "list items materialized",
+            "structural receiver materialized",
+        ] {
+            assert_eq!(work(&log, op), 0, "{op} {log:?}");
+        }
+        for (_, column) in &out.columns {
+            let Leaf::List(list) = &column.0 else {
+                panic!()
+            };
+            let (Leaf::Object(base), at, _) = list.child.captured_objects().unwrap() else {
+                panic!()
+            };
+            let Leaf::List(member) = base.field_at(1) else {
+                panic!()
+            };
+            assert!(Rc::ptr_eq(at, &positions));
+            assert!(member.child.same(&counts));
+        }
+        // A subsequent loan edits the source directory only.
+        nested.lane_rows(&Rc::new(()), Some(&[0]))[0]
+            .as_array()
+            .unwrap()
+            .borrow_mut()
+            .reverse();
+        let first = out.row(0);
+        let old = first.dot("old").unwrap().as_array().unwrap();
+        old.borrow()[0].dot_insert("n", json!(12).into());
+        old.borrow()[1].dot_insert("n", json!(13).into());
+        assert_eq!(
+            first.to_value()["new"],
+            json!([{"n":3,"l":[4,6]},{"n":13,"l":[9]}])
+        );
+        assert_eq!(out.row(0).to_value()["old"][0]["n"], 1);
+        assert_eq!(out.row(1).to_value(), json!({"old":[],"new":[]}));
+        assert_eq!(
+            out.row(2).to_value()["old"],
+            json!([{"n":1,"l":[8]},{"n":2,"l":[9]}])
+        );
+        assert_eq!(caller.to_value(), json!({"n":2,"l":[9],"$nodes":"hidden"}));
+    }
+
+    #[test]
+    fn changed_objects_keep_nested_aliases_and_split_ranks_when_read_as_rows() {
+        let shared = Variable::from(json!([1]));
+        let other = Variable::from(json!([1]));
+        let lists = Leaf::Any(Rc::from([shared.clone(), other.clone(), shared.clone()]));
+        let mut changed = Data::from_fields(
+            3,
+            vec![
+                (
+                    "k".into(),
+                    Leaf::input(Column::new(Values::I64(&[2, 3, 4])), 3),
+                ),
+                ("l".into(), lists.clone()),
+                ("optional".into(), Leaf::Any(vec![Variable::Null; 3].into())),
+            ],
+        );
+        changed.order = Some(vec![
+            ("l".into(), Rc::from([2])),
+            ("k".into(), Rc::from([7])),
+            ("l".into(), Rc::from([5])),
+            ("optional".into(), Rc::from([5])),
+        ]);
+        let values = Leaf::Records(Rc::new(Records::new(
+            2,
+            vec![0, 2, 3],
+            vec![3],
+            vec![("o".into(), changed.history_object(), Rc::from([7]))],
+            None,
+        )));
+        let original = List::leaf(lists, Rc::from([0, 2, 3]), Rc::from([3]));
+        inspect::record_columns();
+        let out = publish(Data::from_fields(
+            2,
+            vec![("original".into(), original), ("out".into(), values)],
+        ));
+        let log = inspect::columns();
+        assert_eq!(work(&log, "output containers copied"), 3, "{log:?}");
+        assert_eq!(work(&log, "record item objects"), 0, "{log:?}");
+        assert_eq!(work(&log, "structural receiver materialized"), 0, "{log:?}");
+        inspect::record_columns();
+        let row = out.row(0);
+        let items = row.dot("out").unwrap().as_array().unwrap();
+        for (item, expected) in items.borrow().iter().zip(["k,l,optional", "l,k"]) {
+            let object = item.dot("o").unwrap().as_object().unwrap();
+            assert!(object
+                .borrow()
+                .keys()
+                .map(|k| k.as_str())
+                .eq(expected.split(',')));
+        }
+        let original = row.dot("original").unwrap().as_array().unwrap();
+        original.borrow()[0]
+            .as_array()
+            .unwrap()
+            .borrow_mut()
+            .clear();
+        original.borrow_mut().reverse();
+        items.borrow()[0].dot_insert("o.k", json!(8).into());
+        assert_eq!(
+            out.row(0).to_value(),
+            json!({
+                "original":[[],[1]],
+                "out":[{"o":{"k":2,"l":[],"optional":null}},{"o":{"l":[1],"k":3}}]
+            })
+        );
+        assert_eq!(
+            out.row(1).to_value()["out"],
+            json!([{"o":{"k":4,"l":[1],"optional":null}}])
+        );
+        let log = inspect::columns();
+        assert_eq!(work(&log, "structural row slots bound"), 4, "{log:?}");
+        assert_eq!(work(&log, "item presence pattern bound"), 8, "{log:?}");
+        assert_eq!(shared.to_value(), json!([1]));
+        assert_eq!(other.to_value(), json!([1]));
     }
 
     #[test]

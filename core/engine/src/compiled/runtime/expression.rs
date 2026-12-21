@@ -7,6 +7,7 @@ use ahash::HashMap;
 use zen_expression::lane::{
     Binding, FetchProjection, Op as Lane, PackedAccess, PackedRead, Program as Code,
 };
+use zen_types::path::DotPath;
 
 mod shape;
 pub(super) use shape::Signature;
@@ -148,6 +149,32 @@ pub(super) struct Packed {
     pub mixed: Option<crate::compiled::leaf::MixedPlan>,
 }
 
+impl Packed {
+    fn item_fields(&self) -> Option<&[Key]> {
+        (self.read.access() == PackedAccess::Fields && !self.read.item_keys())
+            .then(|| self.read.fields())
+    }
+
+    // Lane proves the receiver has no other consumer, even under a
+    // different mask. Length reads can coexist with one point projection.
+    fn indexed_projection(&self, fetch: Option<u32>, unnamed: usize) -> bool {
+        let [path] = self.read.paths() else {
+            return false;
+        };
+        // A sealed Fetch chain has one local Field site per key. Indexed
+        // embeds the keys in the named read. Neither covers other row reads.
+        let locals = if fetch == Some(path.site) {
+            path.keys.len()
+        } else {
+            0
+        };
+        unnamed == locals
+            && !path.element
+            && self.item_fields().is_some()
+            && path.keys.iter().all(|key| DotPath::plain(key))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RootRead {
     None,
@@ -264,7 +291,7 @@ pub(crate) struct Expression {
     unnamed: bool,
     empty_path: bool,
     scalar: bool,
-    indexed: bool,
+    distinct_inputs: bool,
     projected: bool,
     reference: ReferenceRead,
 }
@@ -297,7 +324,7 @@ impl From<LaneProgram> for Expression {
         } else {
             RootRead::None
         };
-        let mut unnamed = false;
+        let mut unnamed_sites = 0;
         // A linked prior result has no external read site. A table
         // reference can still supply the chain's initial dollar object.
         let mut reference = if p.record_roots()
@@ -319,7 +346,7 @@ impl From<LaneProgram> for Expression {
         let chain = root == RootRead::None && p.column_chain();
         for (at, key) in p.read_sites().enumerate() {
             let Some(key) = key else {
-                unnamed = true;
+                unnamed_sites += 1;
                 sites.push(Binding::Row);
                 continue;
             };
@@ -374,15 +401,6 @@ impl From<LaneProgram> for Expression {
             columns[index].loaded |= usage.loads.get(at) == Some(&true);
             sites.push(Binding::Column(index));
         }
-        let indexed = scope == Scope::Columns
-            && root != RootRead::Scope
-            && columns.len() == 1
-            && usage.indexed;
-        let projected = indexed
-            || (scope == Scope::Columns
-                && root != RootRead::Scope
-                && !columns.is_empty()
-                && columns.iter().all(|c| c.items == Items::Projected));
         let mut returns: Vec<_> = columns
             .iter()
             .enumerate()
@@ -417,6 +435,17 @@ impl From<LaneProgram> for Expression {
         } else {
             Box::default()
         };
+        let projected = scope == Scope::Columns
+            && root != RootRead::Scope
+            && !columns.is_empty()
+            && if usage.items {
+                columns.iter().all(|c| c.items == Items::Projected)
+            } else {
+                !chain
+                    && !empty_path
+                    && matches!(&*packed, [Some(plan)]
+                        if plan.indexed_projection(usage.fetch, unnamed_sites))
+            };
         let mut packed_sites = None;
         for (slot, input) in columns.iter_mut().enumerate() {
             let plan = packed.get(slot).and_then(Option::as_ref);
@@ -430,6 +459,7 @@ impl From<LaneProgram> for Expression {
         // A field on a closure element has no standalone environment key.
         // Lane's element paths tie it to its named list, even alongside
         // ordinary scalar reads. Keep any unresolved receiver opaque.
+        let mut unnamed = unnamed_sites != 0;
         if unnamed && scope == Scope::Columns {
             if let Some(bindings) = &packed_sites {
                 unnamed = bindings.contains(&Binding::Row);
@@ -467,16 +497,16 @@ impl From<LaneProgram> for Expression {
             hints: shape::Plan::link(&p.keys, &indices).with_mixed(&packed),
             packed,
         });
-        Self {
+        let mut linked = Self {
             time,
             scope,
+            distinct_inputs: false,
             chain,
             check_receiver: p.sites != 0 && !p.shared_writes && !p.writes_env,
             root,
             unnamed,
             empty_path,
             scalar,
-            indexed,
             projected,
             reference: if scope != Scope::Columns || root == RootRead::Scope || empty_path {
                 ReferenceRead::Scope
@@ -485,7 +515,9 @@ impl From<LaneProgram> for Expression {
             },
             operands,
             lane,
-        }
+        };
+        linked.distinct_inputs = linked.indexable() && linked.repeatable() && !linked.unnamed;
+        linked
     }
 }
 
@@ -798,8 +830,7 @@ impl Expression {
         if self.length_only(column) {
             return Some(&[]);
         }
-        let read = &self.packed(column)?.read;
-        (read.access() == PackedAccess::Fields && !read.item_keys()).then(|| read.fields())
+        self.packed(column)?.item_fields()
     }
 
     // Check once on a kind-cache miss. Identical names alone do not
@@ -849,6 +880,12 @@ impl Expression {
         })
     }
 
+    // Only external columns participate in the key. Unnamed row reads
+    // would require reconstructing and comparing the entire scope.
+    pub(super) fn distinct_inputs(&self) -> bool {
+        self.distinct_inputs
+    }
+
     pub(super) fn scalar(&self) -> bool {
         self.scalar
     }
@@ -879,7 +916,7 @@ impl Expression {
         &self,
         destination_aliases: bool,
     ) -> impl Iterator<Item = (&str, bool)> {
-        let expose = self.shared() || !self.scalar && (destination_aliases || !self.indexed);
+        let expose = self.shared() || !self.scalar && (destination_aliases || !self.projected);
         self.operands.columns.iter().map(move |input| {
             (
                 input.key.as_ref(),
@@ -893,7 +930,7 @@ impl Expression {
 struct Usage {
     loads: Vec<bool>,
     records: Vec<RecordUse>,
-    indexed: bool,
+    fetch: Option<u32>,
     subscript: bool,
     items: bool,
 }
@@ -914,14 +951,10 @@ impl Usage {
             }
             usage.records[site as usize] = RecordUse::Return(out);
         });
-        let mut indexed = false;
-        let mut eligible = true;
-        let mut reads = 0;
-        // Closure bodies share their parent's site numbers. Lane has
-        // already classified their length reads in the sealed program.
-        let mut pending: smallvec::SmallVec<[(&Code, bool); 4]> = smallvec::smallvec![(p, true)];
-        while let Some((body, outer)) = pending.pop() {
-            for (i, step) in body.steps.iter().enumerate() {
+        // Closure bodies share their parent's site numbers.
+        let mut pending: smallvec::SmallVec<[&Code; 4]> = smallvec::smallvec![p];
+        while let Some(body) = pending.pop() {
+            for step in &body.steps {
                 if let Some(site) = body.record_site(&step.op) {
                     if usage.records.is_empty() {
                         usage.records.resize(p.site_keys.len(), RecordUse::Value);
@@ -938,6 +971,9 @@ impl Usage {
                     ..
                 } = &step.op
                 {
+                    if matches!(projection, Some(FetchProjection::Field(_))) {
+                        usage.fetch = Some(*site);
+                    }
                     if !matches!(projection, Some(FetchProjection::NullTest)) {
                         if let Some(slot) = usage.records.get_mut(*site as usize) {
                             if *slot == RecordUse::View {
@@ -958,31 +994,13 @@ impl Usage {
                     Lane::IndexSource { .. } | Lane::Indexed { .. } => usage.subscript = true,
                     Lane::Closure(c) => {
                         usage.items = true;
-                        pending.push((&c.body, false));
+                        pending.push(&c.body);
                     }
                     Lane::Fold(_) => usage.items = true,
-                    Lane::LoadCall(call) if outer && p.length_site(call.site as usize) => {
-                        reads += 1
-                    }
-                    // A single Fetch followed by a field load can expose
-                    // the result, never its containing item.
-                    Lane::Fetch {
-                        dst,
-                        source: Some(site),
-                        ..
-                    } if outer => {
-                        eligible &= !indexed
-                            && p.site_keys.get(*site as usize).is_some_and(Option::is_some)
-                            && matches!(p.steps.get(i + 1).map(|s| &s.op),
-                                Some(Lane::Field { src, .. }) if src == dst);
-                        indexed = true;
-                        reads += 2;
-                    }
                     _ => {}
                 }
             }
         }
-        usage.indexed = eligible && indexed && reads == p.site_keys.len();
         usage
     }
 }
@@ -991,6 +1009,29 @@ impl Usage {
 mod tests {
     use super::*;
     use zen_expression::lane::Binding::{Column, Row};
+
+    #[test]
+    fn indexed_projection_requires_one_field_path_and_no_receiver_use() {
+        let expr = |source| Expression::from(LaneProgram::standard(source).unwrap());
+        for source in ["xs[0].v ?? 0", "xs[len(xs) - 1].v"] {
+            let read = expr(source);
+            assert!(read.projected_items(), "{source}");
+            assert_eq!(read.exposures(false).next(), Some(("xs", false)));
+            assert_eq!(read.exposures(true).next(), Some(("xs", true)));
+        }
+        for source in [
+            "xs[0]",
+            "xs[0].v ?? xs",
+            "xs[0].v ?? xs[1]",
+            "xs[0].v ?? xs[1].v",
+            "xs[0].v ?? $root",
+            "xs[0].v ?? $root['literal.key']",
+            "xs[0]['literal.key']",
+            "xs[which].v",
+        ] {
+            assert!(!expr(source).projected_items(), "{source}");
+        }
+    }
 
     #[test]
     fn local_field_reads_preserve_projection_without_proving_receiver_identity() {

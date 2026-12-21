@@ -1847,7 +1847,7 @@ fn cached_reference_slots_that_stop_lending_columns_are_not_absent() {
         plan.references.bind(raw, data).unwrap()
     });
     assert!(binding
-        .select(&plan.references, &data, &mut [true])
+        .select(&plan.references, &data, &mut [true], Default::default())
         .is_some());
     for name in ["product", "cart.primary", "cart.picks"] {
         let mut current = data.clone();
@@ -1856,7 +1856,7 @@ fn cached_reference_slots_that_stop_lending_columns_are_not_absent() {
         *current.fields.leaf_mut(slot) = Leaf::Any(vec![value].into());
         assert!(
             binding
-                .select(&plan.references, &current, &mut [true])
+                .select(&plan.references, &current, &mut [true], Default::default())
                 .is_none(),
             "{name}"
         );
@@ -2652,6 +2652,93 @@ fn check_back_edge(row: &Variable, array: bool, count: usize) -> Variable {
         assert_eq!(picked.dot("primary").unwrap().as_str(), Some("a"));
     }
     product
+}
+
+#[test]
+fn flat_pool_proofs_follow_current_contents_and_leave_undeclared_aliases_visible() {
+    let artifact = back_edge_table(true);
+    let plan = PolicyPlan::compile(&artifact, vec!["probe.result".into()].into());
+    let context = EvaluationContext::default();
+    let ids = Variable::from(json!(["a"]));
+    let links = [ids.clone()];
+    let item = Variable::from(json!({"id":"a", "extra":1}));
+    let products = [Variable::from_array(vec![item.clone()])];
+    let picks = Column::new(Values::Any(&links));
+    let extra: Vec<_> = (0..63).map(|i| format!("extra{i}")).collect();
+    // The same item, column and plan are reused even when an undeclared
+    // member starts or stops reaching the ID list.
+    for (trace, reversed) in [(false, false), (true, true)] {
+        for (saved, masked, alias, handles) in [
+            (Variable::Null, false, false, 1),
+            (ids.clone(), false, true, 3),
+            (Variable::from_array(Vec::new()), false, false, 3),
+            (Variable::Null, true, false, 2),
+            (Variable::Null, false, false, 1),
+        ] {
+            item.dot_insert("saved", saved);
+            let pool = if masked {
+                Column::with_validity(Values::Any(&products), &[1], 0)
+            } else {
+                Column::new(Values::Any(&products))
+            };
+            let base = Columns::new(1).column(
+                "probe.use",
+                Column::new(Values::Bool {
+                    bits: &[1],
+                    offset: 0,
+                }),
+            );
+            let columns = if reversed {
+                let mut fields = base.column("cart.picks", picks);
+                for name in &extra {
+                    fields = fields.column(name, Column::new(Values::I64(&[9])));
+                }
+                fields.column("product", pool)
+            } else {
+                base.column("product", pool).column("cart.picks", picks)
+            };
+            inspect::record_columns();
+            let (out, traces) =
+                plan.evaluate_columns(&artifact, &"main".into(), &columns, &context, trace);
+            let log = inspect::columns();
+            let work = |name| count_reference_work(&log, name);
+            assert_eq!(work("reference ID handles visited"), handles, "{log:?}");
+            assert_eq!(work("reference shared ID lists"), usize::from(alias));
+            assert_eq!(work("policy rows inspected"), usize::from(alias));
+            assert!(out.errors[0].is_none(), "{:?}", out.errors);
+            assert_eq!(traces.first().is_some_and(Option::is_some), trace);
+            let row = out.row(0);
+            if alias {
+                check_back_edge(&row, true, 1);
+            } else {
+                assert_eq!(row.to_value()["cart"]["picks"][0]["id"], "a");
+            }
+            assert_eq!(ids.to_value(), json!(["a"]));
+        }
+    }
+
+    // A rejected cell cannot establish a proof for the rest of the slice.
+    let pools = [products[0].clone(), Variable::Bool(true)];
+    let links = [ids.clone(), ids];
+    let columns = Columns::new(2)
+        .column("product", Column::new(Values::Any(&pools)))
+        .column("cart.picks", Column::new(Values::Any(&links)))
+        .column(
+            "probe.use",
+            Column::new(Values::Bool {
+                bits: &[3],
+                offset: 0,
+            }),
+        );
+    inspect::record_columns();
+    let (out, _) = plan.evaluate_columns(&artifact, &"main".into(), &columns, &context, false);
+    let log = inspect::columns();
+    assert_eq!(
+        count_reference_work(&log, "reference ID handles visited"),
+        2
+    );
+    assert!(out.errors[0].is_none());
+    assert!(out.errors[1].is_some());
 }
 
 #[test]

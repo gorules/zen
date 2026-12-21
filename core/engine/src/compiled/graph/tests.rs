@@ -4464,8 +4464,8 @@ async fn a_fused_prefix_survives_a_middle_fault_and_only_the_requested_row_is_re
     assert!(out.trace_json(values.len()).is_none());
     assert!(inspect::columns().is_empty());
     // The failed row renders the base and its one committed patch. The
-    // survivor inherits the last register version through the output pick.
-    for (row, expected) in [(0, 2), (64, 1)] {
+    // survivor inherits the last register version and reuses its scalar request.
+    for (row, expected) in [(0, 2), (64, 0)] {
         inspect::record_columns();
         let compact: Value = serde_json::from_str(&out.trace_json(row).unwrap()).unwrap();
         let rendered = inspect::columns();
@@ -4475,6 +4475,11 @@ async fn a_fused_prefix_survives_a_middle_fault_and_only_the_requested_row_is_re
                 .filter(|e| matches!(e, Trace("trace materialized row", 1)))
                 .count(),
             expected,
+            "{rendered:?}"
+        );
+        assert_eq!(
+            rendered.contains(&Domain("trace scalar request rows reused", 1)),
+            row == 64,
             "{rendered:?}"
         );
         assert!(!rendered.iter().any(|e| matches!(e, Issue { .. })));
@@ -6928,6 +6933,70 @@ async fn mapped_named_versions_keep_table_outputs_distinct_from_the_inherited_en
 }
 
 #[tokio::test]
+async fn mapped_writes_to_an_ancestor_see_the_previous_item_in_the_same_request() {
+    let loader = Arc::new(MemoryLoader::default());
+    let before = writer(
+        "before",
+        "previous",
+        "$nodes.input.$nodes.input.box.amount",
+        true,
+    );
+    let edit = json!({"id":"edit","name":"edit","type":"expressionNode","content":{
+        "expressions":[
+            {"id":"n","key":"n","value":"b = $nodes.input.$nodes.input.box; b.amount = b.amount + 1; b.amount"},
+            {"id":"p","key":"prev","value":"previous"}
+        ]
+    }});
+    loader.add("edit", DecisionContent::Graph(chain(vec![before, edit])));
+    let call = json!({"id":"call","name":"call","type":"decisionNode","content":{
+        "key":"edit","inputField":"items","outputPath":"answer","executionMode":"loop","passThrough":true
+    }});
+    let graph = Decision::from(chain(vec![call]))
+        .with_loader(loader)
+        .compiled_engine();
+    let shared: Variable = json!({"amount":0}).into();
+    let boxes = [shared.clone(), shared.clone(), shared.clone()];
+    let lists: [Variable; 3] = [
+        json!([{"x":1},{"x":2},{"x":3}]).into(),
+        json!([]).into(),
+        json!([{"x":4},{"x":5}]).into(),
+    ];
+    let columns = Columns::new(3)
+        .column("box", Column::new(Values::Any(&boxes)))
+        .column("items", Column::new(Values::Any(&lists)));
+    let rows: Vec<_> = (0..3).map(|i| columns.row(i).deep_clone()).collect();
+    let reference: Vec<_> = rows.iter().map(Variable::deep_clone).collect();
+    let expected = graph
+        .interpreted()
+        .evaluate_batch(&reference, Default::default())
+        .await;
+    for trace in [false, true] {
+        let opts = EvaluationOptions {
+            trace,
+            ..Default::default()
+        };
+        let result = graph.evaluate_columns(&columns, opts).await;
+        let batch = graph.evaluate_batch(&rows, opts).await;
+        for (row, count) in [3, 0, 2].into_iter().enumerate() {
+            let want = expected[row].as_ref().unwrap().result.to_value();
+            assert_eq!(want["box"]["amount"], count);
+            for i in 0..count {
+                assert_eq!(want["answer"][i]["prev"], i);
+                assert_eq!(want["answer"][i]["n"], i + 1);
+            }
+            assert_eq!(result.row(row).to_value(), want);
+            assert_eq!(batch[row].as_ref().unwrap().result.to_value(), want);
+            let single = graph
+                .evaluate_with_opts(rows[row].deep_clone(), opts)
+                .await
+                .unwrap();
+            assert_eq!(single.result.to_value(), want);
+        }
+        assert_eq!(shared.to_value(), json!({"amount":0}));
+    }
+}
+
+#[tokio::test]
 async fn writing_through_history_updates_the_row_but_not_an_earlier_result_or_another_row() {
     for layout in ["root", "projected", "mapped"] {
         let body = chain(vec![
@@ -7000,7 +7069,11 @@ async fn writing_through_history_updates_the_row_but_not_an_earlier_result_or_an
                 assert_eq!(answer["old"]["amount"], -1, "{layout} {want}");
                 assert_eq!(answer["seen"], amount, "{layout} {want}");
                 assert_eq!(out.row(i).to_value(), want, "{layout} columns {trace}");
-                assert_eq!(batch[i].as_ref().unwrap().result.to_value(), want, "{layout}");
+                assert_eq!(
+                    batch[i].as_ref().unwrap().result.to_value(),
+                    want,
+                    "{layout}"
+                );
                 let one = compiled
                     .evaluate_with_opts(rows[i].deep_clone(), opts)
                     .await

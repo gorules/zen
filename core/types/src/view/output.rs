@@ -494,19 +494,17 @@ impl<'a> Storage<'a> {
         slot: Slot,
         rows: &[usize],
         mut get: impl FnMut(&Self, usize) -> ValueRef<'a>,
-    ) -> usize {
+    ) {
         let mut out = self.buffer();
         out.collect_typed(rows.len(), |i| get(self, rows[i]));
         self.commit(slot, rows, out)
     }
-    pub fn commit(&mut self, slot: Slot, rows: &[usize], out: Output<'a>) -> usize {
+    pub fn commit(&mut self, slot: Slot, rows: &[usize], out: Output<'a>) {
         if rows.len() == self.rows && rows.iter().copied().eq(0..self.rows) {
-            self.set(slot, out);
-            0
+            self.set(slot, out)
         } else {
-            let visits = self.publish_selected(slot, rows, &out);
-            self.recycle(out);
-            visits
+            self.publish_selected(slot, rows, &out);
+            self.recycle(out)
         }
     }
     pub fn set(&mut self, slot: Slot, out: Output<'a>) {
@@ -614,16 +612,14 @@ impl<'a> Storage<'a> {
             .map(View::column)
     }
 
-    /// Copy only selected cells on subsequent updates. Return the number of
-    /// cells initialized or written, including first-use mask initialization.
-    pub fn publish_selected(&mut self, slot: Slot, rows: &[usize], out: &Output<'a>) -> usize {
+    /// Copy only selected cells on subsequent updates.
+    pub fn publish_selected(&mut self, slot: Slot, rows: &[usize], out: &Output<'a>) {
         assert_eq!(rows.len(), out.len());
         if rows.is_empty() {
-            return 0;
+            return;
         }
         self.invalidate(slot, Some(rows));
         let index = slot.index();
-        let mut visits = 0;
         let mut initialized = 0;
         if !matches!(self.bindings[index], Binding::Calculated(_)) {
             // Seed the typed buffer from the increasing prefix of the
@@ -638,7 +634,6 @@ impl<'a> Storage<'a> {
                     self.base(slot, r)
                 }
             });
-            visits += self.rows;
             self.bindings[index] = Binding::Calculated(initial);
             self.patch(slot);
         }
@@ -655,7 +650,6 @@ impl<'a> Storage<'a> {
             if !self.active[index].is_empty() {
                 self.active[index][r] = true
             }
-            visits += 1;
         }
         if self.patched[index] {
             for s in self.layout.descendants(slot) {
@@ -665,18 +659,15 @@ impl<'a> Storage<'a> {
                 }
                 let mask = &mut self.active[child];
                 if mask.is_empty() {
-                    mask.resize(self.rows, true);
-                    visits += self.rows
+                    mask.resize(self.rows, true)
                 }
                 for &r in rows {
                     if r < self.rows {
-                        mask[r] = false;
-                        visits += 1
+                        mask[r] = false
                     }
                 }
             }
         }
-        visits
     }
 
     /// Store a nested domain once. More than one version may project its
@@ -1015,7 +1006,7 @@ impl<'a> Storage<'a> {
     }
     /// Null removes an existing field in a merge. Missing leaves it alone.
     /// Reuse a complete immutable version when no recursive merge is needed.
-    pub fn merge_field(&mut self, target: Slot, prior: Slot, value: Slot, rows: &[usize]) -> usize {
+    pub fn merge_field(&mut self, target: Slot, prior: Slot, value: Slot, rows: &[usize]) {
         if rows.len() == self.rows
             && rows.iter().copied().eq(0..self.rows)
             && value.index() < target.index()
@@ -1025,8 +1016,7 @@ impl<'a> Storage<'a> {
                     !v.is_null() && (!v.is_record() || !self.observe(prior, r).is_record())
                 }))
         {
-            self.forward(target, value);
-            return 0;
+            return self.forward(target, value);
         }
         self.write(target, rows, |data, r| match data.at(value, r) {
             ValueRef::Missing => data.at(prior, r),

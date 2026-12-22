@@ -92,8 +92,4 @@ impl<'a> Session<'a> {
             value
         }
     }
-    pub fn materialize_into(&self, out: &mut Output<'a>) {
-        out.values()
-            .extend((0..self.len()).map(|row| self.result(row).map(Into::into).unwrap_or_default()))
-    }
 }

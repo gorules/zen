@@ -48,9 +48,6 @@ pub(super) struct Frame<'a> {
     visited: Vec<Vec<bool>>,
 
     failed: usize,
-    domain: usize,
-    versions: Vec<usize>,
-    clock: usize,
 }
 
 impl<'a> Session<'a> {
@@ -166,9 +163,6 @@ impl<'a> Frame<'a> {
             indices: vec![],
             visited: vec![],
             failed: 0,
-            domain: 0,
-            versions: vec![],
-            clock: 0,
         }
     }
     fn reset(&mut self, n: usize, trace: bool, policy: bool) {
@@ -186,38 +180,16 @@ impl<'a> Frame<'a> {
     }
     fn instrument(&mut self, cx: &mut Context) {
         self.vm.enable_diagnostics(cx.metrics.is_some());
-        self.versions.clear();
-        if let Some(d) = &mut cx.metrics {
-            self.versions.resize(self.data.layout().len(), 0);
-            self.domain = d.domains;
-            d.domains += 1;
-            self.clock = 0;
-        }
     }
     fn changed(&mut self, slot: Slot) {
         for members in &mut self.members {
             members.invalidate(self.data.layout(), slot);
         }
-        if self.versions.is_empty() {
-            return;
-        }
-        self.clock += 1;
-        let layout = self.data.layout();
-        for s in std::iter::once(slot)
-            .chain(layout.ancestors(slot))
-            .chain(layout.descendants(slot))
-        {
-            self.versions[s.index()] = self.clock
-        }
     }
-    fn take_child(&mut self, cx: &mut Context) -> Box<Self> {
-        match self.children.pop() {
-            Some(child) => {
-                cx.observe(|d| d.reused_frames += 1);
-                child
-            }
-            None => Box::new(Self::new(self.data.layout())),
-        }
+    fn take_child(&mut self) -> Box<Self> {
+        self.children
+            .pop()
+            .unwrap_or_else(|| Box::new(Self::new(self.data.layout())))
     }
     fn start_child(&mut self, n: usize, cx: &mut Context) {
         self.reset(n, cx.options.trace, false);
@@ -236,21 +208,18 @@ impl<'a> Frame<'a> {
         self.changed(target);
         self.data.set(target, out)
     }
-    fn scatter(&mut self, slot: Slot, rows: &[usize], out: Output<'a>, cx: &mut Context) {
+    fn scatter(&mut self, slot: Slot, rows: &[usize], out: Output<'a>) {
         self.changed(slot);
-        let visits = self.data.commit(slot, rows, out);
-        cx.observe(|d| d.copied += visits);
+        self.data.commit(slot, rows, out)
     }
     fn write(
         &mut self,
         target: Slot,
         rows: &[usize],
-        cx: &mut Context,
         get: impl FnMut(&Storage<'a>, usize) -> Cell<'a>,
     ) {
         self.changed(target);
-        let visits = self.data.write(target, rows, get);
-        cx.observe(|d| d.copied += visits);
+        self.data.write(target, rows, get)
     }
 }
 

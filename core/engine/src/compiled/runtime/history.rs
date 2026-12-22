@@ -5,22 +5,6 @@ use super::*;
 use lane::Projection;
 use std::cell::{Cell as Counter, RefCell};
 
-#[derive(Default)]
-pub(super) struct Counts {
-    whole: Counter<usize>,
-    fields: Counter<usize>,
-    keys: Counter<usize>,
-}
-impl Counts {
-    pub fn report(&self, cx: &mut Context) {
-        cx.observe(|d| {
-            d.histories += self.whole.get();
-            d.history_fields += self.fields.get();
-            d.history_keys += self.keys.get();
-        })
-    }
-}
-
 pub(super) trait History {
     fn read(
         &self,
@@ -28,7 +12,7 @@ pub(super) trait History {
         row: usize,
         path: &[Step],
         request: Projection,
-        counts: &Counts,
+        whole: &Counter<usize>,
     ) -> Option<Variable>;
 }
 
@@ -46,16 +30,16 @@ impl History for Rows<'_, '_> {
         row: usize,
         path: &[Step],
         request: Projection,
-        counts: &Counts,
+        whole: &Counter<usize>,
     ) -> Option<Variable> {
         let parent = self.rows[row];
         if !path.is_empty() || !matches!(request, Projection::Value) {
-            return self.view.read(self.data, parent, path, request, counts);
+            return self.view.read(self.data, parent, path, request, whole);
         }
         if let Some((_, v)) = self.last.borrow().as_ref().filter(|(r, _)| *r == parent) {
             return Some(v.clone());
         }
-        let value = self.view.read(self.data, parent, path, request, counts)?;
+        let value = self.view.read(self.data, parent, path, request, whole)?;
         self.last.replace(Some((parent, value.clone())));
         Some(value)
     }
@@ -88,7 +72,7 @@ impl Published<'_> {
         row: usize,
         node: &Node,
         path: &[Step],
-        counts: &Counts,
+        whole: &Counter<usize>,
     ) -> Variable {
         // Project a linked field before asking Storage for a patched parent.
         if !path.is_empty() && !matches!(&path[0], Step::Field(k) if k.as_str()=="$nodes") {
@@ -108,7 +92,7 @@ impl Published<'_> {
                 let v = value.materialize().depth_clone(1);
                 if v.is_object() {
                     let nodes = parent
-                        .read(data, row, &[], Projection::Value, counts)
+                        .read(data, row, &[], Projection::Value, whole)
                         .expect("parent history");
                     v.dot_insert("$nodes", nodes);
                 }
@@ -116,7 +100,7 @@ impl Published<'_> {
             }
             if matches!(&path[0],Step::Field(k) if k.as_str()=="$nodes") && value.is_record() {
                 return parent
-                    .read(data, row, &path[1..], Projection::Value, counts)
+                    .read(data, row, &path[1..], Projection::Value, whole)
                     .expect("parent path");
             }
         }
@@ -133,13 +117,12 @@ impl History for Published<'_> {
         row: usize,
         path: &[Step],
         request: Projection,
-        counts: &Counts,
+        whole: &Counter<usize>,
     ) -> Option<Variable> {
         let (name, rest) = match (path, request) {
             ([], Projection::Field(k)) => (k, &[][..]),
             ([Step::Field(k), rest @ ..], Projection::Value) => (k.as_str(), rest),
             ([], Projection::Keys) => {
-                counts.keys.set(counts.keys.get() + 1);
                 let mut keys = Vec::new();
                 for node in self.visible(row) {
                     let k = node.model.name.as_ref();
@@ -150,14 +133,14 @@ impl History for Published<'_> {
                 return Some(Variable::from_array(keys));
             }
             ([], Projection::Value) => {
-                counts.whole.set(counts.whole.get() + 1);
+                whole.set(whole.get() + 1);
                 let history = Variable::empty_object();
                 let object = history.as_object().expect("object");
                 let mut map = object.borrow_mut();
                 for n in self.visible(row) {
                     map.insert(
                         n.model.name.as_ref().into(),
-                        self.value(data, row, n, &[], counts),
+                        self.value(data, row, n, &[], whole),
                     );
                 }
                 drop(map);
@@ -166,12 +149,11 @@ impl History for Published<'_> {
             (_, Projection::Value) => return Some(Variable::Null),
             _ => return None,
         };
-        counts.fields.set(counts.fields.get() + 1);
         Some(
             self.visible(row)
                 .rev()
                 .find(|n| n.model.name.as_ref() == name)
-                .map_or(Variable::Null, |n| self.value(data, row, n, rest, counts)),
+                .map_or(Variable::Null, |n| self.value(data, row, n, rest, whole)),
         )
     }
 }
@@ -180,7 +162,7 @@ pub(super) struct Records<'s, 'a> {
     pub bindings: &'s Bindings,
     pub data: &'s Storage<'a>,
     pub history: Option<&'s dyn History>,
-    pub counts: &'s Counts,
+    pub whole: &'s Counter<usize>,
 }
 impl lane::Records for Records<'_, '_> {
     fn is_record(&self, slot: Slot, row: usize) -> bool {
@@ -203,7 +185,7 @@ impl lane::Records for Records<'_, '_> {
             let (_, path) = self.bindings.history.iter().find(|(s, _)| *s == slot)?;
             return self
                 .history?
-                .read(self.data, row, path, request, self.counts);
+                .read(self.data, row, path, request, self.whole);
         }
         let base = self.data.observe(self.bindings.root?, row);
         if !base.is_record() {
@@ -217,7 +199,7 @@ impl lane::Records for Records<'_, '_> {
         };
         let nodes = || {
             self.history?
-                .read(self.data, row, &[], Projection::Value, self.counts)
+                .read(self.data, row, &[], Projection::Value, self.whole)
         };
         if let Projection::Field(k) = request {
             return match k {

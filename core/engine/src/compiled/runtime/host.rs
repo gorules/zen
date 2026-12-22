@@ -22,12 +22,11 @@ impl<'a> Frame<'a> {
         let exceptions = if let Some(plan) = &node.validation {
             let input = matches!(node.model.kind, Kind::InputNode { .. });
             let fallback = plan.exceptions(&self.data, node.input, input, rows);
-            cx.observe(|d| d.validated += rows.len() - fallback.len());
             if input && fallback.len() != rows.len() {
                 if let Some(c) = self.data.input(node.input) {
                     self.data.bind(node.value, c)
                 } else {
-                    self.write(node.value, rows, cx, |data, r| data.at(node.input, r))
+                    self.write(node.value, rows, |data, r| data.at(node.input, r))
                 }
             }
             Some(fallback)
@@ -47,35 +46,28 @@ impl<'a> Frame<'a> {
             let input = self.data.at(arg, r).materialize();
             let nodes = if let Some(history) = cx.history.filter(|_| node.needs_history && !schema)
             {
-                let counts = history::Counts::default();
-                let value = history.read(&self.data, r, &[], lane::Projection::Value, &counts);
-                counts.report(cx);
+                let whole = Default::default();
+                let value = history.read(&self.data, r, &[], lane::Projection::Value, &whole);
+                cx.observe(|d| d.histories += whole.get());
                 value
             } else {
                 None
             };
             let extensions = cx.request.clone().unwrap_or_else(|| cx.fresh());
-            if let Some(d) = &mut cx.metrics {
-                d.hosts += 1;
+            cx.observe(|d| {
                 if schema {
                     d.validation_fallbacks += 1;
                     d.records += 1
                 }
-                if matches!(
-                    &node.model.kind,
-                    Kind::FunctionNode {
-                        content: crate::model::FunctionNodeContent::Version2(_)
-                    }
-                ) {
-                    if !extensions.function_runtime.initialized() {
-                        d.runtimes += 1;
-                        d.contexts += 1
-                    }
-                    d.modules += 1;
-                    d.isolated_rows += 1;
-                    d.handlers += 1;
-                }
-            }
+                d.runtimes += usize::from(
+                    matches!(
+                        &node.model.kind,
+                        Kind::FunctionNode {
+                            content: crate::model::FunctionNodeContent::Version2(_)
+                        }
+                    ) && !extensions.function_runtime.initialized(),
+                )
+            });
             let ctx = NodeContextBase {
                 id: node.model.id.clone(),
                 name: node.model.name.clone(),
@@ -142,7 +134,7 @@ impl<'a> Frame<'a> {
         if node.input == node.value {
             self.data.recycle(out)
         } else {
-            self.scatter(node.value, rows, out, cx)
+            self.scatter(node.value, rows, out)
         }
     }
 }

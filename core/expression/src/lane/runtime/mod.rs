@@ -88,19 +88,7 @@ pub enum ExecutionPath {
 #[derive(Clone, Copy, Default, Debug)]
 pub struct RunStats {
     pub path: ExecutionPath,
-    pub unary: bool,
-    pub numeric: usize,
-    pub predicates: usize,
-    pub dictionary_tests: usize,
-    pub conditional_rows: usize,
     pub scalar_cells: usize,
-    pub local_writes: usize,
-    pub linked_reductions: usize,
-    pub linked_iterations: usize,
-    pub list_outputs: usize,
-    pub projected_items: usize,
-    pub gathered_items: usize,
-    pub borrowed_aggregates: usize,
 }
 #[derive(Default)]
 struct Arm<'a> {
@@ -159,7 +147,6 @@ impl<'a> Runner<'a> {
         if let Some(stats) = &mut self.stats {
             *stats = RunStats {
                 path: ExecutionPath::Single,
-                unary: b.program.is_unary(),
                 ..Default::default()
             }
         }
@@ -202,7 +189,6 @@ impl<'a> Runner<'a> {
         if let Some(stats) = &mut self.stats {
             *stats = RunStats {
                 path,
-                unary: b.program.is_unary(),
                 ..Default::default()
             }
         }

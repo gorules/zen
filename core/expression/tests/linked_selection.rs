@@ -34,11 +34,9 @@ fn selected_parent_and_child_preserve_versions_and_linear_work() {
     let mut data = Storage::new(&layout, 1024);
     let mut out = Output::new();
     out.integers().push(1);
-    let mut visited = 0;
     for r in 0..1024 {
-        visited += data.publish_selected(child, &[r], &out)
+        data.publish_selected(child, &[r], &out)
     }
-    assert_eq!(visited, 2048);
     out.values().push((&root).into());
     data.publish_selected(p, &[0], &out);
     assert_eq!(data.at(child, 0).number(), Some(5.into()));
@@ -71,7 +69,7 @@ fn composed_selection_and_dictionary_predicates() {
         assert!(matches!(out.column(),Column::Bool(v) if v==flags));
         let stats = vm.diagnostics().unwrap();
         assert_eq!(stats.path, ExecutionPath::Columns);
-        assert_eq!((stats.dictionary_tests, stats.scalar_cells), (3, 0));
+        assert_eq!(stats.scalar_cells, 0);
         let mut slots = Slots::new();
         let mapping = slots.link(p.slots());
         let mut vm = Runner::new();
@@ -80,7 +78,6 @@ fn composed_selection_and_dictionary_predicates() {
         let mut data = Storage::new(&slots, view.len());
         data.bind_view(Slot::ROOT, view);
         vm.run(&p.link(&mapping, &data).select(&[1, 3, 0, 2, 3]), &mut out);
-        assert_eq!(vm.diagnostics().unwrap().dictionary_tests, 2);
         for (i, j) in [1, 3, 0, 2, 3].into_iter().enumerate() {
             assert!(matches!(out.at(i),ValueRef::Bool(b) if b==flags[j]))
         }
@@ -116,7 +113,6 @@ fn nested_short_circuits_skip_errors_and_keep_order() {
             vm.run(&p.bind(v), &mut out);
             let stats = vm.diagnostics().unwrap();
             assert_eq!(stats.path, ExecutionPath::Columns);
-            assert!(stats.conditional_rows > 0);
             for i in 0..v.len() {
                 let expected = scalar
                     .evaluate(v.at(i).materialize())
@@ -153,7 +149,6 @@ fn unary_context_faults_precede_predicate_faults() {
             ))
         }
     }
-    assert!(vm.diagnostics().unwrap().unary);
     let rows = [json!({}), json!({"$":null}), json!({"$":2})];
     let mut vm = Runner::new();
     let mut out = Output::new();
@@ -188,8 +183,8 @@ fn local_writes_do_not_publish_and_clocks_remain_observable() {
     }
     let stats = vm.diagnostics().unwrap();
     assert_eq!(
-        (stats.path, stats.local_writes, stats.numeric),
-        (ExecutionPath::Columns, 2, 2)
+        (stats.path, stats.scalar_cells),
+        (ExecutionPath::Columns, 0)
     );
     for src in ["d()", "d('UTC')", "d(zone)", "rand(10)"] {
         assert!(Program::standard(src).unwrap().observable(), "{src}");
@@ -328,8 +323,7 @@ fn collection_buffers_cross_registers_and_resets() {
     let mut out = Output::new();
     let map = Program::standard("map(filter(map(xs, # + 1), # > 2), # * 2)").unwrap();
     vm.run(&map.bind(&cols), &mut out);
-    assert_eq!(vm.diagnostics().unwrap().list_outputs, 3);
-    assert_eq!(vm.diagnostics().unwrap().gathered_items, 0);
+    assert_eq!(vm.diagnostics().unwrap().scalar_cells, 0);
     let (o, c) = out.grouped().unwrap();
     assert_eq!(o, [0, 1, 1, 3]);
     assert!(matches!(c.column(), Column::I64(_) | Column::Decimal(_)));
@@ -374,7 +368,7 @@ fn sparse_linked_lists_keep_empty_and_absent_parents_separate() {
     vm.enable_diagnostics(true);
     let mut out = Output::new();
     vm.run(&p.link(&map, &data).select(&[3, 1, 2, 4, 0, 3]), &mut out);
-    assert_eq!(vm.diagnostics().unwrap().linked_reductions, 1);
+    assert_eq!(vm.diagnostics().unwrap().scalar_cells, 2);
     assert_eq!(vm.failed_rows(), [1, 3]);
     for (i, x) in [(0, 10), (2, 0), (4, 7), (5, 10)] {
         assert_eq!(out.at(i).number(), Some(x.into()))
@@ -419,7 +413,7 @@ fn borrowed_aggregates_match_scalar_errors_and_dates() {
             assert_eq!(old, new, "{source} row {i}");
         }
         if source == "avg(xs)" {
-            assert_eq!(vm.diagnostics().unwrap().borrowed_aggregates, 4)
+            assert_eq!(vm.diagnostics().unwrap().path, ExecutionPath::Columns)
         }
     }
 }

@@ -140,7 +140,7 @@ fn main() {
                     let mut run = p.session();
                     run.enable_diagnostics(true);
                     rt.block_on(run.run(view, opts));
-                    let widths = run.diagnostics().unwrap().widths.clone();
+                    let widths = run.diagnostics().unwrap().widths();
                     for (i, v) in inputs.iter().enumerate() {
                         let expected = rt
                             .block_on(engine.evaluate_with_opts("main", v.deep_clone(), opts))
@@ -231,25 +231,14 @@ fn repeats(rt: &tokio::runtime::Runtime) {
                 }
             );
             let d = run.diagnostics().unwrap();
-            let (count, reused, skips) = (d.widths.len(), d.reused_tests, d.skipped_rules);
-            let compatible = d
-                .submissions
-                .iter()
-                .enumerate()
-                .filter(|(i, s)| {
-                    !s.ordered
-                        && d.submissions[..*i]
-                            .iter()
-                            .any(|t| s.domain == t.domain && s.id == t.id && s.reads == t.reads)
-                })
-                .count();
+            let count = d.submissions.len();
             run.enable_diagnostics(false);
             let warm = sample(|| {
                 rt.block_on(run.run(&data, Default::default()));
                 black_box(run.output());
             });
             println!(
-                "repeat,{name},{n},{},{},{prep:.0},{:.1},{count},{reused},{compatible},{skips}",
+                "repeat,{name},{n},{},{},{prep:.0},{:.1},{count}",
                 p.expression_sites(),
                 p.unique_expressions(),
                 warm / n as f64
@@ -258,7 +247,7 @@ fn repeats(rt: &tokio::runtime::Runtime) {
     }
 }
 fn switches(rt: &tokio::runtime::Runtime) {
-    println!("shape,rules,load,rows,prepare_ns,run_ns_row,emit_ns_row,e2e_ns_row,allocs,checks,candidates,submissions,total_width,min_width,max_width,exceptional,lookups,trace_cells");
+    println!("shape,rules,load,rows,prepare_ns,run_ns_row,emit_ns_row,e2e_ns_row,allocs,submissions,total_width,min_width,max_width,lookups");
     let sizes = std::env::var_os("ZEN_RANGE_BENCH").is_some();
     let shapes = if sizes {
         [1, 2, 4, 8, 16, 128]
@@ -379,6 +368,7 @@ fn switches(rt: &tokio::runtime::Runtime) {
                 run.enable_diagnostics(true);
                 rt.block_on(run.run(view, opts));
                 let d = run.diagnostics().unwrap().clone();
+                let widths = d.widths();
                 for (r, &key) in x.iter().enumerate() {
                     let v = run.result(r).unwrap();
                     let expected = if exceptional && r == n / 2 {
@@ -422,7 +412,7 @@ fn switches(rt: &tokio::runtime::Runtime) {
                     }
                 });
                 let denom = n as f64;
-                println!("{shape},{len},{load},{n},{prep:.0},{:.2},{:.2},{:.2},{allocs},{},{},{},{},{},{},{},{},{}",warm/denom,emit/denom,e2e/denom,d.rule_checks,d.candidates,d.widths.len(),d.widths.iter().sum::<usize>(),d.widths.iter().min().unwrap_or(&0),d.widths.iter().max().unwrap_or(&0),d.exceptional,d.lookups,d.trace_cells);
+                println!("{shape},{len},{load},{n},{prep:.0},{:.2},{:.2},{:.2},{allocs},{},{},{},{},{}",warm/denom,emit/denom,e2e/denom,widths.len(),widths.iter().sum::<usize>(),widths.iter().min().unwrap_or(&0),widths.iter().max().unwrap_or(&0),d.lookups);
             }
         }
     }
@@ -450,7 +440,7 @@ fn host_bench(rt: &tokio::runtime::Runtime, js: bool) {
     } else {
         &["one", "two"]
     };
-    println!("mode,rows,trace,prepare_ns,run_ns_row,emit_ns_row,e2e_ns_row,allocs,submissions,min_width,max_width,records,histories,hosts,runtimes,contexts,modules,handlers,wrappers,fresh_ns_row,bytecode_loads,isolated_rows");
+    println!("mode,rows,trace,prepare_ns,run_ns_row,emit_ns_row,e2e_ns_row,allocs,submissions,min_width,max_width,records,histories,runtimes,wrappers,fresh_ns_row,bytecode_loads");
     for &mode in modes {
         let source = match mode {
             "locals"=>"export const handler = async input => { const unit = input.v ?? 0; return { v: unit > 1 ? unit + 1 : 0 }; };",
@@ -527,6 +517,7 @@ fn host_bench(rt: &tokio::runtime::Runtime, js: bool) {
                 run.enable_diagnostics(true);
                 rt.block_on(run.run(data, opts));
                 let d = run.diagnostics().unwrap().clone();
+                let widths = d.widths();
                 let result = json!(run.result(n - 1).unwrap());
                 assert_eq!(
                     if mode == "loop" {
@@ -574,7 +565,7 @@ fn host_bench(rt: &tokio::runtime::Runtime, js: bool) {
                     emit(&run)
                 });
                 let denom = n as f64;
-                println!("{mode},{n},{trace},{prep:.0},{:.2},{:.2},{:.2},{allocs},{},{},{},{},{},{},{},{},{},{},{},{:.2},{},{}",warm/denom,mat/denom,all/denom,d.widths.len(),d.widths.iter().min().unwrap_or(&0),d.widths.iter().max().unwrap_or(&0),d.records,d.histories,d.hosts,d.runtimes,d.contexts,d.modules,d.handlers,d.wrappers,fresh/denom,d.bytecode_loads,d.isolated_rows)
+                println!("{mode},{n},{trace},{prep:.0},{:.2},{:.2},{:.2},{allocs},{},{},{},{},{},{},{},{:.2},{}",warm/denom,mat/denom,all/denom,widths.len(),widths.iter().min().unwrap_or(&0),widths.iter().max().unwrap_or(&0),d.records,d.histories,d.runtimes,d.wrappers,fresh/denom,d.bytecode_loads)
             }
         }
     }

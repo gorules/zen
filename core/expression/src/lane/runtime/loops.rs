@@ -129,12 +129,6 @@ impl<'a> Runner<'a> {
         let mut items = b.program.link(&mapping, child);
         items.root = it.scope;
         items.evaluation = b.evaluation;
-        if let Some(stats) = &mut self.stats {
-            stats.linked_iterations += 1;
-            if it.sum {
-                stats.linked_reductions += 1
-            }
-        }
         if domain.mask.is_none()
             && self.faults.is_empty()
             && matches!(selection, Selection::All)
@@ -234,17 +228,11 @@ impl<'a> Runner<'a> {
             if let columns::Location::Input(s) = source.location {
                 if let Some((offsets, child)) = b.list(s) {
                     let items = Bound::new(b.program, (*child).into(), it.scope, b.evaluation);
-                    if let Some(stats) = &mut self.stats {
-                        stats.projected_items += items.len()
-                    }
                     self.reduce_children(&items, it, offsets, dst, None);
                     return;
                 }
                 if let Some((offsets, child)) = b.grouped(s) {
                     let items = b.items(child, it.scope);
-                    if let Some(stats) = &mut self.stats {
-                        stats.projected_items += items.len()
-                    }
                     self.reduce_children(&items, it, offsets, dst, None);
                     return;
                 }
@@ -255,9 +243,6 @@ impl<'a> Runner<'a> {
                 let held = std::mem::take(&mut self.vectors[index].output);
                 let (offsets, child) = held.grouped().unwrap();
                 let items = b.items(child, it.scope);
-                if let Some(stats) = &mut self.stats {
-                    stats.projected_items += items.len()
-                }
                 self.reduce_children(&items, it, offsets, dst, None);
                 self.vectors[index].output = held;
                 return;
@@ -283,9 +268,6 @@ impl<'a> Runner<'a> {
                 }
             }
             self.offsets.push(values.len());
-        }
-        if let Some(stats) = &mut self.stats {
-            stats.gathered_items += values.len()
         }
         let rows = std::mem::take(&mut self.items);
         let offsets = std::mem::take(&mut self.offsets);
@@ -324,9 +306,6 @@ impl<'a> Runner<'a> {
             }
             self.vectors[dst].output = output;
             self.children = faults;
-            if let Some(stats) = &mut self.stats {
-                stats.list_outputs += 1
-            }
             return;
         }
         let (out, input) = self.vectors.split_at_mut(dst + 1);
@@ -381,9 +360,6 @@ impl<'a> Runner<'a> {
                                 .direct(it.scope, selection.rows[i])
                                 .unwrap_or_default()
                         });
-                    if let Some(stats) = &mut self.stats {
-                        stats.list_outputs += 1
-                    }
                 }
             }
             self.children = faults;

@@ -126,7 +126,6 @@ impl Compiler {
             });
             id
         });
-        let site = self.sites;
         self.sites += 1;
         let mut uses_dollar = false;
         let mut reads_context = false;
@@ -150,7 +149,6 @@ impl Compiler {
         });
         Expr {
             id,
-            site,
             predicate: None,
             projection,
             ordered,

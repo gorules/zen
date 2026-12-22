@@ -42,7 +42,6 @@ impl<'a> Frame<'a> {
         };
         let first = plan.direct.is_some() && !trace && s.mode != Mode::Routes;
         let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-        let mut visits = 0;
         let column = self.data.column(plan.source);
         let records = self.data.record_scope(plan.root);
         let mut dictionary = match column {
@@ -51,7 +50,6 @@ impl<'a> Frame<'a> {
             }
             _ => Vec::new(),
         };
-        let mut lookups = 0;
         let mut exceptional = Vec::new();
         let mut regular = std::borrow::Cow::Borrowed(rows);
         // Classify before any Lane execution. Indices here are logical, even
@@ -61,7 +59,6 @@ impl<'a> Frame<'a> {
             let found = if !records && !self.data.observe(plan.root, r).is_record() {
                 None
             } else {
-                lookups += 1;
                 match column {
                     Some(Column::I64(nums)) if plan.ranges.is_empty() && r < nums.len() => {
                         Some(plan.keys.integer(nums[r]))
@@ -70,9 +67,6 @@ impl<'a> Frame<'a> {
                         if r < ids.len() && ids[r] < dictionary.len() =>
                     {
                         let entry = &mut dictionary[ids[r]];
-                        if entry.is_some() {
-                            lookups -= 1
-                        }
                         entry
                             .get_or_insert_with(|| plan.candidates(values.at(ids[r]), first))
                             .as_deref()
@@ -113,7 +107,6 @@ impl<'a> Frame<'a> {
                         break;
                     }
                     picks[r].accept(s, i);
-                    visits += 1;
                 }
             } else {
                 for &i in bucket.iter().chain(&plan.residual) {
@@ -121,23 +114,13 @@ impl<'a> Frame<'a> {
                 }
             }
         }
-        if let Some(d) = &mut cx.metrics {
-            d.lookups += lookups;
-            d.exceptional += exceptional.len();
-            d.candidates += visits;
-            d.rule_checks += visits;
-            if trace {
-                d.trace_cells += regular.len() * s.cases.len()
-            }
-        }
+        cx.observe(|d| d.lookups += regular.len());
         if !regular.is_empty() {
             if cx.options.trace {
                 if let Some(field) = plan.field {
-                    self.write(field, &regular, cx, |data, r| {
-                        match data.at(plan.source, r) {
-                            Cell::Missing => Cell::Null,
-                            v => v,
-                        }
+                    self.write(field, &regular, |data, r| match data.at(plan.source, r) {
+                        Cell::Missing => Cell::Null,
+                        v => v,
                     });
                 }
             }
@@ -190,6 +173,6 @@ impl<'a> Frame<'a> {
                     .push((field.target.path.clone(), out.at(i).materialize()))
             }
         }
-        self.scatter(field.target.slot, rows, out, cx);
+        self.scatter(field.target.slot, rows, out);
     }
 }

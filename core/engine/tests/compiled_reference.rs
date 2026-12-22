@@ -5,9 +5,12 @@ use std::{
     sync::Arc,
 };
 use zen_engine::{
-    compiled::Trace, loader::MemoryLoader, model::DecisionContent, policy::EvaluateRequest,
-    DecisionEngine, EvaluationError, EvaluationOptions, Workspace,
+    loader::MemoryLoader, model::DecisionContent, policy::EvaluateRequest, DecisionEngine,
+    EvaluationError, EvaluationOptions, Workspace,
 };
+
+#[path = "support/envelope.rs"]
+mod envelope;
 
 #[test]
 #[ignore = "external trace documents"]
@@ -20,14 +23,14 @@ fn envelopes() {
             if file == "poc" {
                 for key in ["poc", "pocNoDocs"] {
                     if let Some(doc) = d[key].as_str() {
-                        Trace::validate(&serde_json::from_str(doc).unwrap())
+                        envelope::validate(&serde_json::from_str(doc).unwrap())
                             .unwrap_or_else(|e| panic!("{} {e}", d["id"]));
                         count += 1
                     }
                 }
             } else {
                 assert_eq!(
-                    Trace::validate(&d["doc"]).is_err(),
+                    envelope::validate(&d["doc"]).is_err(),
                     d["error"] == true,
                     "{}",
                     d["name"]
@@ -143,30 +146,6 @@ async fn compare_group(
     run.enable_diagnostics(true);
     run.run(&data, Default::default()).await;
     let d = run.diagnostics().unwrap();
-    let mut bindings = std::collections::HashMap::new();
-    let mut repeats = 0;
-    let mut distinct_sites = 0;
-    let mut ready = 0;
-    let mut same_expr = std::collections::HashSet::new();
-    let mut repeated_code = 0;
-    for use_site in &d.submissions {
-        if !same_expr.insert(use_site.id) {
-            repeated_code += 1
-        }
-        if use_site.ordered {
-            continue;
-        }
-        let key = (use_site.id, use_site.domain, &use_site.reads);
-        if let Some((prev, epoch)) = bindings.insert(key, (use_site.site, use_site.ready)) {
-            repeats += 1;
-            if prev != use_site.site {
-                distinct_sites += 1;
-                if epoch == use_site.ready {
-                    ready += 1
-                }
-            }
-        }
-    }
     use zen_expression::lane::ExecutionPath;
     let metrics = |path| {
         d.submissions
@@ -174,41 +153,21 @@ async fn compare_group(
             .filter(|s| s.execution.path == path)
             .count()
     };
+    let widths = d.widths();
     report["metrics"] = json!({
         "columns": metrics(ExecutionPath::Columns),
         "single": metrics(ExecutionPath::Single),
         "ordered": metrics(ExecutionPath::Ordered),
         "steps": metrics(ExecutionPath::Steps),
-        "unary": d.submissions.iter().filter(|s|s.execution.unary).count(),
         "scalarCells": d.submissions.iter().map(|s|s.execution.scalar_cells).sum::<usize>(),
-        "predicates": d.submissions.iter().map(|s|s.execution.predicates).sum::<usize>(),
-        "conditionalRows": d.submissions.iter().map(|s|s.execution.conditional_rows).sum::<usize>(),
-        "localWrites": d.submissions.iter().map(|s|s.execution.local_writes).sum::<usize>(),
-        "forwarded": d.forwarded,
-        "memberReuses": d.member_reuses,
-        "memberItems": d.member_items,
-        "memberFallbacks": d.member_fallbacks,
-        "parentBindings": d.parent_bindings,
-        "joinExceptions": d.joined_exceptions,
-        "dependencies": d.dependency_widths.len(),
-        "validated": d.validated,
-        "fallbacks": d.validation_fallbacks,
         "sites": plan.expression_sites(),
         "unique": plan.unique_expressions(),
-        "batches": d.widths.len(),
-        "rows": d.widths.iter().sum::<usize>(),
-        "sameCode": repeated_code,
-        "sameInputs": repeats,
-        "otherSite": distinct_sites,
-        "samePhase": ready,
-        "tests": d.reused_tests,
-        "skips": d.skipped_rules,
-        "copied": d.copied,
+        "batches": widths.len(),
+        "rows": widths.iter().sum::<usize>(),
         "records": d.records,
         "histories": d.histories,
-        "calls": d.linked_calls,
-        "reusedFrames": d.reused_frames,
-        "gathered": d.gathered
+        "memberFallbacks": d.member_fallbacks,
+        "fallbacks": d.validation_fallbacks
     });
 
     for (i, input) in data.iter().enumerate() {
@@ -251,9 +210,6 @@ async fn compare_group(
         },
     )
     .await;
-    let d = run.diagnostics().unwrap();
-    report["metrics"]["lazyNodes"] = json!(d.lazy_nodes);
-    report["metrics"]["snapshots"] = json!(d.snapshot_nodes);
     for (i, (row, expected)) in results.iter_mut().enumerate() {
         let traced = run.result(i).map(|v| json!(v)).map_err(err);
         row["observer"] = json!(*expected == traced);

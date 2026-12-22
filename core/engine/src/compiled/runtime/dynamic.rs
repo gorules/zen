@@ -101,7 +101,6 @@ impl Frame<'_> {
                 skip = end;
                 continue;
             }
-            cx.observe(|d| d.child_loads += 1);
             let result = loader
                 .load(key)
                 .await
@@ -192,7 +191,6 @@ impl Frame<'_> {
             let mut out = f.data.buffer();
             out.collect_typed(rows.len(), |i| self.data.at(from, rows[i]));
             f.publish(Slot::ROOT, out);
-            cx.observe(|d| d.gathered += rows.len());
         }
         let parent = cx.history.filter(|_| g.history).map(|view| history::Rows {
             last: Default::default(),
@@ -200,11 +198,8 @@ impl Frame<'_> {
             data: &self.data,
             rows,
         });
-        if let Some(d) = &mut cx.metrics {
-            d.dynamic_widths.push(rows.len());
-            if !child.pure || cx.mutable {
-                d.records += rows.len()
-            }
+        if !child.pure || cx.mutable {
+            cx.observe(|d| d.records += rows.len())
         }
         let domain: Vec<_> = (0..rows.len()).collect();
         let opened = cx.enter(!child.pure);
@@ -249,6 +244,6 @@ impl Frame<'_> {
                 self.fail(r, node.error(e.to_string()))
             }
         }
-        self.scatter(node.value, rows, out, cx)
+        self.scatter(node.value, rows, out)
     }
 }

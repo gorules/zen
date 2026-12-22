@@ -63,8 +63,7 @@ impl Realm {
                     let f: Function = module.namespace()?.get("handler")?;
                     global.set(key, f)?;
                     if let Some(d) = metrics {
-                        d.modules += 1;
-                        d.bytecode_loads += 1;
+                        d.bytecode_loads += 1
                     }
                 }
                 let f: Function = global.get(key)?;
@@ -89,9 +88,7 @@ impl Realm {
                     }))
                 });
                 if let Some(d) = metrics {
-                    d.handlers += count;
-                    d.wrappers += 1;
-                    d.hosts += count
+                    d.wrappers += 1
                 }
                 let promise: Promise = wrapper.call((f, args, timer))?;
                 let results: Array = promise.finish()?;
@@ -171,10 +168,7 @@ impl Frame<'_> {
         let results = (|| {
             if cx.realm.is_none() {
                 *cx.realm = Some(Realm::new().map_err(|e| e.to_string())?);
-                if let Some(d) = &mut cx.metrics {
-                    d.runtimes += 1;
-                    d.contexts += 1
-                }
+                cx.observe(|d| d.runtimes += 1);
             }
             cx.realm.as_ref().expect("initialized realm").run(
                 handler,
@@ -210,7 +204,7 @@ impl Frame<'_> {
                 }
             }
         }
-        self.scatter(node.value, rows, out, cx);
+        self.scatter(node.value, rows, out);
         Some(exceptions)
     }
 }

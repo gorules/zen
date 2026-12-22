@@ -58,7 +58,6 @@ pub(super) struct Expr {
     pub reads_context: bool,
     pub records: Option<Box<Bindings>>,
     pub id: ExprId,
-    pub site: usize,
     pub predicate: Option<usize>,
     pub projection: Option<Slot>,
     pub ordered: bool,

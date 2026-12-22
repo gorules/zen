@@ -64,14 +64,7 @@ impl<'a> Groups<'a> {
         self.append(rows, 0, out, self.parents.len());
         self.parents.extend_from_slice(rows)
     }
-    fn publish(
-        self,
-        frame: &mut Frame<'a>,
-        slot: Slot,
-        rows: &[usize],
-        records: bool,
-        cx: &mut Context,
-    ) {
+    fn publish(self, frame: &mut Frame<'a>, slot: Slot, rows: &[usize], records: bool) {
         frame.changed(slot);
         frame
             .data
@@ -103,7 +96,6 @@ impl<'a> Groups<'a> {
                     }
                 }
             });
-        cx.observe(|d| d.list_domains += 1)
     }
 }
 #[derive(Default)]
@@ -133,7 +125,7 @@ impl<'a> Frame<'a> {
         self.dispatch(s, rows, &mut picks, site, cx, &mut lists);
         if let Site::Node(node) = site {
             match s.mode {
-                Mode::Collect => lists.records.publish(self, node.value, rows, true, cx),
+                Mode::Collect => lists.records.publish(self, node.value, rows, true),
                 Mode::First => {
                     let missing: Vec<_> = rows
                         .iter()
@@ -141,7 +133,7 @@ impl<'a> Frame<'a> {
                         .filter(|&r| picks[r].hits.is_empty())
                         .collect();
                     if !missing.is_empty() {
-                        self.write(node.value, &missing, cx, |_, _| Cell::Null)
+                        self.write(node.value, &missing, |_, _| Cell::Null)
                     }
                     for (j, field) in s.outputs.iter().enumerate().filter(|(_, f)| f.collect) {
                         let live: Vec<_> = rows
@@ -154,7 +146,6 @@ impl<'a> Frame<'a> {
                             field.target.slot,
                             &live,
                             false,
-                            cx,
                         )
                     }
                 }
@@ -209,13 +200,11 @@ impl<'a> Frame<'a> {
             if i < skip {
                 continue;
             }
-            cx.observe(|d| d.rule_checks += rows.len());
             let mut any = false;
             for &r in rows {
                 matched[r] = self.live(r) && !s.satisfied(&picks[r]);
                 any |= matched[r];
             }
-            cx.observe(|d| d.candidates += rows.iter().filter(|&&r| matched[r]).count());
             if !any && indexed {
                 continue;
             }
@@ -271,18 +260,17 @@ impl<'a> Frame<'a> {
                             }
                             ready[j][r] = true;
                         }
-                        self.scatter(input.slot, &pending, out, cx);
+                        self.scatter(input.slot, &pending, out);
                         test_rows.retain(|&r| ready[j][r]);
                     }
                     if let Some(dollar) = s.reference {
-                        self.write(dollar, &test_rows, cx, |data, r| data.at(input.slot, r));
+                        self.write(dollar, &test_rows, |data, r| data.at(input.slot, r));
                     }
                 }
                 if test_rows.is_empty() {
                     continue;
                 }
                 if let Some(slot) = test.predicate {
-                    let before = test_rows.len();
                     test_rows.retain(|&r| {
                         let Some(flag) = cache[slot][r] else {
                             return true;
@@ -295,7 +283,6 @@ impl<'a> Frame<'a> {
                         }
                         false
                     });
-                    cx.observe(|d| d.reused_tests += before - test_rows.len());
                     if test_rows.is_empty() {
                         continue;
                     }
@@ -336,7 +323,6 @@ impl<'a> Frame<'a> {
                 // publication until every used cell has succeeded.
                 if !rows.iter().any(|&r| matched[r]) {
                     skip = i + 1 + case.duplicates;
-                    cx.observe(|d| d.skipped_rules += case.duplicates);
                     continue;
                 }
                 subsets.clear();
@@ -398,7 +384,7 @@ impl<'a> Frame<'a> {
                             .filter(|&r| matched[r] && picks[r].hits.is_empty()),
                     );
                     if !test_rows.is_empty() {
-                        self.write(node.value, &test_rows, cx, |_, _| Cell::EmptyRecord)
+                        self.write(node.value, &test_rows, |_, _| Cell::EmptyRecord)
                     }
                 }
                 for (j, mut out, subset) in pending.drain(..) {
@@ -424,7 +410,7 @@ impl<'a> Frame<'a> {
                     } else if field.collect {
                         lists.field(j).collect(valid, &out)
                     } else if !valid.is_empty() {
-                        self.scatter(field.target.slot, valid, out, cx);
+                        self.scatter(field.target.slot, valid, out);
                         continue;
                     }
                     self.data.recycle(out)
@@ -481,7 +467,7 @@ impl<'a> Frame<'a> {
                             .push((field.target.path.clone(), out.at(k).materialize()))
                     }
                 }
-                self.scatter(field.target.slot, &active, out, cx)
+                self.scatter(field.target.slot, &active, out)
             }
         }
         let mut active = vec![];
@@ -499,15 +485,9 @@ impl<'a> Frame<'a> {
                 continue;
             }
             if field.collect {
-                std::mem::take(collected.field(j)).publish(
-                    self,
-                    field.target.slot,
-                    &active,
-                    false,
-                    cx,
-                )
+                std::mem::take(collected.field(j)).publish(self, field.target.slot, &active, false)
             } else {
-                self.write(field.target.slot, &active, cx, |_, _| Cell::Null)
+                self.write(field.target.slot, &active, |_, _| Cell::Null)
             }
             if let Some(events) = obs.as_deref_mut() {
                 for &r in &active {

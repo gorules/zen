@@ -45,20 +45,19 @@ impl<'a> Frame<'a> {
             Ok(map) => {
                 let code = cx.code[e.id.0].as_ref().expect("linked code");
                 let mut bound = code.link(map, &self.data).with_context(cx.evaluation);
-                let counts = history::Counts::default();
+                let whole = Default::default();
                 let records;
                 if let Some(bindings) = &e.records {
                     records = history::Records {
                         bindings,
                         data: &self.data,
                         history: cx.history,
-                        counts: &counts,
+                        whole: &whole,
                     };
                     bound = bound.with_records(&records)
                 }
                 if rows.len() != self.data.len() || !rows.iter().copied().eq(0..rows.len()) {
                     bound = bound.select(rows);
-                    cx.observe(|d| d.gathered += rows.len());
                 }
                 if cx.options.trace
                     && code.has_steps()
@@ -70,10 +69,14 @@ impl<'a> Frame<'a> {
                 } else {
                     self.vm.run(&bound, &mut out)
                 }
-                if e.records.is_some() {
-                    counts.report(cx)
-                }
-                self.submission(cx, e, map, code, rows.len());
+                cx.observe(|d| {
+                    d.histories += whole.get();
+                    d.submissions.push(Submission {
+                        execution: self.vm.diagnostics().expect("enabled diagnostics"),
+                        id: e.id,
+                        width: rows.len(),
+                    })
+                });
                 if !matches!(site, Site::Quiet) {
                     for &i in self.vm.failed_rows() {
                         if let Some(error) =
@@ -112,7 +115,7 @@ impl<'a> Frame<'a> {
             _ => None,
         };
         if let Some(slot) = record {
-            self.write(slot, rows, cx, |_, _| Variable::empty_object().into())
+            self.write(slot, rows, |_, _| Variable::empty_object().into())
         }
         let span = match site {
             Site::Node(n) => n.span,
@@ -167,7 +170,7 @@ impl<'a> Frame<'a> {
                     }
                 }
                 if record.is_none() {
-                    self.scatter(a.target.slot, &active, out, cx)
+                    self.scatter(a.target.slot, &active, out)
                 } else {
                     self.data.recycle(out)
                 }
@@ -252,6 +255,6 @@ impl<'a> Frame<'a> {
                     .push((target.path.clone(), Variable::Bool(result)))
             }
         }
-        self.scatter(target.slot, rows, out, cx);
+        self.scatter(target.slot, rows, out);
     }
 }

@@ -170,12 +170,11 @@ impl<'a> Frame<'a> {
                             if !exceptions.is_empty() {
                                 normal.to_mut().retain(|&r| !conflict(r))
                             }
-                            cx.observe(|d| d.joined_exceptions += exceptions.len());
                             fallback = std::borrow::Cow::Owned(exceptions);
                         }
                         if !fallback.is_empty() {
                             cx.observe(|d| d.records += fallback.len());
-                            self.write(node.input, &fallback, cx, |data, r| {
+                            self.write(node.input, &fallback, |data, r| {
                                 let mut incoming = node
                                     .edges
                                     .iter()
@@ -205,14 +204,10 @@ impl<'a> Frame<'a> {
                                     {
                                         self.data.forward(f.target, *source);
                                         self.changed(f.target);
-                                        cx.observe(|d| {
-                                            d.joined_fields += 1;
-                                            d.forwarded += n
-                                        });
                                         continue;
                                     }
                                 }
-                                self.write(f.target, &normal, cx, |data, r| {
+                                self.write(f.target, &normal, |data, r| {
                                     let Some(&(edge, source)) =
                                         f.sources.iter().find(|(e, _)| passes(*e, r))
                                     else {
@@ -225,10 +220,6 @@ impl<'a> Frame<'a> {
                                         v
                                     }
                                 });
-                                cx.observe(|d| {
-                                    d.joined_fields += 1;
-                                    d.copied += normal.len()
-                                })
                             }
                         }
                     }
@@ -255,7 +246,7 @@ impl<'a> Frame<'a> {
                         }) {
                             self.data.bind_view(node.input, v);
                         } else {
-                            self.write(node.input, live, cx, |data, r| {
+                            self.write(node.input, live, |data, r| {
                                 let v = data.at(slot, r);
                                 if v.is_record() || v.list_len().is_some() {
                                     v
@@ -277,7 +268,7 @@ impl<'a> Frame<'a> {
                     if let Some(select) = &node.select {
                         if select.projection().is_none() {
                             let out = self.eval(select, live, Site::Node(node), cx);
-                            self.scatter(node.arg, live, out, cx)
+                            self.scatter(node.arg, live, out)
                         } else if !self.data.record_scope(node.input)
                             && live
                                 .iter()
@@ -311,7 +302,7 @@ impl<'a> Frame<'a> {
                             ((all_rows.len()!=n || serial) && active.len()!=n || !self.forward(node,active,cx))
                         {
                             cx.observe(|d| d.records += active.len());
-                            self.write(node.output, active, cx, |data, r| {
+                            self.write(node.output, active, |data, r| {
                                 node.transform(data, r, data.at(node.value, r).materialize())
                                     .into()
                             })
@@ -325,7 +316,7 @@ impl<'a> Frame<'a> {
                             Some(Column::Struct(_) | Column::List(..))
                         )
                     {
-                        self.write(node.output, live, cx, |data, r| {
+                        self.write(node.output, live, |data, r| {
                             data.at(node.output, r).materialize().into()
                         });
                         cx.observe(|d| d.records += live.len());
@@ -352,10 +343,7 @@ impl<'a> Frame<'a> {
                                 detail: std::mem::take(&mut events[r]),
                             };
                             if cx.mutable {
-                                event.resolve(&self.data, r);
-                                cx.observe(|d| d.snapshot_nodes += 1)
-                            } else {
-                                cx.observe(|d| d.lazy_nodes += 1)
+                                event.resolve(&self.data, r)
                             }
                             self.traces[r].record(Event::Node(event))
                         }
@@ -402,7 +390,7 @@ impl<'a> Frame<'a> {
                 .filter(|&r| !routes[g.terminals[0].0].active(r))
                 .collect();
             if !missing.is_empty() {
-                self.write(g.result, &missing, cx, |_, _| Cell::EmptyRecord)
+                self.write(g.result, &missing, |_, _| Cell::EmptyRecord)
             }
         }
         if !g.straight
@@ -411,7 +399,7 @@ impl<'a> Frame<'a> {
                 .iter()
                 .any(|id| g.nodes[id.0].output == g.result)
         {
-            self.write(g.result, rows, cx, |data, r| {
+            self.write(g.result, rows, |data, r| {
                 let mut result = Variable::empty_object();
                 for id in &g.terminals {
                     if routes[id.0].active(r) {
@@ -449,13 +437,11 @@ impl<'a> Frame<'a> {
             self.changed(node.output);
             for &(target, prior, value) in &node.patches {
                 self.changed(target);
-                let visits = self.data.merge_field(target, prior, value, rows);
-                cx.observe(|d| d.copied += visits)
+                self.data.merge_field(target, prior, value, rows)
             }
         } else {
             return false;
         }
-        cx.observe(|d| d.forwarded += rows.len());
         true
     }
     async fn execute(
@@ -490,13 +476,13 @@ impl<'a> Frame<'a> {
                     if changes.is_empty() {
                         self.data.recycle(out)
                     } else {
-                        self.scatter(node.value, &changes, out, cx)
+                        self.scatter(node.value, &changes, out)
                     }
                 }
             }
             Op::Assign(list) => {
                 if list.is_empty() {
-                    self.write(node.value, rows, cx, |_, _| Cell::EmptyRecord)
+                    self.write(node.value, rows, |_, _| Cell::EmptyRecord)
                 }
                 self.assign(list, rows, site, obs, cx)
             }
@@ -520,7 +506,6 @@ impl<'a> Frame<'a> {
                 return picks;
             }
             Op::Call(Child::Linked(g)) => {
-                cx.observe(|d| d.linked_calls += 1);
                 let marks: Vec<_> = if cx.options.trace {
                     rows.iter().map(|&r| self.traces[r].len()).collect()
                 } else {
@@ -538,7 +523,7 @@ impl<'a> Frame<'a> {
                     }
                 }
                 if normalize && !self.data.omit_null_fields(g.result, rows) {
-                    self.write(g.result, rows, cx, |data, r| {
+                    self.write(g.result, rows, |data, r| {
                         Variable::empty_object()
                             .merge(&data.at(g.result, r).materialize())
                             .into()
@@ -606,7 +591,7 @@ impl<'a> Frame<'a> {
             .input(node.arg)
             .and_then(Column::items)
             .filter(|(o, _)| o.len() == rows.len() + 1 && rows.len() == self.data.len());
-        let mut frame = self.take_child(cx);
+        let mut frame = self.take_child();
         let mut items = frame.data.buffer();
         let values = items.values();
         let full = rows.len() == self.data.len();
@@ -650,12 +635,10 @@ impl<'a> Frame<'a> {
         } else if let Some(child) = shared {
             frame.data.bind_shared(item, child);
             frame.data.recycle(items);
-            cx.observe(|d| d.shared_items += len)
         } else if let Some((_, c)) = direct {
             frame.data.bind(item, *c);
             frame.data.recycle(items)
         } else {
-            cx.observe(|d| d.gathered += len);
             frame.publish(item, items)
         }
         let mut details = events
@@ -753,9 +736,6 @@ impl<'a> Frame<'a> {
                     .publish_items(target, rows, offsets, &mut frame.data, result)
             }
             self.changed(target);
-            if let Some(d) = &mut cx.metrics {
-                d.list_domains += 1
-            }
             frame.indices = domain;
             self.children.push(frame);
             return;
@@ -789,7 +769,7 @@ impl<'a> Frame<'a> {
         if chained {
             self.data.exchange_list(node.arg, &mut frame.data)
         }
-        self.scatter(node.output, rows, output, cx);
+        self.scatter(node.output, rows, output);
         frame.indices = domain;
         self.children.push(frame)
     }

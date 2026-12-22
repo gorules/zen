@@ -225,7 +225,6 @@ impl<'a> Frame<'a> {
             if batch.is_empty() {
                 continue;
             }
-            cx.observe(|d| d.dependency_widths.push(batch.len()));
             self.demand(p, id, &batch, visited, cx)
         }
     }
@@ -363,7 +362,7 @@ impl<'a> Frame<'a> {
         if parents.is_empty() {
             return;
         }
-        let mut child = self.take_child(cx);
+        let mut child = self.take_child();
         child.start_child(parents.len(), cx);
         let domain: Vec<_> = (0..parents.len()).collect();
         let bind = |parent: &Self, child: &mut Self| {
@@ -484,7 +483,7 @@ impl<'a> Frame<'a> {
             self.data.recycle(output);
             self.changed(m.source)
         } else {
-            self.scatter(m.source, rows, output, cx);
+            self.scatter(m.source, rows, output);
         }
         self.children.push(child);
     }
@@ -508,7 +507,7 @@ impl<'a> Members<'a> {
                 && !layout.ancestors(write).any(|a| a == s)
         })
     }
-    fn bind(&mut self, parent: &Storage<'a>, inputs: &[Slot], cx: &mut Context) {
+    fn bind(&mut self, parent: &Storage<'a>, inputs: &[Slot]) {
         for &slot in inputs {
             if self.bound.contains(&slot) {
                 continue;
@@ -516,20 +515,18 @@ impl<'a> Members<'a> {
             self.frame.data.bind_parent(slot, parent, &self.parents);
             self.frame.changed(slot);
             self.bound.push(slot);
-            cx.observe(|d| d.parent_bindings += 1);
         }
     }
 }
 impl<'a> Frame<'a> {
     fn member_domain(&mut self, m: &Member, cx: &mut Context) -> usize {
         if let Some(k) = self.members.iter().position(|s| s.source == m.source) {
-            cx.observe(|d| d.member_reuses += 1);
             return k;
         }
         let n = self.data.len();
         let mut offsets = vec![0];
         let mut absent = vec![];
-        let mut frame = self.take_child(cx);
+        let mut frame = self.take_child();
         let mut items = frame.data.buffer();
         let direct = match self.data.input(m.source).and_then(Column::items) {
             Some((o, c)) if matches!(c, Column::Struct(_)) && o.len() == n + 1 => {
@@ -574,13 +571,8 @@ impl<'a> Frame<'a> {
         self.data
             .publish_list(m.source, offsets, &mut frame.data, m.entity);
         if !absent.is_empty() {
-            cx.observe(|d| d.exceptional_parents += absent.len());
             self.data.list_exceptions(m.source, absent)
         }
-        cx.observe(|d| {
-            d.list_domains += 1;
-            d.member_items += len
-        });
         let index = self.members.len();
         self.members.push(Members {
             source: m.source,
@@ -618,7 +610,7 @@ impl<'a> Frame<'a> {
             return;
         }
         self.data.exchange_list(m.source, &mut state.frame.data);
-        state.bind(&self.data, inputs, cx);
+        state.bind(&self.data, inputs);
         let mut picks = if let Op::Switch(s) = &b.op {
             let picks = state.frame.select(
                 s,
@@ -644,7 +636,7 @@ impl<'a> Frame<'a> {
             self.conditional(p, s, &picks, rows, Some((&offsets, true)), visited, cx);
             let state = &mut self.members[k];
             self.data.exchange_list(m.source, &mut state.frame.data);
-            state.bind(&self.data, inputs, cx);
+            state.bind(&self.data, inputs);
             picks
         } else {
             vec![]

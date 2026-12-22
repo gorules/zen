@@ -110,9 +110,6 @@ impl<'a> Runner<'a> {
                 } else {
                     selected.export(b, s, out)
                 }
-                if let Some(stats) = &mut self.stats {
-                    stats.list_outputs += 1;
-                }
             }
             Location::Constant => out.values().resize(b.len(), v.literal.clone()),
         }
@@ -171,9 +168,6 @@ impl<'a> Runner<'a> {
                 continue;
             }
             let result = if let Some(code) = chosen {
-                if let Some(stats) = &mut self.stats {
-                    stats.conditional_rows += arm.rows.len()
-                }
                 let all = arm.rows.len() == domain.len;
                 if !all {
                     arm.mask.resize(domain.len, false);
@@ -240,9 +234,6 @@ impl<'a> Runner<'a> {
             self.dictionary.clear();
             self.dictionary.resize(values.len(), None)
         }
-        if let Some(stats) = &mut self.stats {
-            stats.predicates += 1
-        }
         let out = dst[d].output.booleans();
         if let (None, true, Location::Input(s), Location::Constant) =
             (domain.mask, self.faults.is_empty(), a.location, c.location)
@@ -271,12 +262,8 @@ impl<'a> Runner<'a> {
                     .and_then(|p| indices.get(p))
                     .filter(|&&id| id < values.len())
                 {
-                    return *self.dictionary[id].get_or_insert_with(|| {
-                        if let Some(stats) = &mut self.stats {
-                            stats.dictionary_tests += 1
-                        }
-                        Kernel::equal(&values.at(id), &c.literal) ^ negate
-                    });
+                    return *self.dictionary[id]
+                        .get_or_insert_with(|| Kernel::equal(&values.at(id), &c.literal) ^ negate);
                 }
             }
             Kernel::equal(&a.at(b, i), &c.at(b, i)) ^ negate
@@ -316,9 +303,6 @@ impl<'a> Runner<'a> {
                                 ),
                             )
                         }
-                    }
-                    if let Some(stats) = &mut self.stats {
-                        stats.local_writes += 1
                     }
                     let entry = &mut self.locals[slot.index()];
                     entry.0 = true;
@@ -360,9 +344,6 @@ impl<'a> Runner<'a> {
                 Op::Not(r) => {
                     let (dst, src) = self.vectors.split_at_mut(d + 1);
                     let operand = &src[r.index() - d - 1];
-                    if let Some(stats) = &mut self.stats {
-                        stats.predicates += 1
-                    }
                     dst[d].output.booleans().extend((0..n).map(|i| {
                         if !domain.active(i) || self.faults.failed(i) {
                             return false;
@@ -382,9 +363,6 @@ impl<'a> Runner<'a> {
                     let nums = |r: Reg| src[r.index() - d - 1].numbers(b);
                     if let (Some(a), Some(c)) = (nums(*x), nums(*y)) {
                         if Numbers::run(*kind, a, c, domain, &mut dst[d].output, &mut self.faults) {
-                            if let Some(stats) = &mut self.stats {
-                                stats.numeric += 1
-                            }
                             continue;
                         }
                     }
@@ -440,9 +418,6 @@ impl<'a> Runner<'a> {
                                     });
                             }
                         };
-                        if let Some(stats) = &mut self.stats {
-                            stats.borrowed_aggregates += 1
-                        }
                         result.unwrap_or_else(|e| {
                             self.faults.set(i, e);
                             Cell::Missing

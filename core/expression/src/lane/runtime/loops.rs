@@ -229,39 +229,15 @@ impl<'a> Runner<'a> {
     /// item handles, in logical order, into reusable scratch.
     pub(super) fn reduce(&mut self, b: &Bound<'_, 'a>, it: &Iteration, dst: usize, domain: Domain) {
         let index = it.input.index();
-        let source = &self.vectors[index];
-        if domain.mask.is_none() && self.faults.is_empty() {
-            if let columns::Location::Input(s) = source.location {
-                if let Some((offsets, child)) = b.list(s) {
-                    let items = Bound::new(b.program, (*child).into(), it.scope, b.evaluation);
-                    if let Some(stats) = &mut self.stats {
-                        stats.projected_items += items.len()
-                    }
-                    self.reduce_children(&items, it, offsets, dst, None);
-                    return;
-                }
-                if let Some((offsets, child)) = b.grouped(s) {
-                    let items = b.items(child, it.scope);
-                    if let Some(stats) = &mut self.stats {
-                        stats.projected_items += items.len()
-                    }
-                    self.reduce_children(&items, it, offsets, dst, None);
-                    return;
-                }
+        let source = std::mem::take(&mut self.vectors[index]);
+        let borrowed = domain.mask.is_none() && self.faults.is_empty();
+        if let Some((offsets, items)) = borrowed.then(|| source.lists(b, it.scope)).flatten() {
+            if let Some(stats) = &mut self.stats {
+                stats.projected_items += items.len()
             }
-            if matches!(source.location, columns::Location::Buffer)
-                && source.output.grouped().is_some()
-            {
-                let held = std::mem::take(&mut self.vectors[index].output);
-                let (offsets, child) = held.grouped().unwrap();
-                let items = b.items(child, it.scope);
-                if let Some(stats) = &mut self.stats {
-                    stats.projected_items += items.len()
-                }
-                self.reduce_children(&items, it, offsets, dst, None);
-                self.vectors[index].output = held;
-                return;
-            }
+            self.reduce_children(&items, it, offsets, dst, None);
+            self.vectors[index] = source;
+            return;
         }
         let values = self.items.values();
         self.offsets.clear();
@@ -291,6 +267,7 @@ impl<'a> Runner<'a> {
         let offsets = std::mem::take(&mut self.offsets);
         let items = b.items(&rows, it.scope);
         self.reduce_children(&items, it, &offsets, dst, None);
+        self.vectors[index] = source;
         self.items = rows;
         self.offsets = offsets;
     }

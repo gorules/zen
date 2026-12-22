@@ -15,11 +15,11 @@ impl<'a> Frame<'a> {
         mut obs: Option<&mut [Observation]>,
         cx: &mut Context<'_>,
     ) {
-        let schema = matches!(
-            node.model.kind,
-            Kind::InputNode { .. } | Kind::OutputNode { .. }
-        );
-        let exceptions = if let Some(plan) = &node.validation {
+        let schema = match &node.op {
+            Op::Schema(schema) => Some(schema),
+            _ => None,
+        };
+        let exceptions = if let Some(plan) = schema.and_then(|s| s.validation.as_ref()) {
             let input = matches!(node.model.kind, Kind::InputNode { .. });
             let fallback = plan.exceptions(&self.data, node.input, input, rows);
             if input && fallback.len() != rows.len() {
@@ -30,8 +30,10 @@ impl<'a> Frame<'a> {
                 }
             }
             Some(fallback)
+        } else if let Op::Function(script) = &node.op {
+            self.javascript(node, script, rows, obs.as_deref_mut(), cx)
         } else {
-            self.javascript(node, rows, obs.as_deref_mut(), cx)
+            None
         };
         let rows = exceptions.as_deref().unwrap_or(rows);
         if rows.is_empty() {
@@ -43,13 +45,15 @@ impl<'a> Frame<'a> {
 
         for &r in rows {
             let arg = node.each.unwrap_or(node.arg);
-            let detach = matches!(node.model.kind, Kind::CustomNode { .. });
+            let detach = matches!(node.op, Op::Custom);
             let input = if detach {
                 self.data.detached(arg, r)
             } else {
                 self.data.at(arg, r).materialize()
             };
-            let nodes = if let Some(history) = cx.history.filter(|_| node.needs_history && !schema)
+            let nodes = if let Some(history) = cx
+                .history
+                .filter(|_| node.needs_history && schema.is_none())
             {
                 let whole = Default::default();
                 let value = history.read(&self.data, r, &[], lane::Projection::Value, &whole);
@@ -60,7 +64,7 @@ impl<'a> Frame<'a> {
             };
             let extensions = cx.request.clone().unwrap_or_else(|| cx.fresh());
             cx.observe(|d| {
-                if schema {
+                if schema.is_some() {
                     d.validation_fallbacks += 1;
                     d.records += 1
                 }
@@ -83,15 +87,14 @@ impl<'a> Frame<'a> {
                 config: NodeContextConfig {
                     max_depth: cx.options.max_depth,
                     trace: cx.options.trace,
-                    validation_salt: node.schema_salt,
+                    validation_salt: schema.map_or(0, |s| s.salt),
                     ..Default::default()
                 },
                 trace: cx.options.trace.then(|| RefCell::new(Variable::Null)),
             };
+            let error = schema.and_then(|s| s.error.clone());
             let response = match &node.model.kind {
-                Kind::InputNode { .. } | Kind::OutputNode { .. } if node.schema_error.is_some() => {
-                    ctx.error(node.schema_error.clone().unwrap_or_default())
-                }
+                _ if error.is_some() => ctx.error(error.unwrap_or_default()),
                 Kind::FunctionNode {
                     content: crate::model::FunctionNodeContent::Version2(content),
                 } => {
@@ -99,7 +102,10 @@ impl<'a> Frame<'a> {
                     let result = crate::nodes::function::v2::FunctionV2NodeHandler
                         .execute(
                             crate::nodes::NodeContext::from_base(ctx, content.clone()),
-                            node.bytecode.as_deref(),
+                            match &node.op {
+                                Op::Function(script) => script.bytecode.as_deref(),
+                                _ => None,
+                            },
                             &mut loaded,
                         )
                         .await;

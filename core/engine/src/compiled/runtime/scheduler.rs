@@ -16,11 +16,13 @@ pub(super) struct Route {
 impl Route {
     pub(super) fn published(&self, node: &Node, row: usize) -> bool {
         self.active(row)
-            && (node.connected.is_empty()
-                || self
-                    .picks
-                    .get(row)
-                    .is_some_and(|p| p.hits.iter().any(|&i| node.connected[i])))
+            && match &node.op {
+                Op::Switch(s) if !s.connected.is_empty() => {
+                    let picks = self.picks.get(row);
+                    picks.is_some_and(|p| p.hits.iter().any(|&i| s.connected[i]))
+                }
+                _ => true,
+            }
     }
     fn active(&self, r: usize) -> bool {
         self.all || self.active.get(r) == Some(&true)
@@ -118,110 +120,9 @@ impl<'a> Frame<'a> {
                             && (node.edges.is_empty()
                                 || node.edges.iter().any(|e| routes[e.from.0].passes(e, r)))
                     }));
-                    let passes = |edge: usize, r: usize| {
-                        let e = &node.edges[edge];
-                        routes[e.from.0].passes(e, r)
-                    };
                     if node.edges.len() > 1 && !selected.is_empty() {
-                        let shared = node
-                            .join_base
-                            .filter(|_| !cx.mutable && !serial && all_rows.len() == n);
-                        if let Some(base) = shared {
-                            self.data.forward(node.input, base);
-                            self.changed(node.input)
-                        }
-                        let conflict = |r: usize| {
-                            if let Some(base) = shared {
-                                // A single live route does not merge duplicate base keys.
-                                if (0..node.edges.len())
-                                    .filter(|&i| passes(i, r))
-                                    .nth(1)
-                                    .is_none()
-                                {
-                                    return false;
-                                }
-                                if !self.data.flat_row(base, r, None)
-                                    || node.join.iter().any(|f| {
-                                        f.prior.is_some_and(|s| {
-                                            !matches!(self.data.at(s, r), Cell::Missing)
-                                        })
-                                    })
-                                {
-                                    return true;
-                                }
-                            }
-                            node.join.iter().any(|f| {
-                                f.sources.len() > 1
-                                    && f.sources
-                                        .iter()
-                                        .filter(|(e, _)| passes(*e, r))
-                                        .take(2)
-                                        .count()
-                                        > 1
-                            })
-                        };
-                        let mut normal = std::borrow::Cow::Borrowed(selected.as_slice());
-                        let mut fallback = std::borrow::Cow::Borrowed(selected.as_slice());
-                        if node.join_base.is_some() && shared.is_none() {
-                            normal = std::borrow::Cow::Borrowed(&[]);
-                        } else if !node.join.is_empty() {
-                            let exceptions: Vec<_> =
-                                selected.iter().copied().filter(|&r| conflict(r)).collect();
-                            if !exceptions.is_empty() {
-                                normal.to_mut().retain(|&r| !conflict(r))
-                            }
-                            fallback = std::borrow::Cow::Owned(exceptions);
-                        }
-                        if !fallback.is_empty() {
-                            cx.observe(|d| d.records += fallback.len());
-                            self.write(node.input, &fallback, |data, r| {
-                                let mut incoming = node
-                                    .edges
-                                    .iter()
-                                    .filter(|e| routes[e.from.0].passes(e, r))
-                                    .map(|e| data.at(g.nodes[e.from.0].output, r).materialize());
-                                let head = incoming
-                                    .next()
-                                    .filter(|v| v.is_object() || v.is_array())
-                                    .unwrap_or_else(Variable::empty_object);
-                                incoming
-                                    .fold(head, |mut left, right| left.merge_clone(&right))
-                                    .into()
-                            })
-                        }
-                        if !normal.is_empty() {
-                            for f in &node.join {
-                                if let [(edge, source)] = f.sources.as_slice() {
-                                    if !cx.mutable
-                                        && normal.len() == n
-                                        && source.index() < f.target.index()
-                                        && normal.iter().all(|&r| passes(*edge, r))
-                                        && (*edge == 0
-                                            || self.data.present_field(*source)
-                                            || normal
-                                                .iter()
-                                                .all(|&r| !self.data.observe(*source, r).is_null()))
-                                    {
-                                        self.data.forward(f.target, *source);
-                                        self.changed(f.target);
-                                        continue;
-                                    }
-                                }
-                                self.write(f.target, &normal, |data, r| {
-                                    let Some(&(edge, source)) =
-                                        f.sources.iter().find(|(e, _)| passes(*e, r))
-                                    else {
-                                        return f.prior.map(|p| data.at(p, r)).unwrap_or_default();
-                                    };
-                                    let v = data.at(source, r);
-                                    if v.is_null() && (0..edge).any(|e| passes(e, r)) {
-                                        Cell::Missing
-                                    } else {
-                                        v
-                                    }
-                                });
-                            }
-                        }
+                        let whole = !cx.mutable && !serial && all_rows.len() == n;
+                        self.join(g, node, &routes, &selected, whole, cx)
                     }
                     &selected
                 };
@@ -231,36 +132,7 @@ impl<'a> Frame<'a> {
                     routes[index].mark(live, n)
                 }
                 if !live.is_empty() {
-                    if let Some(slot) = node.incoming {
-                        if !cx.mutable
-                            && live.len() == n
-                            // A direct table with no matched rule can have
-                            // linked fields but no record on that row.
-                            && (self.data.list(slot).is_some() || live.iter().all(|&r| self.data.observe(slot, r).is_record()))
-                        {
-                            self.data.forward(node.input, slot);
-                            self.changed(node.input)
-                        } else if let Some(v) = self.data.input_view(slot).filter(|v| {
-                            matches!(v.column(), Column::Struct(_) | Column::List(..))
-                                && matches!(v.selection(), lane::Selection::All)
-                        }) {
-                            self.data.bind_view(node.input, v);
-                        } else {
-                            self.write(node.input, live, |data, r| {
-                                let v = data.at(slot, r);
-                                if v.is_record() || v.list_len().is_some() {
-                                    v
-                                } else {
-                                    Cell::EmptyRecord
-                                }
-                            })
-                        }
-                    }
-                    if node.overlapping && !cx.mutable {
-                        self.write(node.input, live, |data, r| {
-                            data.detached(node.input, r).into()
-                        })
-                    }
+                    self.receive(node, live, cx);
                     let view = history::Published {
                         graph: g,
                         routes: &routes,
@@ -270,19 +142,7 @@ impl<'a> Frame<'a> {
                     let cx = &mut cx.scoped(node.needs_history.then_some(&view));
                     let start = cx.options.trace.then(Instant::now);
                     let mut events = observations.as_deref_mut();
-                    if let Some(select) = &node.select {
-                        if select.projection().is_none() {
-                            let out = self.eval(select, live, Site::Node(node), cx);
-                            self.scatter(node.arg, live, out)
-                        } else if !self.data.record_scope(node.input)
-                            && live
-                                .iter()
-                                .any(|&r| !self.data.observe(node.input, r).is_record())
-                        {
-                            let out = self.eval(select, live, Site::Node(node), cx);
-                            self.data.recycle(out)
-                        }
-                    }
+                    self.argument(node, live, cx);
                     let remaining;
                     let active = if self.failed == before {
                         live
@@ -331,30 +191,7 @@ impl<'a> Frame<'a> {
                     }
                     if let (Some(start), Some(events)) = (start, events) {
                         let perf = start.elapsed().as_nanos() as u64;
-                        for &r in live {
-                            if matches!(&node.op,Op::Assign(list) if list.iter().any(|a|cx.code[a.source.id.0].as_ref().is_ok_and(lane::Program::has_steps)))
-                            {
-                                events[r].detailed = true;
-                            }
-                            let event = NodeEvent {
-                                model: node.model.clone(),
-                                incoming: node
-                                    .edges
-                                    .iter()
-                                    .filter(|e| g.straight || routes[e.from.0].passes(e, r))
-                                    .map(|e| g.nodes[e.from.0].model.id.clone())
-                                    .collect(),
-                                perf,
-                                slots: (node.input, node.output),
-                                values: Default::default(),
-                                error: self.errors[r].as_ref().map(|e| e.to_string()),
-                                detail: std::mem::take(&mut events[r]),
-                            };
-                            if cx.mutable {
-                                event.resolve(&self.data, r, true)
-                            }
-                            self.traces[r].record(Event::Node(event))
-                        }
+                        self.record(g, node, &routes, live, events, perf, cx)
                     }
                     if !g.straight && matches!(node.model.kind, Kind::OutputNode { .. }) {
                         for &r in live {
@@ -364,12 +201,10 @@ impl<'a> Frame<'a> {
                 }
                 if !g.straight {
                     if !choices.is_empty() {
-                        if !node.fanout.is_empty() {
-                            for &r in live {
-                                for &hit in &choices[r].hits {
-                                    for id in &node.fanout[hit] {
-                                        routes[id.0].selected.push(r)
-                                    }
+                        if let Op::Switch(s) = &node.op {
+                            for &r in live.iter().filter(|_| !s.fanout.is_empty()) {
+                                for id in choices[r].hits.iter().flat_map(|&i| &s.fanout[i]) {
+                                    routes[id.0].selected.push(r)
                                 }
                             }
                         }
@@ -391,7 +226,207 @@ impl<'a> Frame<'a> {
             }
             cx.leave(opened);
         }
-        if !g.straight && g.terminals.len() == 1 && g.nodes[g.terminals[0].0].output == g.result {
+        if !g.straight {
+            self.finish(g, rows, &routes);
+            self.routing.push(Routing {
+                routes,
+                stopped,
+                selected,
+            })
+        }
+    }
+    fn join(
+        &mut self,
+        g: &Graph,
+        node: &Node,
+        routes: &[Route],
+        selected: &[usize],
+        whole: bool,
+        cx: &mut Context,
+    ) {
+        let n = self.data.len();
+        let passes = |edge: usize, r: usize| {
+            let e = &node.edges[edge];
+            routes[e.from.0].passes(e, r)
+        };
+        let shared = node.join_base.filter(|_| whole);
+        if let Some(base) = shared {
+            self.data.forward(node.input, base);
+            self.changed(node.input)
+        }
+        let conflict = |r: usize| {
+            if let Some(base) = shared {
+                // A single live route does not merge duplicate base keys.
+                if (0..node.edges.len())
+                    .filter(|&i| passes(i, r))
+                    .nth(1)
+                    .is_none()
+                {
+                    return false;
+                }
+                if !self.data.flat_row(base, r, None)
+                    || node.join.iter().any(|f| {
+                        f.prior
+                            .is_some_and(|s| !matches!(self.data.at(s, r), Cell::Missing))
+                    })
+                {
+                    return true;
+                }
+            }
+            node.join.iter().any(|f| {
+                f.sources.len() > 1
+                    && f.sources
+                        .iter()
+                        .filter(|(e, _)| passes(*e, r))
+                        .take(2)
+                        .count()
+                        > 1
+            })
+        };
+        let mut normal = std::borrow::Cow::Borrowed(selected);
+        let mut fallback = std::borrow::Cow::Borrowed(selected);
+        if node.join_base.is_some() && shared.is_none() {
+            normal = std::borrow::Cow::Borrowed(&[]);
+        } else if !node.join.is_empty() {
+            let exceptions: Vec<_> = selected.iter().copied().filter(|&r| conflict(r)).collect();
+            if !exceptions.is_empty() {
+                normal.to_mut().retain(|&r| !conflict(r))
+            }
+            fallback = std::borrow::Cow::Owned(exceptions);
+        }
+        if !fallback.is_empty() {
+            cx.observe(|d| d.records += fallback.len());
+            self.write(node.input, &fallback, |data, r| {
+                let mut incoming = node
+                    .edges
+                    .iter()
+                    .filter(|e| routes[e.from.0].passes(e, r))
+                    .map(|e| data.at(g.nodes[e.from.0].output, r).materialize());
+                let head = incoming
+                    .next()
+                    .filter(|v| v.is_object() || v.is_array())
+                    .unwrap_or_else(Variable::empty_object);
+                incoming
+                    .fold(head, |mut left, right| left.merge_clone(&right))
+                    .into()
+            })
+        }
+        if !normal.is_empty() {
+            for f in &node.join {
+                if let [(edge, source)] = f.sources.as_slice() {
+                    if !cx.mutable
+                        && normal.len() == n
+                        && source.index() < f.target.index()
+                        && normal.iter().all(|&r| passes(*edge, r))
+                        && (*edge == 0
+                            || self.data.present_field(*source)
+                            || normal
+                                .iter()
+                                .all(|&r| !self.data.observe(*source, r).is_null()))
+                    {
+                        self.data.forward(f.target, *source);
+                        self.changed(f.target);
+                        continue;
+                    }
+                }
+                self.write(f.target, &normal, |data, r| {
+                    let Some(&(edge, source)) = f.sources.iter().find(|(e, _)| passes(*e, r))
+                    else {
+                        return f.prior.map(|p| data.at(p, r)).unwrap_or_default();
+                    };
+                    let v = data.at(source, r);
+                    if v.is_null() && (0..edge).any(|e| passes(e, r)) {
+                        Cell::Missing
+                    } else {
+                        v
+                    }
+                });
+            }
+        }
+    }
+    fn receive(&mut self, node: &Node, live: &[usize], cx: &Context) {
+        if let Some(slot) = node.incoming {
+            if !cx.mutable
+                && live.len() == self.data.len()
+                // A direct table with no matched rule can have
+                // linked fields but no record on that row.
+                && (self.data.list(slot).is_some() || live.iter().all(|&r| self.data.observe(slot, r).is_record()))
+            {
+                self.data.forward(node.input, slot);
+                self.changed(node.input)
+            } else if let Some(v) = self.data.input_view(slot).filter(|v| {
+                matches!(v.column(), Column::Struct(_) | Column::List(..))
+                    && matches!(v.selection(), lane::Selection::All)
+            }) {
+                self.data.bind_view(node.input, v);
+            } else {
+                self.write(node.input, live, |data, r| {
+                    let v = data.at(slot, r);
+                    if v.is_record() || v.list_len().is_some() {
+                        v
+                    } else {
+                        Cell::EmptyRecord
+                    }
+                })
+            }
+        }
+        if !cx.mutable && node.op.assignments().is_some_and(|a| a.overlapping) {
+            self.write(node.input, live, |data, r| {
+                data.detached(node.input, r).into()
+            })
+        }
+    }
+    fn argument(&mut self, node: &Node, live: &[usize], cx: &mut Context) {
+        let Some(select) = &node.select else { return };
+        if select.projection().is_none() {
+            let out = self.eval(select, live, Site::Node(node), cx);
+            self.scatter(node.arg, live, out)
+        } else if !self.data.record_scope(node.input)
+            && live
+                .iter()
+                .any(|&r| !self.data.observe(node.input, r).is_record())
+        {
+            let out = self.eval(select, live, Site::Node(node), cx);
+            self.data.recycle(out)
+        }
+    }
+    fn record(
+        &mut self,
+        g: &Graph,
+        node: &Node,
+        routes: &[Route],
+        live: &[usize],
+        events: &mut [Observation],
+        perf: u64,
+        cx: &Context,
+    ) {
+        for &r in live {
+            if matches!(&node.op,Op::Assign(list) if list.iter().any(|a|cx.code[a.source.id.0].as_ref().is_ok_and(lane::Program::has_steps)))
+            {
+                events[r].detailed = true;
+            }
+            let event = NodeEvent {
+                model: node.model.clone(),
+                incoming: node
+                    .edges
+                    .iter()
+                    .filter(|e| g.straight || routes[e.from.0].passes(e, r))
+                    .map(|e| g.nodes[e.from.0].model.id.clone())
+                    .collect(),
+                perf,
+                slots: (node.input, node.output),
+                values: Default::default(),
+                error: self.errors[r].as_ref().map(|e| e.to_string()),
+                detail: std::mem::take(&mut events[r]),
+            };
+            if cx.mutable {
+                event.resolve(&self.data, r, true)
+            }
+            self.traces[r].record(Event::Node(event))
+        }
+    }
+    fn finish(&mut self, g: &Graph, rows: &[usize], routes: &[Route]) {
+        if g.terminals.len() == 1 && g.nodes[g.terminals[0].0].output == g.result {
             let missing: Vec<_> = rows
                 .iter()
                 .copied()
@@ -401,11 +436,10 @@ impl<'a> Frame<'a> {
                 self.write(g.result, &missing, |_, _| Cell::EmptyRecord)
             }
         }
-        if !g.straight
-            && !g
-                .terminals
-                .iter()
-                .any(|id| g.nodes[id.0].output == g.result)
+        if !g
+            .terminals
+            .iter()
+            .any(|id| g.nodes[id.0].output == g.result)
         {
             self.write(g.result, rows, |data, r| {
                 let mut result = Variable::empty_object();
@@ -415,13 +449,6 @@ impl<'a> Frame<'a> {
                     }
                 }
                 result.into()
-            })
-        }
-        if !g.straight {
-            self.routing.push(Routing {
-                routes,
-                stopped,
-                selected,
             })
         }
     }
@@ -549,7 +576,9 @@ impl<'a> Frame<'a> {
                     self.fail(r, node.error(message.clone()))
                 }
             }
-            Op::Host => self.host(node, rows, depth, obs, cx).await,
+            Op::Schema(_) | Op::Function(_) | Op::Custom => {
+                self.host(node, rows, depth, obs, cx).await
+            }
             Op::Assert(..) => unreachable!(),
         }
         vec![]
@@ -558,12 +587,12 @@ impl<'a> Frame<'a> {
     // Only waive the item barrier if a previous item cannot fail or
     // mutate the next one. Draws remain in the ordinary request interval.
     fn total_items(&self, node: &Node, domain: &[usize], cx: &Context) -> bool {
-        if node.overlapping || node.effects == 0 {
+        if node.effects == 0 {
             return false;
         }
         let check = |n: &Node| {
             n.op.assignments().is_some_and(|list| {
-                !n.overlapping
+                !list.overlapping
                     && list.iter().all(|a| {
                         (!a.source.ordered
                             || cx.code[a.source.id.0]

@@ -118,11 +118,35 @@ pub(super) struct Assignment {
 }
 pub(super) enum Op {
     Bind,
-    Assign(Vec<Assignment>),
+    Assign(Assign),
     Switch(Switch),
     Assert(Target, Vec<Condition>),
     Call(Child),
-    Host,
+    Schema(Box<Schema>),
+    Function(Script),
+    Custom,
+}
+#[derive(Default)]
+pub(super) struct Assign {
+    pub list: Vec<Assignment>,
+    pub span: Span,
+    pub overlapping: bool,
+}
+impl std::ops::Deref for Assign {
+    type Target = [Assignment];
+    fn deref(&self) -> &[Assignment] {
+        &self.list
+    }
+}
+pub(super) struct Schema {
+    pub validation: Option<compiler::Validation>,
+    pub salt: u64,
+    pub error: Option<String>,
+}
+#[derive(Default)]
+pub(super) struct Script {
+    pub handler: Option<compiler::Handler>,
+    pub bytecode: Option<Arc<Bytecode>>,
 }
 pub(super) enum Child {
     Linked(Box<Graph>),
@@ -135,8 +159,9 @@ pub(super) struct Condition {
     pub expr: Expr,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum Mode {
+    #[default]
     First,
     Collect,
     Fields,
@@ -144,6 +169,7 @@ pub(super) enum Mode {
     Route,
     Routes,
 }
+#[derive(Default)]
 pub(super) struct Switch {
     pub mode: Mode,
     pub predicates: usize,
@@ -152,6 +178,8 @@ pub(super) struct Switch {
     pub outputs: Vec<Field>,
     pub cases: Vec<Case>,
     pub dispatch: Option<Box<compiler::Dispatch>>,
+    pub connected: Vec<bool>,
+    pub fanout: Vec<Vec<NodeId>>,
 }
 pub(super) struct Input {
     pub id: Name,
@@ -163,6 +191,7 @@ pub(super) struct Field {
     pub target: Target,
     pub collect: bool,
 }
+#[derive(Default)]
 pub(super) struct Case {
     pub duplicates: usize,
     pub shares: Option<usize>,
@@ -206,11 +235,6 @@ impl Node {
     }
 }
 pub(super) struct Node {
-    pub fanout: Vec<Vec<NodeId>>,
-    pub connected: Vec<bool>,
-    pub script: Option<compiler::Handler>,
-    pub bytecode: Option<Arc<Bytecode>>,
-    pub span: Span,
     pub effects: usize,
     pub ordered_items: bool,
     pub model: Arc<trace::Model>,
@@ -230,10 +254,6 @@ pub(super) struct Node {
     pub join_base: Option<Slot>,
     pub wrap: Option<Slot>,
     pub patches: Vec<(Slot, Slot, Slot)>,
-    pub validation: Option<compiler::Validation>,
-    pub schema_salt: u64,
-    pub schema_error: Option<String>,
-    pub overlapping: bool,
     pub retain: bool,
 }
 

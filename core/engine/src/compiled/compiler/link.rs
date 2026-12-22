@@ -217,12 +217,9 @@ impl Compiler {
                     })
                     .collect();
                 Case {
-                    duplicates: 0,
-                    shares: None,
-                    keyed: false,
                     tests,
                     values,
-                    needs: Vec::new(),
+                    ..Default::default()
                 }
             })
             .collect();
@@ -281,13 +278,13 @@ impl Compiler {
             }
         }
         Switch {
-            mode,
             predicates,
             reference,
             inputs,
             outputs,
+            mode,
             cases,
-            dispatch: None,
+            ..Default::default()
         }
     }
 }

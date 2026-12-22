@@ -143,7 +143,10 @@ impl Program {
                     if !e.key.is_empty() && !e.value.is_empty() {
                         assignments.push(compiler.assignment(scope, scope.input, &e.key, &e.value));
                     }
-                    Op::Assign(assignments)
+                    Op::Assign(Assign {
+                        list: assignments,
+                        ..Default::default()
+                    })
                 }
                 BlockKind::Assertion(a) => {
                     let conditions = a
@@ -169,29 +172,24 @@ impl Program {
                                 .map(|path| demand.read(path))
                                 .collect();
                             Case {
-                                duplicates: 0,
-                                shares: None,
-                                keyed: false,
                                 tests: vec![(!arm.condition.is_empty())
                                     .then(|| compiler.expression(scope, &arm.condition))],
                                 values: vec![(!arm.value.is_empty())
                                     .then(|| compiler.expression(scope, &arm.value))],
                                 needs: vec![reads],
+                                ..Default::default()
                             }
                         })
                         .collect();
                     Op::Switch(Switch {
-                        mode: Mode::Match,
-                        reference: None,
-                        predicates: 0,
-                        inputs: vec![],
                         outputs: vec![Field {
                             id: m.key.clone(),
                             target: compiler.target(scope.input, &m.key),
                             collect: false,
                         }],
+                        mode: Mode::Match,
                         cases,
-                        dispatch: None,
+                        ..Default::default()
                     })
                 }
                 BlockKind::DecisionTable(table) => {

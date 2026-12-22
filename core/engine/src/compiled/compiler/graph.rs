@@ -133,6 +133,246 @@ impl Compiler {
         (order, joins)
     }
 
+    fn edges(
+        model: &GraphContent,
+        node: &DecisionNode,
+        nodes: &[Node],
+        ids: &HashMap<Name, NodeId>,
+    ) -> Vec<Edge> {
+        use DecisionNodeKind::SwitchNode;
+        let mut edges = Vec::new();
+        for e in model.edges.iter().rev().filter(|e| e.target_id == node.id) {
+            let from: NodeId = ids[&e.source_id];
+            let branch = match &nodes[from.0].model.kind {
+                SwitchNode { content } => {
+                    let mut arms = content.statements.iter();
+                    let arm = arms.position(|s| Some(&s.id) == e.source_handle.as_ref());
+                    Some(arm.unwrap_or(usize::MAX))
+                }
+                _ => None,
+            };
+            edges.push(Edge {
+                from,
+                branch,
+                branches: vec![],
+            });
+        }
+        // First-hit arms routed to a common successor are one edge.
+        if edges.len() > 1 && edges.iter().all(|e| e.from == edges[0].from) {
+            if let Op::Switch(s) = &nodes[edges[0].from.0].op {
+                if s.mode == Mode::Route {
+                    let mut mask = vec![false; s.cases.len()];
+                    for e in &edges {
+                        if let Some(bit) = e.branch.and_then(|i| mask.get_mut(i)) {
+                            *bit = true
+                        }
+                    }
+                    edges.truncate(1);
+                    edges[0].branches = mask;
+                }
+            }
+        }
+        edges
+    }
+    fn overlapping(content: &ExpressionNodeContent) -> bool {
+        let mut keys: Vec<&str> = Vec::new();
+        content
+            .expressions
+            .iter()
+            .filter(|e| !e.key.is_empty() && !e.value.is_empty())
+            .any(|e| {
+                let within = |k: &&str| {
+                    let rest = e.key.strip_prefix(k);
+                    rest.is_some_and(|rest| rest.starts_with('.'))
+                };
+                let overlaps = keys.iter().any(within);
+                keys.push(&e.key);
+                overlaps
+            })
+    }
+    fn schema(
+        &mut self,
+        node: &DecisionNode,
+        schema: &serde_json::Value,
+        salt: u64,
+        mut error: Option<String>,
+        input: Slot,
+    ) -> Schema {
+        use crate::nodes::validator_cache::ValidatorCache;
+        if error.is_none() {
+            let key = ValidatorCache::key(&node.id, &node.name, salt);
+            let validator = self.validators.get_or_insert(key, schema);
+            error = validator.err().map(|e| e.to_string());
+        }
+        let validation = match &error {
+            None => Validation::link(schema, &mut self.slots, input),
+            Some(_) => None,
+        };
+        Schema {
+            validation,
+            salt,
+            error,
+        }
+    }
+    async fn child(
+        &mut self,
+        key: &Name,
+        loader: &DynamicLoader,
+        input: Slot,
+        stack: &mut Vec<Name>,
+    ) -> Child {
+        let child = if stack.contains(key) || stack.len() >= 32 {
+            None
+        } else {
+            loader.load_sync(key)
+        };
+        let Some(Ok(child)) = child else {
+            self.effects += 1;
+            self.isolate |= self.aliased;
+            self.shared_state = true;
+            return Child::Dynamic(key.clone());
+        };
+        let DecisionContent::Graph(child) = child.as_ref() else {
+            return Child::Invalid(format!("sub-decision '{key}' is a policy, expected graph"));
+        };
+        stack.push(key.clone());
+        let linked = Box::pin(self.graph(child.clone(), loader, input, stack)).await;
+        stack.pop();
+        match linked {
+            Ok(g) => Child::Linked(Box::new(g)),
+            Err(e) => Child::Invalid(e.to_string()),
+        }
+    }
+    fn patches(
+        &mut self,
+        path: Option<&Name>,
+        op: &Op,
+        input: Slot,
+        value: Slot,
+        output: Slot,
+    ) -> Vec<(Slot, Slot, Slot)> {
+        let named = |&src: &Slot| match &self.slots[src].step {
+            Step::Field(k) => Some((k.as_str().into(), src)),
+            _ => None,
+        };
+        let fields: Vec<_> = match (path, op) {
+            (Some(key), _) if key.is_empty() || key.contains('.') => vec![],
+            (Some(key), _) => vec![(key.clone(), value)],
+            (_, Op::Assign(_))
+            | (
+                _,
+                Op::Switch(Switch {
+                    mode: Mode::First, ..
+                }),
+            ) => {
+                let children = self.slots.children(value).iter();
+                children.filter_map(named).collect()
+            }
+            _ => vec![],
+        };
+        let mut patches = vec![];
+        for (key, src) in fields {
+            let target = self.slots.field(output, &key);
+            let patch = (target, self.slots.field(input, &key), src);
+            if !patches.contains(&patch) {
+                patches.push(patch)
+            }
+        }
+        patches
+    }
+    fn join(
+        &mut self,
+        nodes: &[Node],
+        edges: &[Edge],
+        join_base: Option<Slot>,
+        input: Slot,
+    ) -> Vec<JoinField> {
+        let mut join: Vec<JoinField> = vec![];
+        if edges.len() < 2 {
+            return join;
+        }
+        for (k, edge) in edges.iter().enumerate() {
+            let prev = &nodes[edge.from.0];
+            if join_base.is_none()
+                && prev.output != prev.value
+                && prev.wrap.is_none()
+                && (prev.list.is_none()
+                    || prev.attrs.pass_through
+                    || prev.attrs.output_path.as_deref().is_none_or(str::is_empty))
+            {
+                return vec![];
+            }
+            // A wrapper publishes exactly one root field, regardless
+            // of whether its producer is a call, a loop or a table.
+            let mut fields = Vec::new();
+            if let Some(path) = prev.attrs.output_path.as_deref().filter(|p| !p.is_empty()) {
+                fields.push(path);
+            } else if let Op::Assign(a) = &prev.op {
+                fields.extend(a.iter().map(|a| a.target.path.as_ref()));
+            } else {
+                return vec![];
+            }
+            for path in fields {
+                let key = path.split('.').next().expect("field");
+                let target = self.slots.field(input, key);
+                let source = (k, self.slots.field(prev.output, key));
+                if let Some(f) = join.iter_mut().find(|f| f.target == target) {
+                    if !f.sources.contains(&source) {
+                        f.sources.push(source)
+                    }
+                } else {
+                    join.push(JoinField {
+                        prior: join_base.map(|base| self.slots.field(base, key)),
+                        target,
+                        sources: vec![source],
+                    })
+                }
+            }
+        }
+        join
+    }
+    fn visits(
+        model: &GraphContent,
+        nodes: &[Node],
+        ids: &HashMap<Name, NodeId>,
+        order: &[usize],
+        joins: &[(usize, usize)],
+    ) -> Vec<Visit> {
+        use DecisionNodeKind::{OutputNode, SwitchNode};
+        let mut visits = Vec::new();
+        // With two live arms the first one demands the second before
+        // continuing. With only the second live, its intervening siblings
+        // run first. Keep the two selections disjoint at execution.
+        for (index, &source) in order.iter().enumerate() {
+            let node = NodeId(index);
+            visits.push(Visit { node, after: None });
+            for &(_, join) in joins.iter().filter(|(prior, _)| *prior == source) {
+                let target = ids[&model.nodes[join].id];
+                let inbound = &nodes[target.0].edges;
+                if inbound.len() != 2 || !inbound.iter().any(|e| e.from == node) {
+                    continue;
+                }
+                let Some(other) = inbound.iter().map(|e| e.from).find(|id| id.0 > index + 1) else {
+                    continue;
+                };
+                if nodes[other.0].edges.iter().any(|e| e.from.0 > index)
+                    || [other, target].iter().any(|id| {
+                        matches!(
+                            nodes[id.0].model.kind,
+                            SwitchNode { .. } | OutputNode { .. }
+                        )
+                    })
+                {
+                    continue;
+                }
+                visits.extend([other, target].map(|id| Visit {
+                    node: id,
+                    after: Some(node),
+                }))
+            }
+        }
+        visits
+    }
     async fn graph(
         &mut self,
         mut model: Arc<GraphContent>,
@@ -187,40 +427,9 @@ impl Compiler {
                 }
             }
             let id = NodeId(nodes.len());
-            let mut edges = Vec::new();
-            for e in model.edges.iter().rev().filter(|e| e.target_id == node.id) {
-                let from: NodeId = ids[&e.source_id];
-                let branch = match &nodes[from.0].model.kind {
-                    SwitchNode { content } => Some(
-                        content
-                            .statements
-                            .iter()
-                            .position(|s| Some(&s.id) == e.source_handle.as_ref())
-                            .unwrap_or(usize::MAX),
-                    ),
-                    _ => None,
-                };
-                edges.push(Edge {
-                    from,
-                    branch,
-                    branches: vec![],
-                });
-            }
-            // First-hit arms routed to a common successor are one edge.
-            if edges.len() > 1 && edges.iter().all(|e| e.from == edges[0].from) {
-                if let Op::Switch(s) = &nodes[edges[0].from.0].op {
-                    if s.mode == Mode::Route {
-                        let mut mask = vec![false; s.cases.len()];
-                        for e in &edges {
-                            if let Some(bit) = e.branch.and_then(|i| mask.get_mut(i)) {
-                                *bit = true
-                            }
-                        }
-                        edges.truncate(1);
-                        edges[0].branches = mask;
-                    }
-                }
-            }
+            let outgoing = model.edges.iter().filter(|e| e.source_id == node.id);
+            let outgoing: Vec<_> = outgoing.map(|e| &e.source_handle).collect();
+            let edges = Self::edges(&model, &node, &nodes, &ids);
             let input = match edges.as_slice() {
                 [] if matches!(node.kind, InputNode { .. }) => root,
                 [] => self.slots.scope(),
@@ -236,20 +445,8 @@ impl Compiler {
                 DecisionNode { content } => content.transform_attributes.clone(),
                 _ => Default::default(),
             };
-            let overlapping = matches!(&node.kind, ExpressionNode { content } if {
-                let mut keys: Vec<&str> = Vec::new();
-                content
-                    .expressions
-                    .iter()
-                    .filter(|e| !e.key.is_empty() && !e.value.is_empty())
-                    .any(|e| {
-                        let overlaps = keys.iter().any(|k| {
-                            e.key.strip_prefix(k).is_some_and(|rest| rest.starts_with('.'))
-                        });
-                        keys.push(&e.key);
-                        overlaps
-                    })
-            });
+            let overlapping =
+                matches!(&node.kind, ExpressionNode { content } if Self::overlapping(content));
             // Only arrays and records pass intact between nodes. Keep the original
             // slot for history and trace, even when the incoming value is scalar.
             let incoming = match edges.as_slice() {
@@ -267,11 +464,7 @@ impl Compiler {
                 }
                 _ => None,
             };
-            let input = if incoming.is_some() {
-                self.slots.scope()
-            } else {
-                input
-            };
+            let input = incoming.map_or(input, |_| self.slots.scope());
             if enabled && !straight {
                 names.clear();
                 let mut incoming = edges.as_slice();
@@ -308,13 +501,11 @@ impl Compiler {
                 Some(e) => e.projection().unwrap_or_else(|| self.slots.scope()),
                 None => input,
             };
-            let each = matches!(attrs.execution_mode, TransformExecutionMode::Loop)
-                .then(|| self.slots.scope());
-            let each = each.map(|s| {
-                nodes
-                    .iter()
-                    .find(|prev| prev.list == Some(arg))
-                    .map_or(s, |prev| prev.item_result())
+            let looped = matches!(attrs.execution_mode, TransformExecutionMode::Loop);
+            let each = looped.then(|| {
+                let item = self.slots.scope();
+                let previous = nodes.iter().find(|prev| prev.list == Some(arg));
+                previous.map_or(item, |prev| prev.item_result())
             });
             if let Some(nodes) = scope.nodes.as_mut() {
                 nodes.items = each.is_some()
@@ -325,41 +516,26 @@ impl Compiler {
                 [] => shared_input,
                 edges => edges.iter().any(|e| aliased[e.from.0]),
             };
-            let mut script = None;
-            let mut bytecode = None;
-            let schema_salt = salt ^ (history.index() as u64).rotate_left(32);
-            let schema = match &node.kind {
-                InputNode { content } => content.schema.as_deref(),
-                OutputNode { content } => content.schema.as_deref(),
-                _ => None,
-            };
-            let mut schema_error = schema_error.clone();
-            let validation = schema
-                .filter(|_| schema_error.is_none())
-                .and_then(|schema| {
-                    let key = crate::nodes::validator_cache::ValidatorCache::key(
-                        &node.id,
-                        &node.name,
-                        schema_salt,
-                    );
-                    if let Err(err) = self.validators.get_or_insert(key, schema) {
-                        schema_error = Some(err.to_string());
-                        return None;
-                    }
-                    Validation::link(schema, &mut self.slots, input)
-                });
             let mut op = match &node.kind {
-                InputNode { content } if content.schema.is_none() => {
-                    value = input;
-                    Op::Bind
+                InputNode {
+                    content: InputNodeContent { schema },
                 }
-                OutputNode { content } if content.schema.is_none() => {
-                    value = input;
-                    Op::Bind
-                }
-                OutputNode { .. } if validation.is_some() => {
-                    value = input;
-                    Op::Host
+                | OutputNode {
+                    content: OutputNodeContent { schema },
+                } => {
+                    let output = matches!(node.kind, OutputNode { .. });
+                    if let Some(schema) = schema {
+                        let salt = salt ^ (history.index() as u64).rotate_left(32);
+                        let error = schema_error.clone();
+                        let schema = self.schema(&node, schema, salt, error, input);
+                        if output && schema.validation.is_some() {
+                            value = input
+                        }
+                        Op::Schema(Box::new(schema))
+                    } else {
+                        value = input;
+                        Op::Bind
+                    }
                 }
                 SwitchNode { content } => {
                     value = input;
@@ -367,41 +543,54 @@ impl Compiler {
                         .statements
                         .iter()
                         .map(|s| Case {
-                            duplicates: 0,
-                            shares: None,
-                            keyed: false,
                             tests: vec![(!s.condition.is_empty())
                                 .then(|| self.expression(scope, &s.condition))],
-                            values: vec![],
-                            needs: vec![],
+                            ..Default::default()
                         })
                         .collect();
                     let mode = match content.hit_policy {
                         SwitchStatementHitPolicy::First => Mode::Route,
                         _ => Mode::Routes,
                     };
+                    let linked = |s: &SwitchStatement| {
+                        outgoing.iter().any(|handle| handle.as_ref() == Some(&s.id))
+                    };
+                    let mut connected = vec![];
+                    if !outgoing.is_empty() {
+                        connected.extend(content.statements.iter().map(linked))
+                    }
                     Op::Switch(Switch {
                         mode,
-                        reference: None,
-                        predicates: 0,
                         cases,
-                        inputs: vec![],
-                        outputs: vec![],
-                        dispatch: None,
+                        connected,
+                        ..Default::default()
                     })
                 }
                 ExpressionNode { content } => {
                     scope.dollar = None;
-                    let mut assignments: Vec<Assignment> = Vec::new();
+                    let mut list: Vec<Assignment> = Vec::new();
                     for e in content
                         .expressions
                         .iter()
                         .filter(|e| !e.key.is_empty() && !e.value.is_empty())
                     {
-                        assignments.push(self.assignment(scope, value, &e.key, &e.value));
+                        list.push(self.assignment(scope, value, &e.key, &e.value));
                         scope.dollar = Some(value);
                     }
-                    Op::Assign(assignments)
+                    let draws = |a: &Assignment| {
+                        let code = self.code[a.source.id.0].as_ref();
+                        (usize::from(code.is_ok_and(lane::Program::draws)), false)
+                    };
+                    let span = if self.effects - prior_effects > 1 {
+                        Span::plan(list.iter().map(draws))
+                    } else {
+                        Span::default()
+                    };
+                    Op::Assign(Assign {
+                        list,
+                        span,
+                        overlapping,
+                    })
                 }
                 DecisionTableNode { content } => {
                     let mode = if content.hit_policy == DecisionTableHitPolicy::Collect {
@@ -424,59 +613,30 @@ impl Compiler {
                     Op::Switch(self.table(scope, mode, &content.inputs, outputs, &content.rules))
                 }
                 DecisionNode { content } => {
-                    let key = &content.key;
-                    let child = if stack.contains(key) || stack.len() >= 32 {
-                        None
-                    } else {
-                        loader.load_sync(key)
-                    };
                     self.aliased =
                         received || select.as_ref().is_some_and(|e| e.projection().is_none());
-                    let callee = match child {
-                        None | Some(Err(_)) => {
-                            self.effects += 1;
-                            self.isolate |= self.aliased;
-                            self.shared_state = true;
-                            Child::Dynamic(key.clone())
-                        }
-                        Some(Ok(child)) => match child.as_ref() {
-                            DecisionContent::Policy(_) => Child::Invalid(format!(
-                                "sub-decision '{key}' is a policy, expected graph"
-                            )),
-                            DecisionContent::Graph(child) => {
-                                stack.push(key.clone());
-                                let linked =
-                                    Box::pin(self.graph(child.clone(), loader, scope.input, stack))
-                                        .await;
-                                stack.pop();
-                                match linked {
-                                    Ok(g) => {
-                                        value = g.result;
-                                        Child::Linked(Box::new(g))
-                                    }
-                                    Err(e) => Child::Invalid(e.to_string()),
-                                }
-                            }
-                        },
-                    };
-                    Op::Call(callee)
+                    let child = self.child(&content.key, loader, scope.input, stack).await;
+                    if let Child::Linked(g) = &child {
+                        value = g.result
+                    }
+                    Op::Call(child)
                 }
-                _ => {
-                    if let FunctionNode {
-                        content: FunctionNodeContent::Version2(content),
-                    } = &node.kind
-                    {
+                FunctionNode { content } => {
+                    self.effects += 1;
+                    let mut script = Script::default();
+                    if let FunctionNodeContent::Version2(content) = content {
                         let compiled = self.script(&node.id, &content.source);
-                        script = compiled.handler.clone();
-                        bytecode = compiled.code.clone();
-                        self.shared_state |= script.is_none();
-                        self.isolate |=
-                            received && script.as_ref().is_none_or(|s| s.fields.len() > 1);
+                        script.handler = compiled.handler.clone();
+                        script.bytecode = compiled.code.clone();
+                        let handler = script.handler.as_ref();
+                        self.shared_state |= handler.is_none();
+                        self.isolate |= received && handler.is_none_or(|s| s.fields.len() > 1);
                     }
-                    if matches!(node.kind, FunctionNode { .. } | CustomNode { .. }) {
-                        self.effects += 1;
-                    }
-                    Op::Host
+                    Op::Function(script)
+                }
+                CustomNode { .. } => {
+                    self.effects += 1;
+                    Op::Custom
                 }
             };
             self.optimize(&mut op);
@@ -506,68 +666,24 @@ impl Compiler {
             } else {
                 value
             };
-            if !model.edges.iter().any(|e| e.source_id == node.id) {
+            if outgoing.is_empty() {
                 terminals.push((i, id));
             }
+            let path = attrs.output_path.as_ref();
             let list = each
                 .filter(|_| {
-                    !attrs.pass_through
-                        || attrs.output_path.is_none()
-                        || attrs
-                            .output_path
-                            .as_ref()
-                            .is_some_and(|p| !p.is_empty() && !p.contains('.'))
+                    !attrs.pass_through || path.is_none_or(|p| !p.is_empty() && !p.contains('.'))
                 })
-                .map(|_| {
-                    attrs
-                        .output_path
-                        .as_ref()
-                        .map_or(output, |p| self.path(output, p))
-                });
-            let wrap = if each.is_none() && !attrs.pass_through {
-                attrs
-                    .output_path
-                    .as_ref()
-                    .filter(|p| !p.is_empty())
-                    .map(|p| self.path(output, p))
+                .map(|_| path.map_or(output, |p| self.path(output, p)));
+            let wrap = path
+                .filter(|p| each.is_none() && !attrs.pass_through && !p.is_empty())
+                .map(|p| self.path(output, p));
+            let patches = if attrs.pass_through && !overlapping {
+                let path = path.filter(|_| each.is_none());
+                self.patches(path, &op, each.unwrap_or(input), value, output)
             } else {
-                None
+                vec![]
             };
-            let mut patches = vec![];
-            if attrs.pass_through && !overlapping {
-                let outputs: Vec<_> = self
-                    .slots
-                    .children(value)
-                    .iter()
-                    .filter_map(|&src| {
-                        let Step::Field(k) = &self.slots[src].step else {
-                            return None;
-                        };
-                        Some((k.clone(), src))
-                    })
-                    .collect();
-                let mut field = |key: &str, src: Slot| {
-                    let patch = (
-                        self.slots.field(output, key),
-                        self.slots.field(each.unwrap_or(input), key),
-                        src,
-                    );
-                    if !patches.contains(&patch) {
-                        patches.push(patch)
-                    }
-                };
-                if let Some(key) = attrs.output_path.as_deref().filter(|_| each.is_none()) {
-                    if !key.is_empty() && !key.contains('.') {
-                        field(key, value)
-                    }
-                } else if matches!(&op, Op::Assign(_))
-                    || matches!(&op,Op::Switch(s) if s.mode==Mode::First)
-                {
-                    for (key, src) in outputs {
-                        field(&key, src)
-                    }
-                }
-            }
             let join_base = edges.first().map(|e| nodes[e.from.0].input).filter(|base| {
                 edges.len() > 1
                     && edges.iter().all(|e| {
@@ -575,98 +691,16 @@ impl Compiler {
                         prior.input == *base && prior.each.is_none() && !prior.patches.is_empty()
                     })
             });
-            let mut join: Vec<JoinField> = vec![];
-            if edges.len() > 1 {
-                for (k, edge) in edges.iter().enumerate() {
-                    let prev = &nodes[edge.from.0];
-                    if join_base.is_none()
-                        && prev.output != prev.value
-                        && prev.wrap.is_none()
-                        && (prev.list.is_none()
-                            || prev.attrs.pass_through
-                            || prev.attrs.output_path.as_deref().is_none_or(str::is_empty))
-                    {
-                        join.clear();
-                        break;
-                    }
-                    // A wrapper publishes exactly one root field, regardless
-                    // of whether its producer is a call, a loop or a table.
-                    let mut fields = Vec::new();
-                    if let Some(path) = prev.attrs.output_path.as_deref().filter(|p| !p.is_empty())
-                    {
-                        fields.push(path);
-                    } else if let Op::Assign(a) = &prev.op {
-                        fields.extend(a.iter().map(|a| a.target.path.as_ref()));
-                    } else {
-                        join.clear();
-                        break;
-                    }
-                    for path in fields {
-                        let key = path.split('.').next().expect("field");
-                        let target = self.slots.field(input, key);
-                        let source = (k, self.slots.field(prev.output, key));
-                        if let Some(f) = join.iter_mut().find(|f| f.target == target) {
-                            if !f.sources.contains(&source) {
-                                f.sources.push(source)
-                            }
-                        } else {
-                            join.push(JoinField {
-                                prior: join_base.map(|base| self.slots.field(base, key)),
-                                target,
-                                sources: vec![source],
-                            })
-                        }
-                    }
-                }
-            }
+            let join = self.join(&nodes, &edges, join_base, input);
             if enabled && straight {
                 names.insert(node.name.clone(), output);
             }
             ids.insert(node.id.clone(), id);
             let retain = matches!(node.kind, InputNode { .. })
                 && model.edges.len() >= model.nodes.len()
-                || model
-                    .edges
-                    .iter()
-                    .filter(|e| e.source_id == node.id)
-                    .nth(1)
-                    .is_some();
+                || outgoing.len() > 1;
             let effects = self.effects - prior_effects;
-            let span = match &op {
-                Op::Assign(a) if effects > 1 => Span::plan(a.iter().map(|a| {
-                    (
-                        usize::from(
-                            self.code[a.source.id.0]
-                                .as_ref()
-                                .is_ok_and(lane::Program::draws),
-                        ),
-                        false,
-                    )
-                })),
-                _ => Span::default(),
-            };
             nodes.push(Node {
-                fanout: vec![],
-                connected: match &node.kind {
-                    SwitchNode { content }
-                        if model.edges.iter().any(|e| e.source_id == node.id) =>
-                    {
-                        content
-                            .statements
-                            .iter()
-                            .map(|s| {
-                                model.edges.iter().any(|e| {
-                                    e.source_id == node.id
-                                        && e.source_handle.as_ref() == Some(&s.id)
-                                })
-                            })
-                            .collect()
-                    }
-                    _ => vec![],
-                },
-                script,
-                bytecode,
-                span,
                 effects,
                 ordered_items: effects != 0 || self.local_effects != prior_local || overlapping,
                 retain,
@@ -687,10 +721,6 @@ impl Compiler {
                 join_base,
                 wrap,
                 patches,
-                validation,
-                schema_salt,
-                schema_error,
-                overlapping,
             });
         }
         self.aliased = terminals.iter().any(|(_, id)| aliased[id.0]);
@@ -712,38 +742,7 @@ impl Compiler {
         } else {
             self.slots.scope()
         };
-        let mut visits = Vec::new();
-        // With two live arms the first one demands the second before
-        // continuing. With only the second live, its intervening siblings
-        // run first. Keep the two selections disjoint at execution.
-        for (index, &source) in order.iter().enumerate() {
-            let node = NodeId(index);
-            visits.push(Visit { node, after: None });
-            for &(_, join) in joins.iter().filter(|(prior, _)| *prior == source) {
-                let target = ids[&model.nodes[join].id];
-                let inbound = &nodes[target.0].edges;
-                if inbound.len() != 2 || !inbound.iter().any(|e| e.from == node) {
-                    continue;
-                }
-                let Some(other) = inbound.iter().map(|e| e.from).find(|id| id.0 > index + 1) else {
-                    continue;
-                };
-                if nodes[other.0].edges.iter().any(|e| e.from.0 > index)
-                    || [other, target].iter().any(|id| {
-                        matches!(
-                            nodes[id.0].model.kind,
-                            SwitchNode { .. } | OutputNode { .. }
-                        )
-                    })
-                {
-                    continue;
-                }
-                visits.extend([other, target].map(|id| Visit {
-                    node: id,
-                    after: Some(node),
-                }))
-            }
-        }
+        let visits = Self::visits(&model, &nodes, &ids, &order, &joins);
         Ok(Graph {
             span: Span::default(),
             visits,
@@ -759,24 +758,19 @@ impl Compiler {
         let mut removed = 0;
         for n in &mut g.nodes {
             let effects = n.effects;
-            if self.shared_state {
-                n.script = None
-            }
-            if let Some(script) = &mut n.script {
-                script.inputs = script
-                    .fields
-                    .iter()
-                    .map(|k| self.slots.field(n.arg, k))
-                    .collect();
-                n.effects -= 1;
-            }
-            if let Op::Call(Child::Linked(child)) = &mut n.op {
+            if let Op::Function(script) = &mut n.op {
+                script.handler.take_if(|_| self.shared_state);
+                if let Some(handler) = &mut script.handler {
+                    let inputs = handler.fields.iter();
+                    handler.inputs = inputs.map(|k| self.slots.field(n.arg, k)).collect();
+                    n.effects -= 1;
+                    n.ordered_items = false
+                }
+            } else if let Op::Call(Child::Linked(child)) = &mut n.op {
                 n.effects -= self.specialize(child);
                 if n.effects == 0 && effects > 0 && !child.nodes.iter().any(|v| v.ordered_items) {
                     n.ordered_items = false
                 }
-            } else if n.script.is_some() {
-                n.ordered_items = false
             }
             let scoped = |e: &Expr| e.records.is_some();
             n.needs_history &= n.select.as_ref().is_some_and(scoped)
@@ -790,14 +784,8 @@ impl Compiler {
                     }
                     Op::Call(Child::Linked(child)) => child.history,
                     Op::Call(Child::Dynamic(_)) => true,
-                    Op::Host => {
-                        n.script.is_none()
-                            && matches!(
-                                n.model.kind,
-                                DecisionNodeKind::FunctionNode { .. }
-                                    | DecisionNodeKind::CustomNode { .. }
-                            )
-                    }
+                    Op::Function(script) => script.handler.is_none(),
+                    Op::Custom => true,
                     _ => false,
                 };
             removed += effects - n.effects;

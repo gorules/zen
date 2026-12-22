@@ -118,12 +118,13 @@ impl Frame<'_> {
     pub(super) fn javascript(
         &mut self,
         node: &Node,
+        script: &Script,
         rows: &[usize],
         mut obs: Option<&mut [Observation]>,
         cx: &mut Context,
     ) -> Option<Vec<usize>> {
-        let handler = node.script.as_ref()?;
-        let code = node.bytecode.as_deref()?;
+        let handler = script.handler.as_ref()?;
+        let code = script.bytecode.as_deref()?;
         let timeout = crate::ZEN_CONFIG
             .function_timeout_millis
             .load(std::sync::atomic::Ordering::Relaxed);

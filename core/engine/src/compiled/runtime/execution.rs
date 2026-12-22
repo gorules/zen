@@ -102,24 +102,20 @@ impl<'a> Frame<'a> {
     }
     pub(super) fn assign(
         &mut self,
-        list: &[Assignment],
+        op: &Assign,
         rows: &[usize],
         site: Site,
         mut obs: Option<&mut [Observation]>,
         cx: &mut Context,
     ) {
         let record = match site {
-            Site::Node(n) if n.overlapping => Some(n.value),
+            Site::Node(n) if op.overlapping => Some(n.value),
             _ => None,
         };
         if let Some(slot) = record {
             self.write(slot, rows, |_, _| Variable::empty_object().into())
         }
-        let span = match site {
-            Site::Node(n) => n.span,
-            _ => Span::default(),
-        };
-        for (list, rows, _) in span.batches(list, rows) {
+        for (list, rows, _) in op.span.batches(op, rows) {
             let mut active = std::borrow::Cow::Borrowed(rows);
             if self.failed > 0 {
                 active.to_mut().retain(|&r| self.live(r))

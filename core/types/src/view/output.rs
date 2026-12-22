@@ -1073,11 +1073,11 @@ impl<'a> Storage<'a> {
             Binding::Forward(source) => Some(source),
             Binding::Unbound if !matches!(self.layout[s].step, Step::Scope) => {
                 let path = &self.layout[s];
+                let source = self.forwarded(path.parent)?;
                 if matches!(self.bindings[path.parent.index()], Binding::Forward(_)) {
                     self.inherited[s.index()]
                 } else {
-                    self.layout
-                        .get(self.forwarded(path.parent)?, path.step.clone())
+                    self.layout.get(source, path.step.clone())
                 }
             }
             _ => None,
@@ -1208,7 +1208,7 @@ impl<'a> Storage<'a> {
                 return Found::Cell(ValueRef::Missing);
             }
             if matches!(binding, Binding::Unbound)
-                && matches!(self.bindings[path.parent.index()], Binding::Forward(_))
+                && self.forward_of(path.parent, row).is_some()
                 && let Some(source) = self.inherited[s.index()]
             {
                 return self.find::<OWNED>(source, row);

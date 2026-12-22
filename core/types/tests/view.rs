@@ -135,3 +135,22 @@ fn borrowed_and_owned_reads_agree_on_masked_and_absent_rows() {
     assert!(matches!(data.at(list, 1), ValueRef::Null));
     assert!(matches!(data.observe(list, 1), ValueRef::Null));
 }
+
+#[test]
+fn a_masked_parent_stops_inherited_reads_of_the_forwarded_version() {
+    let mut slots = Slots::new();
+    let source = slots.intern("s");
+    let source_leaf = slots.intern("s.c");
+    let whole = slots.intern("a");
+    let nested = slots.intern("a.b");
+    let leaf = slots.intern("a.b.c");
+    let next = [json!({"b":{"c":7}})];
+    let mut data = Storage::new(&slots, 2);
+    data.bind(source_leaf, Column::I64(&[1, 2]));
+    data.forward(nested, source);
+    data.write(whole, &[1], |_, _| (&next[0]).into());
+    assert_eq!(data.at(leaf, 0).number(), Some(1.into()));
+    assert_eq!(data.at(leaf, 1).number(), Some(7.into()));
+    assert_eq!(data.observe(leaf, 0).number(), Some(1.into()));
+    assert_eq!(data.observe(leaf, 1).number(), Some(7.into()));
+}

@@ -350,8 +350,6 @@ impl Demand<'_> {
 }
 
 impl Switch {
-    // After demand, a scalar match or table has at most one selected writer
-    // per row, so rows picking the same expression can be evaluated together.
     fn share(&mut self) {
         let [field] = self.outputs.as_slice() else {
             return;

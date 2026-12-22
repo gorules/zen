@@ -22,7 +22,6 @@ pub struct Program {
     pub(super) links: cache::Links,
 }
 
-/// The parts of the node extensions that outlive a request.
 pub(super) struct Host {
     pub loader: DynamicLoader,
     pub custom_node: DynamicCustomNode,

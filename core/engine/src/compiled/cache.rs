@@ -9,8 +9,6 @@ use std::sync::{atomic::Ordering, Mutex};
 
 const CAPACITY: usize = 1024;
 
-/// Programs prepared for one loader and one set of handlers. The loader is
-/// still asked on every use, and an entry only holds for the same documents.
 #[derive(Clone, Default)]
 pub(crate) struct Cache(Arc<Mutex<HashMap<Name, (DecisionContent, Arc<Program>)>>>);
 
@@ -56,7 +54,6 @@ fn same(a: &DecisionContent, b: &DecisionContent) -> bool {
     }
 }
 
-/// Everything outside the root document that preparation depended on.
 #[derive(Default)]
 pub(super) struct Links {
     loads: Vec<Link>,
@@ -72,7 +69,6 @@ impl Links {
     pub fn history_enabled() -> bool {
         crate::ZEN_CONFIG.nodes_in_context.load(Ordering::Relaxed)
     }
-    /// Repeat the recorded loads in order, stopping at the first change.
     pub async fn current(&self, loader: &DynamicLoader) -> bool {
         if self.history != Self::history_enabled() {
             return false;
@@ -94,7 +90,6 @@ impl Links {
     }
 }
 
-/// Notes what a preparation loads.
 #[derive(Debug)]
 pub(super) struct Recorder {
     loader: DynamicLoader,

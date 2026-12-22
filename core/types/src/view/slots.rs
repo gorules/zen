@@ -12,7 +12,6 @@ impl Slot {
     }
 }
 
-/// Layouts are shared between threads, unlike the keys of a Variable.
 pub type Key = hipstr::HipStr<'static>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

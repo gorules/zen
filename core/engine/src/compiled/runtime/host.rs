@@ -43,13 +43,18 @@ impl<'a> Frame<'a> {
 
         for &r in rows {
             let arg = node.each.unwrap_or(node.arg);
-            let input = self.data.at(arg, r).materialize();
+            let detach = matches!(node.model.kind, Kind::CustomNode { .. });
+            let input = if detach {
+                self.data.detached(arg, r)
+            } else {
+                self.data.at(arg, r).materialize()
+            };
             let nodes = if let Some(history) = cx.history.filter(|_| node.needs_history && !schema)
             {
                 let whole = Default::default();
                 let value = history.read(&self.data, r, &[], lane::Projection::Value, &whole);
                 cx.observe(|d| d.histories += whole.get());
-                value
+                value.map(|v| if detach { v.deep_clone() } else { v })
             } else {
                 None
             };

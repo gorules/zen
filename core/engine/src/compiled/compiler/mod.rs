@@ -33,6 +33,7 @@ struct Compiler {
     js_compiler: Option<rquickjs::Context>,
     shared_state: bool,
     isolate: bool,
+    aliased: bool,
 }
 
 #[derive(Clone, Copy)]

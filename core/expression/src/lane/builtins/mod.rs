@@ -19,7 +19,6 @@ use std::rc::Rc;
 pub(super) struct Call {
     kind: Kind,
     name: String,
-    /// A literal pattern, or None within it when that literal is invalid.
     pattern: Option<Option<Box<Regex>>>,
 }
 enum Kind {
@@ -27,7 +26,6 @@ enum Kind {
     Method(MethodKind),
 }
 impl Kind {
-    // The registry belongs to a thread, but programs do not.
     fn definition(&self) -> Option<Rc<dyn FunctionDefinition>> {
         match self {
             Self::Function(kind) => FunctionRegistry::get_definition(kind),

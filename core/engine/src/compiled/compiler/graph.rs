@@ -57,7 +57,7 @@ impl Program {
             modules,
             slots: linker.slots,
             body: Body::Graph(graph),
-            isolate: linker.isolate || linker.shared_state,
+            isolate: linker.isolate,
             host,
             links: recorder.links(),
         })
@@ -160,6 +160,8 @@ impl Compiler {
         let mut ids = HashMap::default();
         let mut terminals = Vec::new();
         let mut straight = true;
+        let shared_input = self.aliased;
+        let mut aliased: Vec<bool> = Vec::new();
         let (order, joins) = Self::topology(&model);
         // In a split graph a name can be linked only when its definition
         // is unambiguous and runs on every path to the consumer.
@@ -234,6 +236,20 @@ impl Compiler {
                 DecisionNode { content } => content.transform_attributes.clone(),
                 _ => Default::default(),
             };
+            let overlapping = matches!(&node.kind, ExpressionNode { content } if {
+                let mut keys: Vec<&str> = Vec::new();
+                content
+                    .expressions
+                    .iter()
+                    .filter(|e| !e.key.is_empty() && !e.value.is_empty())
+                    .any(|e| {
+                        let overlaps = keys.iter().any(|k| {
+                            e.key.strip_prefix(k).is_some_and(|rest| rest.starts_with('.'))
+                        });
+                        keys.push(&e.key);
+                        overlaps
+                    })
+            });
             // Only arrays and records pass intact between nodes. Keep the original
             // slot for history and trace, even when the incoming value is scalar.
             let incoming = match edges.as_slice() {
@@ -242,6 +258,7 @@ impl Compiler {
                     let nullable = source.output == source.value
                         && matches!(&source.op, Op::Switch(s) if s.mode == Mode::First);
                     (nullable
+                        || overlapping
                         || matches!(
                             source.model.kind,
                             InputNode { .. } | FunctionNode { .. } | CustomNode { .. }
@@ -304,7 +321,10 @@ impl Compiler {
             }
             scope.input = each.unwrap_or(arg);
             let mut value = self.slots.scope();
-            let mut overlapping = false;
+            let received = match edges.as_slice() {
+                [] => shared_input,
+                edges => edges.iter().any(|e| aliased[e.from.0]),
+            };
             let mut script = None;
             let mut bytecode = None;
             let schema_salt = salt ^ (history.index() as u64).rotate_left(32);
@@ -378,15 +398,9 @@ impl Compiler {
                         .iter()
                         .filter(|e| !e.key.is_empty() && !e.value.is_empty())
                     {
-                        overlapping |= assignments.iter().any(|a| {
-                            e.key
-                                .strip_prefix(a.target.path.as_ref())
-                                .is_some_and(|rest| rest.starts_with('.'))
-                        });
                         assignments.push(self.assignment(scope, value, &e.key, &e.value));
                         scope.dollar = Some(value);
                     }
-                    self.isolate |= overlapping;
                     Op::Assign(assignments)
                 }
                 DecisionTableNode { content } => {
@@ -416,9 +430,12 @@ impl Compiler {
                     } else {
                         loader.load_sync(key)
                     };
+                    self.aliased =
+                        received || select.as_ref().is_some_and(|e| e.projection().is_none());
                     let callee = match child {
                         None | Some(Err(_)) => {
                             self.effects += 1;
+                            self.isolate |= self.aliased;
                             self.shared_state = true;
                             Child::Dynamic(key.clone())
                         }
@@ -453,22 +470,31 @@ impl Compiler {
                         script = compiled.handler.clone();
                         bytecode = compiled.code.clone();
                         self.shared_state |= script.is_none();
-                        self.isolate |= script.as_ref().is_some_and(|s| s.fields.len() > 1);
+                        self.isolate |=
+                            received && script.as_ref().is_none_or(|s| s.fields.len() > 1);
                     }
                     if matches!(node.kind, FunctionNode { .. } | CustomNode { .. }) {
                         self.effects += 1;
-                        self.isolate |= matches!(
-                            node.kind,
-                            CustomNode { .. }
-                                | FunctionNode {
-                                    content: FunctionNodeContent::Version1(_)
-                                }
-                        );
                     }
                     Op::Host
                 }
             };
             self.optimize(&mut op);
+            let fresh = |e: &Expr| self.code[e.id.0].as_ref().map_or(true, |p| p.facts.fresh);
+            aliased.push(
+                received
+                    || match &op {
+                        Op::Assign(list) => !list.iter().all(|a| fresh(&a.source)),
+                        Op::Switch(s) => !s
+                            .cases
+                            .iter()
+                            .flat_map(|c| c.values.iter().flatten())
+                            .all(fresh),
+                        Op::Call(Child::Linked(_)) => attrs.pass_through || self.aliased,
+                        Op::Call(_) => true,
+                        _ => false,
+                    },
+            );
             if let Op::Switch(s) = &op {
                 if s.mode == Mode::Collect {
                     self.slots
@@ -667,6 +693,7 @@ impl Compiler {
                 overlapping,
             });
         }
+        self.aliased = terminals.iter().any(|(_, id)| aliased[id.0]);
         terminals.sort_by_key(|(i, _)| *i);
         let terminals: Vec<_> = terminals.into_iter().map(|(_, id)| id).collect();
         straight &= terminals.len() == 1

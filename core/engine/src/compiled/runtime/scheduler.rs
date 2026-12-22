@@ -256,6 +256,11 @@ impl<'a> Frame<'a> {
                             })
                         }
                     }
+                    if node.overlapping && !cx.mutable {
+                        self.write(node.input, live, |data, r| {
+                            data.detached(node.input, r).into()
+                        })
+                    }
                     let view = history::Published {
                         graph: g,
                         routes: &routes,

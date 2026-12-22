@@ -136,7 +136,7 @@ impl Compiler {
             ordered = p.ordered_with_frozen_time();
             self.effects += usize::from(p.draws());
             self.local_effects += usize::from(ordered);
-            self.isolate |= !p.local_stores() && p.writes().next().is_some();
+            self.isolate |= p.mutates_aliases();
             let links = scope.link(p, &mut self.slots);
             uses_dollar = links.dollar;
             reads_context = links.context;

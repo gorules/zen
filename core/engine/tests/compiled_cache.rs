@@ -148,7 +148,6 @@ fn threads_share_prepared_programs() {
     })
 }
 
-/// Children are only known at run time, but link their own children early.
 #[derive(Debug)]
 struct Late {
     log: Mutex<Vec<String>>,

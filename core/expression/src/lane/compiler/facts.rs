@@ -8,22 +8,15 @@ use rust_decimal::{prelude::ToPrimitive, Decimal};
 use std::ops::Bound::{Excluded, Included, Unbounded};
 use zen_types::view::Slot;
 
-/// Properties of a whole program, derived once from its syntax.
 #[derive(Default)]
 pub struct Facts {
-    /// The standard program is this scalar.
     pub literal: Option<Literal>,
-    /// The standard program is one static read.
     pub projection: Option<Slot>,
-    /// One exact comparison against a static address, including unary $.
     pub equality: Option<(Slot, Literal)>,
-    /// A static numeric test. Other cell types must still go through Lane.
     pub range: Option<(Slot, DecimalRange)>,
-    /// An integer in this field proves that the arithmetic fits Decimal.
     pub integer: Option<Slot>,
-    /// Completes without reading its input. A bounded draw is still ordered.
     pub unconditional: bool,
-    /// Consumes a collection without exporting a reference to a member.
+    pub fresh: bool,
     pub reduction: bool,
 }
 
@@ -36,6 +29,7 @@ impl<'a> Compiler<'a> {
             literal,
             projection: self.field(root).filter(|_| !unary),
             range: self.range(root),
+            fresh: Self::fresh(root),
             reduction: !self.ordered && self.reduces(body),
             ..Default::default()
         };
@@ -183,6 +177,43 @@ impl<'a> Compiler<'a> {
             _ => return None,
         };
         Some((s, bounds))
+    }
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
+    fn fresh(n: &'a Node<'a>) -> bool {
+        match Self::inner(n) {
+            Node::Null
+            | Node::Bool(_)
+            | Node::Number(_)
+            | Node::String(_)
+            | Node::TemplateString(_)
+            | Node::Unary { .. }
+            | Node::MethodCall { .. } => true,
+            Node::Binary {
+                left,
+                operator,
+                right,
+            } => {
+                !matches!(operator, Operator::Logical(_)) || Self::fresh(left) && Self::fresh(right)
+            }
+            Node::Conditional {
+                on_true, on_false, ..
+            } => Self::fresh(on_true) && Self::fresh(on_false),
+            Node::Array(items) => items.iter().all(|n| Self::fresh(n)),
+            Node::Object(items) => items.iter().all(|(_, n)| Self::fresh(n)),
+            Node::FunctionCall {
+                kind: FunctionKind::Closure(kind),
+                arguments,
+            } => match kind {
+                Loop::Filter => false,
+                Loop::Map | Loop::FlatMap => arguments.get(1).is_some_and(|n| Self::fresh(n)),
+                _ => true,
+            },
+            Node::FunctionCall { kind, .. } => !matches!(
+                kind,
+                FunctionKind::Internal(F::Flatten | F::Merge | F::MergeDeep | F::Values)
+            ),
+            _ => false,
+        }
     }
     fn reduces(&self, body: &Block) -> bool {
         match body.code.last().map(|i| &i.op) {

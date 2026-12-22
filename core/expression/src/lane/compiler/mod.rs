@@ -43,7 +43,6 @@ pub(super) struct StepSource {
     pub repeated: bool,
 }
 
-/// A scalar constant that any thread may read.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Literal {
     Null,
@@ -192,6 +191,9 @@ impl Program {
     }
     pub fn local_stores(&self) -> bool {
         self.locals
+    }
+    pub fn mutates_aliases(&self) -> bool {
+        self.mutable_aliases
     }
     /// With a live clock, reads of the current time are observable too.
     pub fn ordered(&self) -> bool {

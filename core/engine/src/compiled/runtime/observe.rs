@@ -1,6 +1,5 @@
 use super::*;
 
-/// One Lane invocation over `width` logical rows.
 #[derive(Debug, Clone)]
 pub struct Submission {
     pub execution: lane::RunStats,
@@ -8,11 +7,9 @@ pub struct Submission {
     pub width: usize,
 }
 
-/// Optional per-run counters.
 #[derive(Default, Debug, Clone)]
 pub struct Diagnostics {
     pub submissions: Vec<Submission>,
-    /// Rows assembled into owned records.
     pub records: usize,
     /// Owned whole-history records, including nested parent views.
     pub histories: usize,

@@ -629,7 +629,7 @@ pub(crate) mod imp {
             .filter(|n| *n >= 0)
             .context("Invalid upper range")?;
 
-        let random_number = fastrand::i64(0..=upper_range);
+        let random_number = args.draw(0..=upper_range);
         Ok(V::Number(Decimal::from(random_number)))
     }
 
@@ -943,8 +943,8 @@ pub(crate) mod imp {
             .transpose()?;
 
         let date_time = match provided {
-            Some(v) => VmDate::new(v.clone(), tz),
-            None => VmDate::now(),
+            Some(v) => VmDate::new_at(v.clone(), tz, || args.now()),
+            None => VmDate::at(args.now()),
         };
 
         Ok(V::Dynamic(Rc::new(date_time)))

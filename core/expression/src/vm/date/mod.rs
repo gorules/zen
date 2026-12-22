@@ -80,16 +80,8 @@ impl From<Option<DateTime<Tz>>> for VmDate {
 }
 
 impl VmDate {
-    pub fn now() -> Self {
-        Self::from(Some(helper::now()))
-    }
-
-    pub fn yesterday() -> Self {
-        Self::now().sub(Duration::day())
-    }
-
-    pub fn tomorrow() -> Self {
-        Self::now().add(Duration::day())
+    pub fn at(now: DateTime<Utc>) -> Self {
+        Self::from(Some(now.with_timezone(&helper::tz())))
     }
 
     pub fn from_text(text: &str) -> Option<Self> {
@@ -128,7 +120,11 @@ impl VmDate {
 
     /// Create a new VmDate from the current time
     pub fn new(var: Variable, tz_opt: Option<Tz>) -> Self {
-        Self::from(helper::parse_date(var, tz_opt))
+        Self::new_at(var, tz_opt, utc_now)
+    }
+
+    pub fn new_at(var: Variable, tz_opt: Option<Tz>, now: impl FnOnce() -> DateTime<Utc>) -> Self {
+        Self::from(helper::parse_date(var, tz_opt, now))
     }
 
     pub fn is_valid(&self) -> bool {
@@ -255,7 +251,7 @@ impl VmDate {
 }
 
 mod helper {
-    use crate::vm::date::{utc_now, Duration, DurationUnit, DynamicVariableExt};
+    use crate::vm::date::{Duration, DurationUnit, DynamicVariableExt};
     use crate::Variable;
     use chrono::{
         DateTime, Datelike, Days, FixedOffset, LocalResult, Month, Months, NaiveDate,
@@ -267,7 +263,7 @@ mod helper {
     use std::str::FromStr;
     use std::sync::OnceLock;
 
-    fn tz() -> Tz {
+    pub(super) fn tz() -> Tz {
         static CACHED_TZ: OnceLock<Tz> = OnceLock::new();
 
         *CACHED_TZ.get_or_init(|| {
@@ -276,14 +272,6 @@ mod helper {
                 .and_then(|tz| Tz::from_str(&tz).ok())
                 .unwrap_or_else(|| Tz::UTC)
         })
-    }
-
-    pub fn now() -> DateTime<Tz> {
-        now_tz(tz())
-    }
-
-    pub fn now_tz(tz: Tz) -> DateTime<Tz> {
-        utc_now().with_timezone(&tz)
     }
 
     const LENIENT: [&str; 2] = ["%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"];
@@ -398,7 +386,11 @@ mod helper {
         parse_text_in(value, tz())
     }
 
-    pub fn parse_date(var: Variable, tz_opt: Option<Tz>) -> Option<DateTime<Tz>> {
+    pub fn parse_date(
+        var: Variable,
+        tz_opt: Option<Tz>,
+        now: impl FnOnce() -> DateTime<chrono::Utc>,
+    ) -> Option<DateTime<Tz>> {
         let tz = tz_opt.unwrap_or_else(|| tz());
 
         match var {
@@ -412,8 +404,11 @@ mod helper {
 
                 Some(date_time)
             }
-            Variable::String(str) => parse_text_in(str.deref(), tz)
-                .or_else(|| Tz::from_str(str.deref()).ok().map(now_tz)),
+            Variable::String(str) => parse_text_in(str.deref(), tz).or_else(|| {
+                Tz::from_str(str.deref())
+                    .ok()
+                    .map(|z| now().with_timezone(&z))
+            }),
             Variable::Dynamic(d) => {
                 let date = d.as_date()?;
                 match (tz_opt, &date.1) {

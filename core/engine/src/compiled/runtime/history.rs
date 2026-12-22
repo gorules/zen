@@ -99,7 +99,7 @@ impl Published<'_> {
                 return data.at(field, row).materialize();
             }
         }
-        let mut value = data.at(node.output, row);
+        let mut value = data.observe(node.output, row);
         if let Some(parent) = self
             .parent
             .filter(|_| matches!(node.model.kind, Kind::InputNode { .. }))
@@ -187,7 +187,7 @@ impl lane::Records for Records<'_, '_> {
         if slot == Slot::ROOT {
             self.bindings
                 .root
-                .is_some_and(|s| self.data.at(s, row).is_record())
+                .is_some_and(|s| self.data.observe(s, row).is_record())
         } else {
             self.history.is_some()
                 && self
@@ -205,14 +205,14 @@ impl lane::Records for Records<'_, '_> {
                 .history?
                 .read(self.data, row, path, request, self.counts);
         }
-        let base = self.data.at(self.bindings.root?, row);
+        let base = self.data.observe(self.bindings.root?, row);
         if !base.is_record() {
             return None;
         }
         let dollar = || {
             self.bindings
                 .dollar
-                .map(|s| self.data.at(s, row))
+                .map(|s| self.data.observe(s, row))
                 .filter(|v| !matches!(v, Cell::Missing))
         };
         let nodes = || {
@@ -257,6 +257,7 @@ impl lane::Records for Records<'_, '_> {
 impl Context<'_> {
     pub(super) fn scoped<'s>(&'s mut self, view: Option<&'s dyn History>) -> Context<'s> {
         Context {
+            evaluation: self.evaluation,
             history: view,
             code: self.code,
             mutable: self.mutable,

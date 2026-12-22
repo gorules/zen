@@ -5,8 +5,8 @@ mod row;
 
 use super::compiler::{Block, Branch, Lookup, Op, Reg};
 use super::kernels::{Kernel, Result};
-use super::Selection;
 use super::{Column, Mapping, Output, Program, Slot, Storage, ValueRef as Cell, View};
+use super::{EvaluationContext, RuntimeOptions, Selection};
 use crate::functions::{arguments::Arguments, internal};
 use crate::lexer::LogicalOperator as L;
 use crate::variable::VariableMap;
@@ -96,6 +96,11 @@ pub struct RunStats {
     pub scalar_cells: usize,
     pub local_writes: usize,
     pub linked_reductions: usize,
+    pub linked_iterations: usize,
+    pub list_outputs: usize,
+    pub projected_items: usize,
+    pub gathered_items: usize,
+    pub borrowed_aggregates: usize,
 }
 #[derive(Default)]
 struct Arm<'a> {
@@ -107,6 +112,7 @@ struct Arm<'a> {
 /// affects only its logical row, including repeated physical indices.
 #[derive(Default)]
 pub struct Runner<'a> {
+    implicit: Option<EvaluationContext>,
     cells: Vec<Cell<'a>>,
     vectors: Vec<Vector<'a>>,
     locals: Vec<(bool, Vector<'a>)>,
@@ -117,7 +123,9 @@ pub struct Runner<'a> {
     faults: Faults,
     children: Faults,
     prefixes: Vec<Vec<Cell<'a>>>,
-    items: Vec<Cell<'a>>,
+    items: Output<'a>,
+    positions: Vec<usize>,
+    projected: Option<(Slot, Slot, Mapping)>,
     offsets: Vec<usize>,
     spare: Output<'a>,
     steps: Vec<Vec<super::ExpressionStep>>,
@@ -138,10 +146,15 @@ impl<'a> Runner<'a> {
     pub fn error(&self, row: usize) -> Option<&IsolateError> {
         self.faults.error(row)
     }
-    pub fn one(&mut self, b: &Bound<'_, 'a>) -> std::result::Result<Cell<'a>, IsolateError> {
-        assert_eq!(b.len(), 1);
+    fn begin_run(&mut self, b: &Bound<'_, 'a>) {
+        self.implicit =
+            (b.evaluation.is_none() && b.program.clock).then(|| RuntimeOptions::default().start());
         self.cells.resize(b.program.count, Cell::Missing);
         self.faults.clear();
+    }
+    pub fn one(&mut self, b: &Bound<'_, 'a>) -> std::result::Result<Cell<'a>, IsolateError> {
+        assert_eq!(b.len(), 1);
+        self.begin_run(b);
         self.steps.clear();
         if let Some(stats) = &mut self.stats {
             *stats = RunStats {
@@ -176,8 +189,7 @@ impl<'a> Runner<'a> {
     }
     fn execute(&mut self, b: &Bound<'_, 'a>, out: &mut Output<'a>) {
         let n = b.len();
-        self.cells.resize(b.program.count, Cell::Missing);
-        self.faults.clear();
+        self.begin_run(b);
         let path = if !self.steps.is_empty() {
             ExecutionPath::Steps
         } else if b.program.ordered {
@@ -356,7 +368,7 @@ impl<'a> Runner<'a> {
                 let len = if let Some(n) = value.list_len().or_else(|| value.text().map(str::len)) {
                     n.into()
                 } else {
-                    internal::imp::len(Arguments(&[value.materialize()]))
+                    internal::imp::len(Arguments::new(&[value.materialize()]))
                         .map_err(|e| Kernel::error("Len", e.to_string()))?
                         .as_number()
                         .unwrap()
@@ -385,7 +397,9 @@ impl<'a> Runner<'a> {
                 }
                 Variable::String(s.into()).into()
             }
-            Op::Call(call, args) => call.invoke(args, get)?,
+            Op::Call(call, args) => {
+                call.invoke(args, get, b.evaluation.or(self.implicit.as_ref()))?
+            }
             Op::Branch(test, branch) => {
                 let v = get(*test);
                 let chosen = match branch.as_ref() {

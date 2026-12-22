@@ -1,23 +1,74 @@
 use crate::variable::DynamicVariable;
 use crate::Variable;
 use anyhow::Context;
+use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
+use std::cell::RefCell;
 use std::ops::Deref;
 use zen_types::rccell::RcCell;
 
-pub struct Arguments<'a>(pub &'a [Variable]);
+/// Defaults for expression evaluation. Reusing these options starts a new
+/// evaluation each time, with no shared random state.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RuntimeOptions {
+    /// A fixed UTC instant, or the current time at the start of evaluation.
+    pub now: Option<DateTime<Utc>>,
+    /// A deterministic draw sequence, or the normal random source if omitted.
+    pub seed: Option<u64>,
+}
+
+/// Shared by all expressions, selections and nested calls in one run.
+pub struct EvaluationContext {
+    pub now: DateTime<Utc>,
+    rng: Option<RefCell<fastrand::Rng>>,
+}
+
+impl RuntimeOptions {
+    /// Share this context across bindings to advance one stream.
+    pub fn start(self) -> EvaluationContext {
+        EvaluationContext {
+            now: self.now.unwrap_or_else(crate::vm::date::utc_now),
+            rng: self
+                .seed
+                .map(|seed| RefCell::new(fastrand::Rng::with_seed(seed))),
+        }
+    }
+}
+
+pub struct Arguments<'a> {
+    pub values: &'a [Variable],
+    pub evaluation: Option<&'a EvaluationContext>,
+}
 
 impl<'a> Deref for Arguments<'a> {
     type Target = [Variable];
 
     fn deref(&self) -> &'a Self::Target {
-        &self.0
+        self.values
     }
 }
 
 impl<'a> Arguments<'a> {
+    pub fn new(values: &'a [Variable]) -> Self {
+        Self {
+            values,
+            evaluation: None,
+        }
+    }
+    pub fn now(&self) -> DateTime<Utc> {
+        self.evaluation
+            .map(|b| b.now)
+            .unwrap_or_else(crate::vm::date::utc_now)
+    }
+    pub fn draw(&self, range: std::ops::RangeInclusive<i64>) -> i64 {
+        match self.evaluation.and_then(|b| b.rng.as_ref()) {
+            Some(rng) => rng.borrow_mut().i64(range),
+            None => fastrand::i64(range),
+        }
+    }
+
     pub fn ovar(&self, pos: usize) -> Option<&'a Variable> {
-        self.0.get(pos)
+        self.values.get(pos)
     }
 
     pub fn var(&self, pos: usize) -> anyhow::Result<&'a Variable> {

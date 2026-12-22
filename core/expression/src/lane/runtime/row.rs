@@ -151,7 +151,10 @@ impl<'a> Row<'a> {
     /// Repeated references in an escaping container must refer to one
     /// object, even when the input came from immutable JSON or columns.
     pub fn capture(&mut self, value: &Cell<'a>) -> Variable {
-        if !matches!(value, Cell::Record(..) | Cell::Json(_) | Cell::List(..)) {
+        if !matches!(
+            value,
+            Cell::Record(..) | Cell::Json(_) | Cell::List(..) | Cell::Items(..)
+        ) {
             return value.materialize();
         }
         if let Some((_, v)) = self.captured.iter().find(|(key, _)| key.same_source(value)) {

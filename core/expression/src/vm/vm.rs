@@ -868,7 +868,7 @@ impl<'arena, 'parent_ref, 'bytecode_ref> VMInner<'parent_ref, 'bytecode_ref> {
                     })?;
 
                     let len_var =
-                        internal::imp::len(Arguments(&[current.clone()])).map_err(|err| {
+                        internal::imp::len(Arguments::new(&[current.clone()])).map_err(|err| {
                             OpcodeErr {
                                 opcode: "Len".into(),
                                 message: err.to_string(),
@@ -1010,7 +1010,7 @@ impl<'arena, 'parent_ref, 'bytecode_ref> VMInner<'parent_ref, 'bytecode_ref> {
 
                     let params_start = self.stack.len().saturating_sub(*arg_count as usize);
                     let result = function
-                        .call(Arguments(&self.stack[params_start..]))
+                        .call(Arguments::new(&self.stack[params_start..]))
                         .map_err(|err| OpcodeErr {
                             opcode: "CallFunction".into(),
                             message: format!("Function `{kind}` failed: {err}"),
@@ -1027,7 +1027,7 @@ impl<'arena, 'parent_ref, 'bytecode_ref> VMInner<'parent_ref, 'bytecode_ref> {
 
                     let params_start = self.stack.len().saturating_sub(*arg_count as usize) - 1;
                     let result = method
-                        .call(Arguments(&self.stack[params_start..]))
+                        .call(Arguments::new(&self.stack[params_start..]))
                         .map_err(|err| OpcodeErr {
                             opcode: "CallMethod".into(),
                             message: format!("Method `{kind}` failed: {err}"),

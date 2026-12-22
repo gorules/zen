@@ -148,6 +148,7 @@ impl Frame<'_> {
                         | Cell::Bool(_)
                         | Cell::Null
                         | Cell::Text(_)
+                        | Cell::String(_)
                         | Cell::Owned(Variable::String(_))
                 ) {
                     if exceptions.is_empty() {
@@ -184,7 +185,7 @@ impl Frame<'_> {
                 &mut cx.metrics,
             )
         })();
-        let mut out = self.buffer();
+        let mut out = self.data.buffer();
         let dst = out.values();
         match results {
             Ok(batch) => {

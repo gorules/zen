@@ -8,6 +8,7 @@ pub struct ExprId(pub usize);
 
 /// Prepared snapshot. Re-prepare after replacing a document or loader.
 pub struct Program {
+    pub(super) runtime: RuntimeOptions,
     pub(super) code: Vec<Result<lane::Program, IsolateError>>,
     pub(super) sites: usize,
     pub(super) modules: usize,
@@ -22,6 +23,11 @@ pub(super) enum Body {
     Policy(Policy),
 }
 impl Program {
+    /// Set defaults for single evaluations and sessions without recompiling.
+    pub fn with_runtime_options(mut self, options: RuntimeOptions) -> Self {
+        self.runtime = options;
+        self
+    }
     /// Distinct JS sources compiled successfully at preparation.
     pub fn compiled_modules(&self) -> usize {
         self.modules
@@ -164,6 +170,15 @@ pub(super) struct Graph {
     pub result: Slot,
     pub straight: bool,
     pub history: bool,
+}
+impl Node {
+    pub fn item_result(&self) -> Slot {
+        if self.each.is_some() && !self.patches.is_empty() {
+            self.output
+        } else {
+            self.value
+        }
+    }
 }
 pub(super) struct Node {
     pub windows: Vec<usize>,

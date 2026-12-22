@@ -10,6 +10,7 @@ use crate::variable::{Variable, VariableMap};
 use rust_decimal::Decimal;
 use serde_json::Value;
 use std::ops::Range;
+use std::rc::Rc;
 
 #[derive(Clone, Debug, Default)]
 pub enum ValueRef<'a> {
@@ -19,9 +20,15 @@ pub enum ValueRef<'a> {
     Bool(bool),
     Number(Decimal),
     Text(&'a str),
+    String(Symbol),
+    EmptyRecord,
+    /// A record or list whose fields still live in their original buffers.
+    Computed(&'a Storage<'a>, Slot, usize),
     Json(&'a Value),
     Record(&'a Columns<'a>, usize),
     List(&'a Column<'a>, Range<usize>),
+    /// Row of a computed list. Only the child column is shared across rows.
+    Items(Rc<Output<'a>>, Range<usize>),
     /// Rc-backed objects and arrays retain identity across field reads.
     Owned(Variable),
 }
@@ -32,6 +39,7 @@ impl From<Variable> for ValueRef<'_> {
             Variable::Null => Self::Null,
             Variable::Bool(b) => Self::Bool(b),
             Variable::Number(n) => Self::Number(n),
+            Variable::String(s) => Self::String(s),
             other => Self::Owned(other),
         }
     }
@@ -53,13 +61,16 @@ impl<'a> ValueRef<'a> {
     pub fn is_record(&self) -> bool {
         matches!(
             self,
-            Self::Record(..) | Self::Json(Value::Object(_)) | Self::Owned(Variable::Object(_))
-        )
+            Self::EmptyRecord
+                | Self::Record(..)
+                | Self::Json(Value::Object(_))
+                | Self::Owned(Variable::Object(_))
+        ) || matches!(self,Self::Computed(data,s,r) if data.length(*s,*r).is_none())
     }
     pub fn text(&self) -> Option<&str> {
         match self {
             Self::Text(s) => Some(s),
-            Self::Owned(Variable::String(s)) => Some(s),
+            Self::String(s) | Self::Owned(Variable::String(s)) => Some(s),
             _ => None,
         }
     }
@@ -71,7 +82,8 @@ impl<'a> ValueRef<'a> {
     }
     pub fn list_len(&self) -> Option<usize> {
         match self {
-            Self::List(_, range) => Some(range.len()),
+            Self::Computed(data, s, row) => data.length(*s, *row),
+            Self::List(_, range) | Self::Items(_, range) => Some(range.len()),
             Self::Json(Value::Array(a)) => Some(a.len()),
             Self::Owned(Variable::Array(a)) => Some(a.borrow().len()),
             _ => None,
@@ -79,7 +91,11 @@ impl<'a> ValueRef<'a> {
     }
     /// Enumerate present fields without materializing their values.
     pub fn for_each_key(&self, mut visit: impl FnMut(&str)) {
+        self.visit_keys(&mut visit);
+    }
+    fn visit_keys(&self, visit: &mut dyn FnMut(&str)) {
         match self {
+            Self::Computed(data, s, row) => data.keys(*s, *row, visit),
             Self::Record(c, row) => {
                 for (name, field) in &c.fields {
                     if !matches!(field.at(*row), Self::Missing) {
@@ -94,6 +110,7 @@ impl<'a> ValueRef<'a> {
     }
     pub fn field(&self, key: &str) -> Self {
         match self {
+            Self::Computed(data, s, row) => return data.project(*s, *row, Step::Field(key.into())),
             Self::Record(c, row) => c.get(key).map(|v| v.at(*row)),
             Self::Json(v) => v.get(key).map(Self::from),
             Self::Owned(Variable::Object(o)) => o.borrow().get_str(key).cloned().map(Self::from),
@@ -116,6 +133,11 @@ impl<'a> ValueRef<'a> {
     }
     pub fn element(&self, i: usize) -> Self {
         match self {
+            Self::Computed(data, s, row) => return data.project(*s, *row, Step::Index(i)),
+            Self::String(t) => t
+                .get(i..i.saturating_add(1))
+                .map(|s| Self::String(s.into())),
+            Self::Items(c, r) if i < r.len() => Some(c.at(r.start + i)),
             Self::List(c, r) if i < r.len() => Some(c.at(r.start + i)),
             Self::Json(Value::Array(a)) => a.get(i).map(Self::from),
             Self::Owned(Variable::Array(a)) => a.borrow().get(i).cloned().map(Self::from),
@@ -142,8 +164,12 @@ impl<'a> ValueRef<'a> {
     /// containers need identity tracking when converting into Rc-backed values.
     pub fn same_source(&self, other: &Self) -> bool {
         match (self, other) {
+            (Self::Computed(a, s, i), Self::Computed(b, t, j)) => {
+                i == j && s == t && std::ptr::eq(*a, *b)
+            }
             (Self::Json(a), Self::Json(b)) => std::ptr::eq(*a, *b),
             (Self::Record(a, i), Self::Record(b, j)) => i == j && std::ptr::eq(*a, *b),
+            (Self::Items(a, r), Self::Items(b, t)) => r == t && Rc::ptr_eq(a, b),
             (Self::List(a, r), Self::List(b, t)) => r == t && std::ptr::eq(*a, *b),
             _ => false,
         }
@@ -154,11 +180,16 @@ impl<'a> ValueRef<'a> {
             Self::Bool(b) => Variable::Bool(*b),
             Self::Number(n) => Variable::Number(*n),
             Self::Text(s) => Variable::String((*s).into()),
+            Self::String(s) => Variable::String(s.clone()),
+            Self::EmptyRecord => Variable::empty_object(),
+            Self::Computed(data, s, row) => data.at(*s, *row).materialize(),
             Self::Json(v) => Variable::from(*v),
             Self::Owned(v) => v.clone(),
-            Self::List(c, r) => {
-                Variable::from_array(r.clone().map(|i| c.at(i).materialize()).collect())
-            }
+            Self::List(_, r) | Self::Items(_, r) => Variable::from_array(
+                (0..r.len())
+                    .map(|i| self.element(i).materialize())
+                    .collect(),
+            ),
             Self::Record(c, row) => {
                 let mut map = VariableMap::with_capacity(c.fields.len());
                 for (k, col) in &c.fields {
@@ -177,6 +208,7 @@ impl<'a> ValueRef<'a> {
 /// Malformed, truncated or out-of-range cells read as missing.
 #[derive(Clone, Copy, Debug)]
 pub enum Column<'a> {
+    Computed(&'a Storage<'a>, Slot),
     I64(&'a [i64]),
     /// Indices into a shared column. Invalid indices represent missing cells.
     Dictionary(&'a [usize], &'a Column<'a>),
@@ -190,10 +222,29 @@ pub enum Column<'a> {
     Overlay(&'a Output<'a>),
     Struct(&'a Columns<'a>),
     List(&'a [usize], &'a Column<'a>),
+    Groups(&'a [usize], &'a Rc<Output<'a>>),
     Nullable(&'a Column<'a>, &'a [bool]),
     Present(&'a Column<'a>, &'a [bool]),
 }
 impl<'a> Column<'a> {
+    /// Resolve a linked child column before falling back to row lookup.
+    pub fn field(self, key: &str) -> Option<Self> {
+        match self {
+            Self::Struct(c) => c.get(key).filter(|v| v.len() >= c.len()),
+            Self::Computed(data, slot) => {
+                let child = data.layout().get(slot, Step::Field(key.into()))?;
+                Some(data.view(child).column())
+            }
+            _ => None,
+        }
+    }
+    /// A whole contiguous item domain. Slices with a nonzero base and
+    /// irregular offsets use the ordinary selected cell reader.
+    pub fn items(self) -> Option<(&'a [usize], &'a Column<'a>)> {
+        let Self::List(o, c) = self else { return None };
+        (o.first() == Some(&0) && o.last() == Some(&c.len()) && o.windows(2).all(|w| w[0] <= w[1]))
+            .then_some((o, c))
+    }
     /// True when a record has no nested values whose identity can be
     /// observed through multiple paths within one request.
     pub fn flat_record(self) -> bool {
@@ -214,6 +265,7 @@ impl<'a> Column<'a> {
     }
     pub fn len(self) -> usize {
         match self {
+            Self::Computed(data, _) => data.len(),
             Self::I64(v) => v.len(),
             Self::Dictionary(ids, _) => ids.len(),
             Self::Decimal(v) => v.len(),
@@ -224,7 +276,7 @@ impl<'a> Column<'a> {
             Self::Refs(v) => v.len(),
             Self::Overlay(o) => o.len(),
             Self::Struct(c) => c.len(),
-            Self::List(o, _) | Self::Utf8(o, _) => o.len().saturating_sub(1),
+            Self::List(o, _) | Self::Groups(o, _) | Self::Utf8(o, _) => o.len().saturating_sub(1),
             Self::Nullable(v, _) | Self::Present(v, _) => v.len(),
         }
     }
@@ -236,6 +288,7 @@ impl<'a> Column<'a> {
             return ValueRef::Missing;
         }
         match self {
+            Self::Computed(data, s) => data.observe(s, i),
             Self::I64(v) => ValueRef::Number(v[i].into()),
             Self::Dictionary(ids, entries) => entries.at(ids[i]),
             Self::Decimal(v) => ValueRef::Number(v[i]),
@@ -246,10 +299,13 @@ impl<'a> Column<'a> {
             Self::Refs(v) => v[i].clone(),
             Self::Overlay(o) => o.at(i),
             Self::Struct(c) => ValueRef::Record(c, i),
+            Self::Groups(o, child) if o[i] <= o[i + 1] && o[i + 1] <= child.len() => {
+                ValueRef::Items(child.clone(), o[i]..o[i + 1])
+            }
             Self::List(o, child) if o[i] <= o[i + 1] && o[i + 1] <= child.len() => {
                 ValueRef::List(child, o[i]..o[i + 1])
             }
-            Self::List(..) => ValueRef::Missing,
+            Self::List(..) | Self::Groups(..) => ValueRef::Missing,
             Self::Utf8(o, data) => data
                 .get(o[i]..o[i + 1])
                 .and_then(|s| std::str::from_utf8(s).ok())

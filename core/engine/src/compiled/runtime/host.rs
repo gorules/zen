@@ -39,7 +39,7 @@ impl<'a> Frame<'a> {
             return;
         }
 
-        let mut out = self.buffer();
+        let mut out = self.data.buffer();
         let dst = out.values();
 
         for &r in rows {
@@ -140,7 +140,7 @@ impl<'a> Frame<'a> {
             }
         }
         if node.input == node.value {
-            self.pool.push(out)
+            self.data.recycle(out)
         } else {
             self.scatter(node.value, rows, out, cx)
         }

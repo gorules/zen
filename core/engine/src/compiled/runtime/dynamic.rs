@@ -173,23 +173,27 @@ impl Frame<'_> {
         let Body::Graph(g) = &plan.body else {
             unreachable!()
         };
+        let mut out = self.data.buffer();
         let mut f = Frame::new(&plan.slots);
         f.reset(rows.len(), cx.options.trace, false);
         f.instrument(cx);
-        let mut bind = |from, to| {
-            if rows.len() == self.data.len() {
-                if let Some(c) = self.data.input(from) {
-                    f.data.bind(to, c);
-                    return;
-                }
-            }
-            let mut out = f.buffer();
-            out.values()
-                .extend(rows.iter().map(|&r| self.data.at(from, r)));
-            f.publish(to, out);
+        let from = node.each.unwrap_or(node.arg);
+        // Resolved plans borrow the caller's live view until this invocation
+        // returns. Resolve mutable aliases before crossing a host boundary.
+        if child.pure && !cx.mutable {
+            let view = self.data.view(from);
+            let selected = if rows.len() == view.len() {
+                view
+            } else {
+                view.select(rows)
+            };
+            f.data.bind_view(Slot::ROOT, selected);
+        } else {
+            let mut out = f.data.buffer();
+            out.collect_typed(rows.len(), |i| self.data.at(from, rows[i]));
+            f.publish(Slot::ROOT, out);
             cx.observe(|d| d.gathered += rows.len());
-        };
-        bind(node.each.unwrap_or(node.arg), Slot::ROOT);
+        }
         let parent = cx.history.filter(|_| g.history).map(|view| history::Rows {
             last: Default::default(),
             view,
@@ -198,12 +202,15 @@ impl Frame<'_> {
         });
         if let Some(d) = &mut cx.metrics {
             d.dynamic_widths.push(rows.len());
-            d.records += rows.len()
+            if !child.pure || cx.mutable {
+                d.records += rows.len()
+            }
         }
         let domain: Vec<_> = (0..rows.len()).collect();
         let opened = cx.enter(!child.pure);
         let mut realm = None;
         let mut inner = Context {
+            evaluation: cx.evaluation,
             history: parent.as_ref().map(|h| h as &dyn history::History),
             code: &plan.code,
             mutable: plan.isolate,
@@ -219,15 +226,13 @@ impl Frame<'_> {
         Box::pin(f.graph(g, &domain, depth + 1, &mut inner)).await;
         drop(inner);
         cx.leave(opened);
-        let mut out = self.buffer();
         let dst = out.values();
         for (i, &r) in rows.iter().enumerate() {
             if let Some(events) = obs.as_deref_mut() {
                 f.traces[i].resolve(&f.data, i);
                 events[r].sub = Some(f.traces[i].split(0))
             }
-            if let Some(err) = f.errors[i].take() {
-                self.fail(r, node.error(err.to_string()));
+            if f.errors[i].is_some() {
                 dst.push(Cell::Missing)
             } else {
                 dst.push(
@@ -235,6 +240,13 @@ impl Frame<'_> {
                         .merge_clone(&f.data.at(g.result, i).materialize())
                         .into(),
                 )
+            }
+        }
+        let errors = std::mem::take(&mut f.errors);
+        drop(f);
+        for (&r, err) in rows.iter().zip(errors) {
+            if let Some(e) = err {
+                self.fail(r, node.error(e.to_string()))
             }
         }
         self.scatter(node.value, rows, out, cx)

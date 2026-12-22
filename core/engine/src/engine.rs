@@ -6,7 +6,7 @@ use crate::model::{DecisionContent, GraphContent};
 use crate::nodes::custom::{DynamicCustomNode, NoopCustomNode};
 use crate::nodes::function::http_handler::DynamicHttpHandler;
 use crate::policy::runtime::{CompiledEntry, CompiledSet};
-use crate::{CompileFailure, EvaluationError};
+use crate::{CompileFailure, EvaluationError, RuntimeOptions};
 use arc_swap::ArcSwapOption;
 use serde_json::Value;
 use std::fmt::Debug;
@@ -22,6 +22,7 @@ pub struct DecisionEngine {
     adapter: DynamicCustomNode,
     http_handler: DynamicHttpHandler,
     version: crate::compiled::Version,
+    runtime: RuntimeOptions,
     compiled: Arc<ArcSwapOption<CompiledSet>>,
 }
 
@@ -96,13 +97,10 @@ impl EvaluationTraceKind {
 
 impl Default for DecisionEngine {
     fn default() -> Self {
-        Self {
-            loader: Arc::new(NoopLoader::default()),
-            adapter: Arc::new(NoopCustomNode::default()),
-            http_handler: None,
-            version: Default::default(),
-            compiled: Arc::new(ArcSwapOption::empty()),
-        }
+        Self::new(
+            Arc::new(NoopLoader::default()),
+            Arc::new(NoopCustomNode::default()),
+        )
     }
 }
 
@@ -113,6 +111,7 @@ impl DecisionEngine {
             adapter,
             http_handler: None,
             version: Default::default(),
+            runtime: RuntimeOptions::default(),
             compiled: Arc::new(ArcSwapOption::empty()),
         }
     }
@@ -120,6 +119,13 @@ impl DecisionEngine {
     pub fn with_adapter(mut self, adapter: DynamicCustomNode) -> Self {
         self.adapter = adapter;
         self.compiled = Arc::new(ArcSwapOption::empty());
+        self
+    }
+
+    /// Set defaults for V2 decisions and programs prepared by this engine.
+    /// Each top-level evaluation starts an independent clock and random stream.
+    pub fn with_runtime_options(mut self, options: RuntimeOptions) -> Self {
+        self.runtime = options;
         self
     }
 
@@ -159,7 +165,9 @@ impl DecisionEngine {
         match content.as_ref() {
             DecisionContent::Graph(g) => self.decision_from_graph(g.clone()).prepare().await,
             DecisionContent::Policy(_) => {
-                crate::compiled::Program::policy(self.loader.clone(), key, content, goals).await
+                crate::compiled::Program::policy(self.loader.clone(), key, content, goals)
+                    .await
+                    .map(|program| program.with_runtime_options(self.runtime))
             }
         }
     }
@@ -369,6 +377,7 @@ impl DecisionEngine {
     fn decision_from_graph(&self, graph: Arc<GraphContent>) -> Decision {
         Decision::from(graph)
             .with_version(self.version)
+            .with_runtime_options(self.runtime)
             .with_loader(self.loader.clone())
             .with_adapter(self.adapter.clone())
             .with_http_handler(self.http_handler.clone())

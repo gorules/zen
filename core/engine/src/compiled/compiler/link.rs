@@ -134,8 +134,8 @@ impl Compiler {
         let mut projection = None;
         let mut ordered = false;
         let linked = self.code[id.0].as_ref().map_err(Clone::clone).map(|p| {
-            ordered = p.ordered();
-            self.effects += usize::from(p.observable());
+            ordered = p.ordered_with_frozen_time();
+            self.effects += usize::from(p.draws());
             self.local_effects += usize::from(ordered);
             self.isolate |= !p.local_stores() && p.writes().next().is_some();
             let links = scope.link(p, &mut self.slots);
@@ -173,6 +173,9 @@ impl Compiler {
     ) -> Switch {
         let before = self.local_effects;
 
+        for field in outputs.iter().filter(|f| f.collect) {
+            self.slots.collection(field.target.slot, std::iter::empty());
+        }
         let reference = matches!(mode, Mode::First | Mode::Collect).then(|| self.slots.scope());
         let scope = Scope {
             dollar: reference,

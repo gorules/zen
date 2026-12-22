@@ -44,7 +44,8 @@ pub struct Program {
     pub(super) dollar: Option<Slot>,
     pub(super) ordered: bool,
     pub(super) locals: bool,
-    observable: bool,
+    draws: bool,
+    pub(super) clock: bool,
     pub(super) mutable_aliases: bool,
     slots: Slots,
     dependencies: Vec<Dependency>,
@@ -102,7 +103,7 @@ impl Program {
         // Flat expression-local stores have no cross-row visibility. Nested
         // paths, escaping result objects and item scopes retain Row semantics.
         let locals = c.ordered
-            && !c.observable
+            && !c.draws
             && !c.mutable_aliases
             && matches!(
                 body.code.first().map(|i| &i.op),
@@ -137,7 +138,8 @@ impl Program {
             slots: c.slots,
             dependencies: c.dependencies,
             ordered: c.ordered && !locals,
-            observable: c.observable,
+            draws: c.draws,
+            clock: c.clock,
             mutable_aliases: c.mutable_aliases,
         })
     }
@@ -163,13 +165,19 @@ impl Program {
     pub fn local_stores(&self) -> bool {
         self.locals
     }
+    /// With a live clock, reads of the current time are observable too.
     pub fn ordered(&self) -> bool {
+        self.ordered || self.clock
+    }
+    pub fn observable(&self) -> bool {
+        self.draws || self.clock
+    }
+    /// A fixed instant is immutable. Local stores can still require row order.
+    pub fn ordered_with_frozen_time(&self) -> bool {
         self.ordered
     }
-    /// Reads an external clock or random source. Assignment alone needs
-    /// ordered evaluation inside Lane but has no cross-request effect.
-    pub fn observable(&self) -> bool {
-        self.observable
+    pub fn draws(&self) -> bool {
+        self.draws
     }
     /// A compiled scalar literal, with no reads or effects.
     pub fn literal(&self) -> Option<&Variable> {
@@ -250,7 +258,25 @@ impl Program {
     /// Whether an aggregate consumes its collection without exporting a
     /// reference to any of its members.
     pub fn is_reduction(&self) -> bool {
-        matches!(self.body.code.last().map(|i|&i.op),Some(Op::Iterate(it)) if it.sum)
+        if self.ordered || self.locals {
+            return false;
+        }
+        match self.body.code.last().map(|i| &i.op) {
+            Some(Op::Call(call, _)) => {
+                call.length() || call.is_type() || call.keys() || call.aggregate()
+            }
+            Some(Op::Iterate(it)) => {
+                it.sum
+                    || matches!(
+                        it.kind,
+                        Loop::Count | Loop::One | Loop::All | Loop::Some | Loop::None
+                    )
+                    || it.kind == Loop::Map
+                        && it.independent
+                        && matches!(it.body.code.as_slice(),[Instruction{op:Op::Read(s,_),..}] if self.slots[*s].parent==it.scope && *s!=it.scope)
+            }
+            _ => false,
+        }
     }
     pub fn registers(&self) -> usize {
         self.count
@@ -428,7 +454,8 @@ struct Compiler<'a> {
     next: usize,
     peak: usize,
     ordered: bool,
-    observable: bool,
+    draws: bool,
+    pub(super) clock: bool,
     mutable_aliases: bool,
 }
 type ResultReg = Result<Reg, Error>;
@@ -710,20 +737,21 @@ impl<'a> Compiler<'a> {
                 if let Some(Node::String(pattern)) = arguments.get(1) {
                     call.prepare_pattern(pattern)
                 }
-                // A time-zone name passed as the first argument to d()
-                // reads the clock. Only fixed timestamps and dates are pure.
-                let effect = match kind {
-                    FunctionKind::Internal(F::Rand) | FunctionKind::Deprecated(_) => true,
-                    FunctionKind::Internal(F::Date) => match arguments.first() {
-                        Some(Node::Number(_)) => false,
-                        Some(Node::String(s)) => s.parse::<chrono_tz::Tz>().is_ok(),
-                        _ => true,
-                    },
-                    _ => false,
-                };
-                if effect {
-                    self.observable = true;
-                    self.ordered = true
+                match kind {
+                    FunctionKind::Internal(F::Rand) => {
+                        self.draws = true;
+                        self.ordered = true;
+                    }
+                    // A dynamic value can name a time zone, which reads now.
+                    FunctionKind::Internal(F::Date) => {
+                        self.clock |= match arguments.first() {
+                            Some(Node::Number(_)) => false,
+                            Some(Node::String(s)) => s.parse::<chrono_tz::Tz>().is_ok(),
+                            _ => true,
+                        }
+                    }
+                    FunctionKind::Deprecated(_) => self.clock = true,
+                    _ => {}
                 }
                 if let (
                     FunctionKind::Internal(F::Sum),
@@ -748,6 +776,21 @@ impl<'a> Compiler<'a> {
                 this,
                 arguments,
             } => {
+                use crate::functions::{DateMethod as D, MethodKind};
+                self.clock |= matches!(
+                    kind,
+                    MethodKind::DateMethod(
+                        D::IsToday
+                            | D::IsYesterday
+                            | D::IsTomorrow
+                            | D::Diff
+                            | D::IsSame
+                            | D::IsBefore
+                            | D::IsAfter
+                            | D::IsSameOrBefore
+                            | D::IsSameOrAfter
+                    )
+                );
                 let first = self.node(this, code)?;
                 let call = Call::method(kind, arguments.len())?;
                 let mut args = vec![first];
@@ -798,7 +841,9 @@ impl<'a> Compiler<'a> {
                 while !matches!(self.slots[s].step, Step::Scope) {
                     s = self.slots[s].parent
                 }
-                s == scope
+                // Nested lexical scopes are allocated after this one. An
+                // outer scope is a correlation and still requires row order.
+                s.index() >= scope.index()
             }
             _ => false,
         });

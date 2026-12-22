@@ -287,7 +287,7 @@ mod imp {
 
     pub fn diff(args: Arguments) -> anyhow::Result<V> {
         let this = args.dynamic::<VmDate>(0)?;
-        let date_time = VmDate::new(args.var(1)?.clone(), None);
+        let date_time = VmDate::new_at(args.var(1)?.clone(), None, || args.now());
         let maybe_unit = __internal_extract_duration_unit_opt(&args, 2)?;
 
         let var = match this
@@ -323,7 +323,7 @@ mod imp {
             ],
             implementation: Rc::new(move |args: Arguments| -> anyhow::Result<V> {
                 let this = args.dynamic::<VmDate>(0)?;
-                let date_time = VmDate::new(args.var(1)?.clone(), None);
+                let date_time = VmDate::new_at(args.var(1)?.clone(), None, || args.now());
                 let maybe_unit = __internal_extract_duration_unit_opt(&args, 2)?;
 
                 let check = match op {
@@ -391,15 +391,17 @@ mod imp {
                     GetterOperation::Timestamp => V::Number(dt.timestamp_millis().into()),
                     // Boolean
                     GetterOperation::IsValid => V::Bool(true),
-                    GetterOperation::IsYesterday => {
-                        V::Bool(this.is_same(&VmDate::yesterday(), Some(DurationUnit::Day)))
-                    }
+                    GetterOperation::IsYesterday => V::Bool(this.is_same(
+                        &VmDate::at(args.now()).sub(Duration::day()),
+                        Some(DurationUnit::Day),
+                    )),
                     GetterOperation::IsToday => {
-                        V::Bool(this.is_same(&VmDate::now(), Some(DurationUnit::Day)))
+                        V::Bool(this.is_same(&VmDate::at(args.now()), Some(DurationUnit::Day)))
                     }
-                    GetterOperation::IsTomorrow => {
-                        V::Bool(this.is_same(&VmDate::tomorrow(), Some(DurationUnit::Day)))
-                    }
+                    GetterOperation::IsTomorrow => V::Bool(this.is_same(
+                        &VmDate::at(args.now()).add(Duration::day()),
+                        Some(DurationUnit::Day),
+                    )),
                     GetterOperation::IsLeapYear => V::Bool(dt.date_naive().leap_year()),
                     // String
                     GetterOperation::OffsetName => V::String((dt.timezone().name()).into()),

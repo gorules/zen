@@ -63,3 +63,48 @@ fn exceptions_are_logical_cells_and_reset_on_reuse() {
     assert!(matches!(out.column(), Column::I64([0, 1])));
     assert!(matches!(out.at(3), ValueRef::Missing));
 }
+
+#[test]
+fn computed_views_borrow_fields_lists_and_repeated_logical_positions() {
+    let mut slots = Slots::new();
+    let a = slots.intern("a");
+    let root = slots.scope();
+    let next = slots.field(root, "a");
+    let list = slots.field(root, "items");
+    slots.collection(list, ["x"]);
+    let mut data = Storage::new(&slots, 3);
+    let input = [json!({"a":1}), json!({"a":2}), json!({"a":3})];
+    data.bind(Slot::ROOT, Column::Json(&input));
+    data.forward(root, Slot::ROOT);
+    data.write(next, &[2, 1, 2], |_, r| ValueRef::Number((10 + r).into()));
+    let mut values = data.buffer();
+    values.integers().extend([7, 9, 11]);
+    data.commit(next, &[2, 0, 2], values);
+    assert_eq!(data.at(a, 2).number(), Some(3.into()));
+    data.group(list, &[0, 1, 2], &[2, 0, 2], |child, order, fields| {
+        assert_eq!(child.layout().len(), 2);
+        child.write(fields[0], &[0, 1, 2], |_, i| {
+            ValueRef::Number(order[i].into())
+        });
+    });
+    let view = data.view(root).select(&[2, 1, 2, 0]);
+    let row = view.at(0);
+    assert!(matches!(row, ValueRef::Computed(..)));
+    assert_eq!(row.field("a").number(), Some(11.into()));
+    let items = row.field("items");
+    assert_eq!(items.list_len(), Some(2));
+    assert_eq!(view.at(1).field("items").list_len(), Some(0));
+    assert_eq!(items.element(1).field("x").number(), Some(2.into()));
+    assert_eq!(
+        row.materialize().to_value(),
+        json!({"a":11,"items":[{"x":0},{"x":2}]})
+    );
+    let mut keys = vec![];
+    row.for_each_key(|k| keys.push(k.to_owned()));
+    assert_eq!(keys, ["a", "items"]);
+    data.clear(1);
+    assert!(matches!(data.observe(root, 0), ValueRef::Missing));
+    data.bind(a, Column::I64(&[21]));
+    data.forward(root, Slot::ROOT);
+    assert_eq!(data.view(root).at(0).field("a").number(), Some(21.into()));
+}

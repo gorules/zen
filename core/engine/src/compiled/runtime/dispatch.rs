@@ -35,10 +35,11 @@ impl<'a> Frame<'a> {
         picks: &mut [Pick],
         site: Site,
         cx: &mut Context,
+        lists: &mut matching::Collections<'a>,
     ) {
         let trace = cx.options.trace && matches!(site, Site::Policy(_));
         let Some(plan) = s.dispatch.as_deref().filter(|p| !trace || p.traceable) else {
-            return self.evaluate_cases(s, rows, picks, site, cx, None);
+            return self.evaluate_cases(s, rows, picks, site, cx, lists, None);
         };
         let first = plan.direct.is_some() && !trace && s.mode != Mode::Routes;
         let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
@@ -58,7 +59,7 @@ impl<'a> Frame<'a> {
         // when several positions refer to the same physical dictionary entry.
         for (pos, &r) in rows.iter().enumerate() {
             let owned;
-            let found = if !records && !self.data.at(plan.root, r).is_record() {
+            let found = if !records && !self.data.observe(plan.root, r).is_record() {
                 None
             } else {
                 lookups += 1;
@@ -142,13 +143,13 @@ impl<'a> Frame<'a> {
                 }
             }
             if plan.direct.is_none() {
-                self.evaluate_cases(s, &regular, picks, site, cx, Some(groups))
+                self.evaluate_cases(s, &regular, picks, site, cx, lists, Some(groups))
             } else if s.mode == Mode::First {
                 self.direct_output(s, &regular, picks, site, None, cx);
             }
         }
         if !exceptional.is_empty() {
-            self.evaluate_cases(s, &exceptional, picks, site, cx, None)
+            self.evaluate_cases(s, &exceptional, picks, site, cx, lists, None)
         }
     }
 
@@ -166,7 +167,7 @@ impl<'a> Frame<'a> {
         let field = &s.outputs[0];
         let policy = matches!(site, Site::Policy(_));
         let empty = if policy { Cell::Null } else { Cell::Missing };
-        let mut out = self.buffer();
+        let mut out = self.data.buffer();
         match s
             .dispatch
             .as_ref()
@@ -217,7 +218,7 @@ impl<'a> Frame<'a> {
                         values.at(k)
                     });
                 }
-                self.pool.push(values)
+                self.data.recycle(values)
             }
         }
         if let Some(events) = obs.as_deref_mut() {

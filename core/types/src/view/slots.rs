@@ -32,6 +32,7 @@ pub struct Slots {
     paths: Vec<Path>,
     index: ahash::HashMap<(Slot, Step), Slot>,
     children: Vec<Vec<Slot>>,
+    groups: ahash::HashMap<Slot, (Slots, Vec<Slot>)>,
 }
 
 impl Default for Slots {
@@ -41,6 +42,7 @@ impl Default for Slots {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             index: Default::default(),
             children: vec![vec![]],
+            groups: Default::default(),
             paths: vec![Path {
                 parent: Slot::ROOT,
                 step: Step::Scope,
@@ -122,6 +124,17 @@ impl Slots {
         name.split('.')
             .fold(Slot::ROOT, |s, key| self.field(s, key))
     }
+    /// A grouped result only stores its item fields. It does not need a
+    /// second copy of the enclosing program's slot buffers.
+    pub fn collection<'b>(&mut self, slot: Slot, paths: impl IntoIterator<Item = &'b str>) {
+        let mut items = Slots::new();
+        let fields = paths.into_iter().map(|p| items.intern(p)).collect();
+        self.groups.insert(slot, (items, fields));
+    }
+    pub(super) fn items(&self, slot: Slot) -> (&Slots, &[Slot]) {
+        let (items, fields) = &self.groups[&slot];
+        (items, fields)
+    }
     pub fn link(&mut self, local: &Slots) -> Mapping {
         self.link_at(Slot::ROOT, local)
     }
@@ -179,8 +192,14 @@ impl Mapping {
         scope: Slot,
         item: Slot,
     ) -> Option<Self> {
-        assert!(self.connects(local, enclosing));
-        let mut addresses = self.addresses.clone();
+        assert_eq!(self.source, local.id);
+        // Only the item scope is accessible to an independent closure.
+        // The other outer addresses may belong to a different layout.
+        let mut addresses = if self.target == enclosing.id {
+            self.addresses.clone()
+        } else {
+            vec![Slot::ROOT; local.len()]
+        };
         addresses[scope.index()] = item;
         for s in local.descendants(scope) {
             let p = &local[s];
@@ -188,7 +207,7 @@ impl Mapping {
         }
         Some(Self {
             source: self.source,
-            target: self.target,
+            target: enclosing.id,
             addresses,
         })
     }

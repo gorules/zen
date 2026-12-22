@@ -9,7 +9,7 @@ impl<'a> Frame<'a> {
         let n = self.data.len();
         let typed = matches!(self.data.input(Slot::ROOT),Some(Column::Struct(c)) if schema.accepts_columns(c));
         let mut converted = vec![];
-        if !typed || !refs.is_empty() {
+        if !typed || !refs.is_empty() || p.members {
             for r in 0..n {
                 let raw = self.data.at(Slot::ROOT, r);
                 cx.observe(|d| d.records += 1);
@@ -47,7 +47,7 @@ impl<'a> Frame<'a> {
             }
         }
         if !converted.is_empty() {
-            let mut out = self.buffer();
+            let mut out = self.data.buffer();
             out.values()
                 .extend((0..n).map(|r| self.data.at(Slot::ROOT, r)));
             for (r, v) in converted {
@@ -79,10 +79,10 @@ impl<'a> Frame<'a> {
             let missing = |steps: &[Slot]| {
                 for &slot in steps {
                     let parent = self.data.layout()[slot].parent;
-                    if !self.data.at(parent, r).is_record() {
+                    if !self.data.observe(parent, r).is_record() {
                         return false;
                     }
-                    if self.data.at(slot, r).is_null() {
+                    if self.data.observe(slot, r).is_null() {
                         return true;
                     }
                 }
@@ -106,7 +106,14 @@ impl<'a> Frame<'a> {
         }
     }
     pub(super) fn policy(&mut self, p: &Policy, rows: &[usize], cx: &mut Context) {
-        let mut visited = vec![vec![false; self.data.len()]; p.blocks.len()];
+        // Imports are linked into the same block address space. Reuse
+        // per-block demand masks across runs, including partial selections.
+        let mut visited = std::mem::take(&mut self.visited);
+        visited.resize_with(p.blocks.len(), Vec::new);
+        for mask in &mut visited {
+            mask.clear();
+            mask.resize(self.data.len(), false)
+        }
         for (offset, roots, group, serial) in p.span.batches(&p.roots, rows) {
             for (i, &root) in roots.iter().enumerate() {
                 let width = p.windows.get(offset + i).copied().unwrap_or(0);
@@ -135,6 +142,7 @@ impl<'a> Frame<'a> {
                 self.demand(p, root, group, &mut visited, cx)
             }
         }
+        self.visited = visited;
     }
     fn demand(
         &mut self,
@@ -145,11 +153,20 @@ impl<'a> Frame<'a> {
         cx: &mut Context,
     ) {
         let b = &p.blocks[id.0];
-        let mut active: Vec<_> = rows
-            .iter()
-            .copied()
-            .filter(|&r| self.live(r) && !std::mem::replace(&mut visited[id.0][r], true))
-            .collect();
+        let seen = &mut visited[id.0];
+        let mut active = std::borrow::Cow::Borrowed(rows);
+        if self.failed != 0 || rows.iter().any(|&r| seen[r]) {
+            active = std::borrow::Cow::Owned(
+                rows.iter()
+                    .copied()
+                    .filter(|&r| self.live(r) && !std::mem::replace(&mut seen[r], true))
+                    .collect(),
+            );
+        } else {
+            for &r in rows {
+                seen[r] = true
+            }
+        }
         if active.is_empty() {
             return;
         }
@@ -158,7 +175,9 @@ impl<'a> Frame<'a> {
                 self.demand(p, dep, &active, visited, cx)
             }
         }
-        active.retain(|&r| self.live(r));
+        if self.failed != 0 {
+            active.to_mut().retain(|&r| self.live(r));
+        }
         if active.is_empty() {
             return;
         }
@@ -169,7 +188,9 @@ impl<'a> Frame<'a> {
         let mut picks = if let Op::Switch(s) = &b.op {
             let picks = self.select(s, &active, Site::Policy(b), cx);
             self.conditional(p, s, &picks, &active, None, visited, cx);
-            active.retain(|&r| self.live(r));
+            if self.failed != 0 {
+                active.to_mut().retain(|&r| self.live(r));
+            }
             picks
         } else {
             vec![]
@@ -304,11 +325,51 @@ impl<'a> Frame<'a> {
         cx: &mut Context,
     ) {
         if let Some(inputs) = &m.parents {
-            if let Some(k) = self.member_domain(m, cx) {
+            let k = self.member_domain(m, cx);
+            let exceptions = self.data.list_rows(m.source).unwrap().3;
+            if exceptions.is_empty() {
                 self.member_block(k, p, b, m, inputs, rows, visited, cx);
                 return;
             }
+            let irregular = |r: &usize| {
+                exceptions
+                    .binary_search_by_key(r, |v| v.0)
+                    .ok()
+                    .is_some_and(|i| !exceptions[i].1.is_null())
+            };
+            let extra: Vec<_> = rows.iter().copied().filter(irregular).collect();
+            if !extra.is_empty() && p.blocks.iter().any(|b| b.effects != 0) {
+                // Conditional dependencies may be observable. Never reorder
+                // different requests around an exceptional member in this case.
+                let mut exceptional = extra.iter().peekable();
+                for &r in rows {
+                    if exceptional.next_if(|&&id| id == r).is_some() {
+                        self.reconstruct(p, b, m, &[r], visited, cx)
+                    } else {
+                        self.member_block(k, p, b, m, inputs, &[r], visited, cx)
+                    }
+                }
+            } else {
+                // The exceptional ranges are empty, so the entire regular
+                // domain still forms one submission even with holes.
+                self.member_block(k, p, b, m, inputs, rows, visited, cx);
+                if !extra.is_empty() {
+                    self.reconstruct(p, b, m, &extra, visited, cx)
+                }
+            }
+        } else {
+            self.reconstruct(p, b, m, rows, visited, cx)
         }
+    }
+    fn reconstruct(
+        &mut self,
+        p: &Policy,
+        b: &Block,
+        m: &Member,
+        rows: &[usize],
+        visited: &mut [Vec<bool>],
+        cx: &mut Context,
+    ) {
         cx.observe(|d| d.member_fallbacks += 1);
         let mut offsets = vec![0];
         let mut parents = vec![];
@@ -325,11 +386,12 @@ impl<'a> Frame<'a> {
         if parents.is_empty() {
             return;
         }
-        let mut child = self.child(parents.len(), cx);
+        let mut child = self.take_child(cx);
+        child.start_child(parents.len(), cx);
         let domain: Vec<_> = (0..parents.len()).collect();
         let bind = |parent: &Self, child: &mut Self| {
-            let mut root = child.buffer();
-            let mut entity = child.buffer();
+            let mut root = child.data.buffer();
+            let mut entity = child.data.buffer();
             let base = root.values();
             let members = entity.values();
             for (k, &r) in rows.iter().enumerate() {
@@ -379,7 +441,7 @@ impl<'a> Frame<'a> {
             .filter(|&i| self.live(parents[i]))
             .collect();
         child.block(p, b, &live, &mut picks, cx);
-        let mut output = self.buffer();
+        let mut output = self.data.buffer();
         let dst = output.values();
         for (k, &r) in rows.iter().enumerate() {
             let source = self.data.at(m.source, r);
@@ -404,7 +466,9 @@ impl<'a> Frame<'a> {
                     }
                 }
                 cx.observe(|d| d.records += 1);
-                if matches!(&source, Cell::Owned(_)) {
+                // Only an escaping alias needs identity-preserving mutation.
+                // Irregular lists can enter here directly from borrowed columns.
+                if m.parents.is_none() && matches!(&source, Cell::Owned(_)) {
                     let old = if single[k] {
                         source.clone()
                     } else {
@@ -438,8 +502,14 @@ impl<'a> Frame<'a> {
                 source
             });
         }
-        self.scatter(m.source, rows, output, cx);
-        self.child = Some(child);
+        if m.parents.is_some() {
+            self.data.replace_list_exceptions(m.source, rows, &output);
+            self.data.recycle(output);
+            self.changed(m.source)
+        } else {
+            self.scatter(m.source, rows, output, cx);
+        }
+        self.children.push(child);
     }
 }
 
@@ -448,10 +518,10 @@ impl<'a> Frame<'a> {
 // conditional writer, which may itself work on this same domain.
 pub(super) struct Members<'a> {
     source: Slot,
-    parents: Vec<usize>,
+    parents: std::rc::Rc<[usize]>,
     all: Vec<usize>,
     bound: Vec<Slot>,
-    frame: Box<Frame<'a>>,
+    pub(super) frame: Box<Frame<'a>>,
 }
 impl<'a> Members<'a> {
     pub(super) fn invalidate(&mut self, layout: &Slots, write: Slot) {
@@ -466,32 +536,26 @@ impl<'a> Members<'a> {
             if self.bound.contains(&slot) {
                 continue;
             }
-            let mut out = self.frame.buffer();
-            out.collect_typed(self.parents.len(), |i| parent.at(slot, self.parents[i]));
-            self.frame.publish(slot, out);
+            self.frame.data.bind_parent(slot, parent, &self.parents);
+            self.frame.changed(slot);
             self.bound.push(slot);
             cx.observe(|d| d.parent_bindings += 1);
         }
     }
 }
 impl<'a> Frame<'a> {
-    fn member_domain(&mut self, m: &Member, cx: &mut Context) -> Option<usize> {
+    fn member_domain(&mut self, m: &Member, cx: &mut Context) -> usize {
         if let Some(k) = self.members.iter().position(|s| s.source == m.source) {
             cx.observe(|d| d.member_reuses += 1);
-            return Some(k);
+            return k;
         }
         let n = self.data.len();
         let mut offsets = vec![0];
         let mut absent = vec![];
-        let mut items = self.buffer();
-        let direct = match self.data.input(m.source) {
-            Some(Column::List(o, c))
-                if matches!(c, Column::Struct(_))
-                    && o.len() == n + 1
-                    && o.first() == Some(&0)
-                    && o.last() == Some(&c.len())
-                    && o.windows(2).all(|p| p[0] <= p[1]) =>
-            {
+        let mut frame = self.take_child(cx);
+        let mut items = frame.data.buffer();
+        let direct = match self.data.input(m.source).and_then(Column::items) {
+            Some((o, c)) if matches!(c, Column::Struct(_)) && o.len() == n + 1 => {
                 offsets = o.to_vec();
                 Some(*c)
             }
@@ -499,17 +563,19 @@ impl<'a> Frame<'a> {
                 let dst = items.values();
                 for r in 0..n {
                     let v = self.data.at(m.source, r);
-                    if v.is_null() {
-                        absent.push((r, matches!(v, Cell::Null)))
-                    } else {
-                        let len = v.list_len()?;
+                    if let Some(len) = v.list_len() {
+                        let start = dst.len();
                         for j in 0..len {
                             let item = v.element(j);
                             if !item.is_record() {
-                                return None;
+                                dst.truncate(start);
+                                absent.push((r, v));
+                                break;
                             }
                             dst.push(item)
                         }
+                    } else {
+                        absent.push((r, v))
                     }
                     offsets.push(dst.len())
                 }
@@ -517,10 +583,10 @@ impl<'a> Frame<'a> {
             }
         };
         let len = offsets[n];
-        let mut frame = self.child(len, cx);
+        frame.start_child(len, cx);
         if let Some(c) = direct {
             frame.data.bind(m.entity, c);
-            self.pool.push(items)
+            frame.data.recycle(items)
         } else {
             frame.publish(m.entity, items)
         }
@@ -531,7 +597,8 @@ impl<'a> Frame<'a> {
         self.data
             .publish_list(m.source, offsets, &mut frame.data, m.entity);
         if !absent.is_empty() {
-            self.data.list_absences(m.source, absent)
+            cx.observe(|d| d.exceptional_parents += absent.len());
+            self.data.list_exceptions(m.source, absent)
         }
         cx.observe(|d| {
             d.list_domains += 1;
@@ -540,12 +607,12 @@ impl<'a> Frame<'a> {
         let index = self.members.len();
         self.members.push(Members {
             source: m.source,
-            parents,
+            parents: parents.into(),
             all: (0..len).collect(),
             bound: vec![],
             frame,
         });
-        Some(index)
+        index
     }
 
     fn member_block(

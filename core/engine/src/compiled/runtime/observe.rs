@@ -61,6 +61,8 @@ pub struct Diagnostics {
     pub member_items: usize,
     pub parent_bindings: usize,
     pub member_fallbacks: usize,
+    pub exceptional_parents: usize,
+    pub shared_items: usize,
     pub typed_reads: usize,
     pub linked_calls: usize,
     pub reused_frames: usize,

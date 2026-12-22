@@ -165,3 +165,28 @@ In a separate alternating 512-row record probe, the mixed batch median fell from
 - A separate differential harness read 28,828 expression cases from `753a5609` with UTC and a fixed clock. It compared exact values, dynamic renderings and error strings to this checkout's V1. There were 28,769 exact matches, including the first logical result of selected batches for compilable programs. 27,780 compatible cases also matched the first column result. Dedicated tests and the benchmark verify other rows and repeated selections.
 - On 29 large-map cases, two V1 runs also disagreed on iteration order. Lane returned the same multiset. V1 panicked during evaluation or rendering on 30 cases. Lane shared 23 panics involving invalid date formatting, extreme time zones, empty medians and negative random bounds. Seven empty-template cases completed in Lane. Panic counts are debug-profile observations.
 - Clippy across all targets needs `-A clippy::approx_constant` for three pre-existing literals in `tests/isolate.rs`. Clippy reported existing warnings outside the changed files. No engine tests or engine workloads are included.
+
+## Replaying time and random draws
+
+A single evaluation, including any number of rows, uses one UTC instant. Set the instant and seed with `RuntimeOptions`. Call `start()` to create an `EvaluationContext`. Share that context across bindings to continue a draw sequence, or start again to reproduce it. Selection order, duplicate rows and conditional evaluation determine which draws occur. Invalid bounds fail before consuming a draw.
+
+```rust
+use zen_expression::lane::{RuntimeOptions, Program, Runner, Output};
+
+let settings = RuntimeOptions {
+    now: Some("2025-01-01T00:00:00Z".parse().unwrap()),
+    seed: Some(42),
+};
+let expr = Program::standard("d().timestamp() + rand(99)").unwrap();
+let row = serde_json::json!({});
+let value = expr.evaluate_with(&row, settings).unwrap();
+let evaluation = settings.start();
+let rows = vec![row.clone(), row];
+let mut runner = Runner::new();
+let mut out = Output::new();
+runner.run(&expr.bind(&rows).with_context(&evaluation), &mut out);
+```
+
+The compiled engine exposes the same type as `zen_engine::RuntimeOptions`. Use `with_runtime_options(settings)` on a V2 engine, decision or prepared program. Each evaluation uses those defaults to start a fresh context shared by all rows, child decisions, loop items and imported policies. To replace the defaults for one invocation, call `session.run_with(input, evaluation_options, settings).await` or `program.evaluate_with(row, evaluation_options, settings).await`.
+
+Omitting the seed preserves the usual random source. These settings govern Lane expressions. Host clocks, JavaScript randomness and measured trace durations remain independent.

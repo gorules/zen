@@ -329,10 +329,13 @@ impl Program {
             goals,
             required,
             roots,
-            members: blocks.iter().any(|b| b.member.is_some()),
+            members: blocks
+                .iter()
+                .any(|b| b.member.as_ref().is_some_and(|m| m.parents.is_none())),
             blocks,
         });
         Ok(Self {
+            runtime: RuntimeOptions::default(),
             body,
             code: compiler.code,
             sites: compiler.sites,
@@ -407,7 +410,7 @@ impl Compiler {
         let mut parents = Vec::new();
         let valid=op.operands(|e|{
             let (Ok(map),Ok(code))=(&e.linked,&self.code[e.id.0]) else{return false};
-            if code.ordered() || code.local_stores(){return false}
+            if code.ordered_with_frozen_time() || code.local_stores(){return false}
             code.reads().all(|d|{
                 let lane::Access::Read(local)=d.access else{return false};
                 let s=map[local];

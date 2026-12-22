@@ -19,6 +19,9 @@ impl<'a> Numbers<'a> {
         match c {
             Column::I64(v) => Some(Self::Integers(v)),
             Column::Decimal(v) => Some(Self::Decimals(v)),
+            Column::Dictionary(_, values) if Self::column(*values).is_some() => {
+                Some(Self::Guarded(c))
+            }
             Column::Any(_)
             | Column::Refs(_)
             | Column::Overlay(_)
@@ -81,6 +84,7 @@ impl<'a> Numbers<'a> {
         loop {
             c = match c {
                 Column::Nullable(inner, _) | Column::Present(inner, _) => *inner,
+                Column::Dictionary(_, entries) => *entries,
                 Column::Overlay(o) => o.base(),
                 _ => return matches!(c, Column::I64(_) | Column::Any(_) | Column::Refs(_)),
             }

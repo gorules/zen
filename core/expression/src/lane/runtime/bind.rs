@@ -6,7 +6,7 @@ use smallvec::SmallVec;
 #[derive(Clone, Copy)]
 enum Source<'p, 'a> {
     Input(View<'a>),
-    Items(&'p [Cell<'a>]),
+    Items(&'p Output<'a>),
     Linked(&'p Storage<'a>, &'p Mapping, Selection<'p>),
 }
 
@@ -30,6 +30,7 @@ pub trait Records {
 /// "check the parent at this row", never an inferred type or shape promise.
 pub struct Bound<'p, 'a> {
     pub(super) program: &'p Program,
+    pub(super) evaluation: Option<&'p EvaluationContext>,
     source: Source<'p, 'a>,
     pub(super) records: Option<&'p dyn Records>,
     pub(super) root: Slot,
@@ -38,7 +39,7 @@ pub struct Bound<'p, 'a> {
 
 impl Program {
     pub fn bind<'p, 'a>(&'p self, view: impl Into<View<'a>>) -> Bound<'p, 'a> {
-        Bound::new(self, view.into(), Slot::ROOT)
+        Bound::new(self, view.into(), Slot::ROOT, None)
     }
     pub fn link<'p, 'a>(&'p self, map: &'p Mapping, storage: &'p Storage<'a>) -> Bound<'p, 'a> {
         assert!(
@@ -47,11 +48,22 @@ impl Program {
         );
         Bound {
             program: self,
+            evaluation: None,
             records: None,
             source: Source::Linked(storage, map, Selection::All),
             root: Slot::ROOT,
             columns: SmallVec::new(),
         }
+    }
+    pub fn evaluate_with<'a>(
+        &self,
+        view: impl Into<View<'a>>,
+        options: RuntimeOptions,
+    ) -> std::result::Result<Variable, IsolateError> {
+        let evaluation = options.start();
+        Runner::new()
+            .one(&self.bind(view).with_context(&evaluation))
+            .map(|v| v.materialize())
     }
     pub fn evaluate<'a>(
         &self,
@@ -64,19 +76,21 @@ impl Program {
 }
 
 impl<'p, 'a> Bound<'p, 'a> {
-    pub(super) fn new(program: &'p Program, view: View<'a>, root: Slot) -> Self {
+    pub(super) fn new(
+        program: &'p Program,
+        view: View<'a>,
+        root: Slot,
+        evaluation: Option<&'p EvaluationContext>,
+    ) -> Self {
         let mut columns: SmallVec<[Option<Column<'a>>; 8]> = SmallVec::new();
-        if matches!(view.column(), Column::Struct(_)) || root != Slot::ROOT {
+        if matches!(view.column(), Column::Struct(_) | Column::Computed(..)) || root != Slot::ROOT {
             for (s, path) in program.slots().iter() {
                 let column = if s == root {
                     Some(view.column())
                 } else if let Step::Field(key) = &path.step {
-                    match columns[path.parent.index()] {
-                        Some(Column::Struct(c)) => {
-                            c.get(key).filter(|v| v.len() >= view.column().len())
-                        }
-                        _ => None,
-                    }
+                    columns[path.parent.index()]
+                        .and_then(|c| c.field(key))
+                        .filter(|v| v.len() >= view.column().len())
                 } else {
                     None
                 };
@@ -86,26 +100,33 @@ impl<'p, 'a> Bound<'p, 'a> {
         Self {
             program,
             root,
+            evaluation,
             records: None,
             source: Source::Input(view),
             columns,
         }
     }
-    pub(super) fn items(program: &'p Program, rows: &'p [Cell<'a>], root: Slot) -> Self {
-        Self {
-            program,
+    pub(super) fn items<'b>(&'b self, rows: &'b Output<'a>, root: Slot) -> Bound<'b, 'a> {
+        Bound {
+            program: self.program,
+            evaluation: self.evaluation,
             records: None,
             source: Source::Items(rows),
             root,
             columns: SmallVec::new(),
         }
     }
+    /// Bind one run's frozen time and draw stream to this expression.
+    pub fn with_context(mut self, evaluation: &'p EvaluationContext) -> Self {
+        self.evaluation = Some(evaluation);
+        self
+    }
     /// The provider receives expression-local slots and physical storage rows.
     pub fn with_records(mut self, records: &'p dyn Records) -> Self {
         self.records = Some(records);
         self
     }
-    fn physical(&self, row: usize) -> usize {
+    pub(super) fn physical(&self, row: usize) -> usize {
         match self.source {
             Source::Linked(_, _, Selection::Indices(rows)) => rows[row],
             _ => row,
@@ -155,14 +176,40 @@ impl<'p, 'a> Bound<'p, 'a> {
             Source::Input(v) if matches!(v.selection(), Selection::All) => {
                 self.columns.get(s.index()).copied().flatten()
             }
-            Source::Input(_) | Source::Items(_) => None,
+            Source::Input(_) => None,
+            Source::Items(items) => (s == self.root).then(|| items.column()),
             Source::Linked(_, _, Selection::Indices(_)) => None,
             Source::Linked(storage, map, Selection::All) => {
                 storage.column(map[s]).filter(|c| c.len() >= self.len())
             }
         }
     }
-    pub(super) fn stored_list(
+    pub(super) fn observe(&self, s: Slot, row: usize) -> Cell<'_> {
+        match self.source {
+            Source::Linked(storage, map, _) => storage.observe(map[s], self.physical(row)),
+            _ => self.direct(s, row).unwrap_or_default(),
+        }
+    }
+    pub(super) fn grouped(&self, s: Slot) -> Option<(&[usize], &std::rc::Rc<Output<'a>>)> {
+        match self.source {
+            Source::Linked(storage, map, Selection::All) => storage.grouped(map[s]),
+            Source::Items(items) if s == self.root => items.grouped(),
+            Source::Input(v) if matches!(v.selection(), Selection::All) => {
+                match self.columns.get(s.index())?.as_ref()? {
+                    Column::Groups(o, c)
+                        if o.first() == Some(&0)
+                            && o.last() == Some(&c.len())
+                            && o.windows(2).all(|pair| pair[0] <= pair[1]) =>
+                    {
+                        Some((o, c))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+    pub(super) fn stored_rows(
         &self,
         s: Slot,
     ) -> Option<(
@@ -171,12 +218,17 @@ impl<'p, 'a> Bound<'p, 'a> {
         Slot,
         &'p Mapping,
         Selection<'p>,
+        &'p [(usize, Cell<'a>)],
     )> {
         let Source::Linked(storage, map, selection) = self.source else {
             return None;
         };
-        let (offsets, child, item) = storage.list(map[s])?;
-        Some((offsets, child, item, map, selection))
+        let (offsets, child, item, exceptions) = storage.list_rows(map[s])?;
+        Some((offsets, child, item, map, selection, exceptions))
+    }
+    pub(super) fn dense_offsets(&self, s: Slot) -> Option<&'p [usize]> {
+        let (offsets, _, _, _, _, exceptions) = self.stored_rows(s)?;
+        exceptions.is_empty().then_some(offsets)
     }
     pub(super) fn list(&self, s: Slot) -> Option<(&'a [usize], &'a Column<'a>)> {
         let column = match self.source {
@@ -186,17 +238,8 @@ impl<'p, 'a> Bound<'p, 'a> {
             Source::Linked(storage, map, Selection::All) => storage.input(map[s])?,
             _ => return None,
         };
-        match column {
-            Column::List(o, c)
-                if o.len() == self.len() + 1
-                    && o.first() == Some(&0)
-                    && o.last() == Some(&c.len())
-                    && o.windows(2).all(|w| w[0] <= w[1]) =>
-            {
-                Some((o, c))
-            }
-            _ => None,
-        }
+        let (o, c) = column.items()?;
+        (o.len() == self.len() + 1).then_some((o, c))
     }
     /// Flat row leaves do not need a cached parent or an owned record.
     #[inline]
@@ -282,7 +325,7 @@ impl<'p, 'a> Bound<'p, 'a> {
                 let mut pos = p.index().saturating_sub(self.root.index() + 1);
                 parents.extend((0..domain.len).map(|i| match self.source {
                     Source::Input(v) => v.field(i, name, &mut pos).unwrap_or_default(),
-                    Source::Items(rows) => rows[i].field_at(name, &mut pos),
+                    Source::Items(rows) => rows.at(i).field_at(name, &mut pos),
                     Source::Linked(..) => unreachable!(),
                 }));
             }
@@ -300,7 +343,7 @@ impl<'p, 'a> Bound<'p, 'a> {
                     faults.set(i, e);
                     Cell::Missing
                 }),
-                Source::Items(rows) => rows[i].field_at(key, &mut hint),
+                Source::Items(rows) => rows.at(i).field_at(key, &mut hint),
                 Source::Linked(..) => unreachable!(),
             }
         });
@@ -399,7 +442,7 @@ impl<'p, 'a> Bound<'p, 'a> {
             }
         }
         match self.source {
-            Source::Items(rows) => (s == self.root).then(|| rows[row].clone()),
+            Source::Items(rows) => (s == self.root).then(|| rows.at(row)),
             Source::Input(v) if self.columns.is_empty() => (s == self.root).then(|| v.at(row)),
             Source::Input(v) => self.columns[s.index()]
                 .map(|c| v.physical(row).map(|i| c.at(i)).unwrap_or_default()),
@@ -440,12 +483,12 @@ impl<'p, 'a> Bound<'p, 'a> {
     pub(super) fn record(&self, row: usize) -> bool {
         match self.source {
             Source::Input(v) => v.at(row).is_record(),
-            Source::Items(rows) => rows[row].is_record(),
+            Source::Items(rows) => rows.at(row).is_record(),
             Source::Linked(storage, map, _) => {
                 if storage.record_scope(map[self.root]) {
                     return true;
                 }
-                let root = storage.at(map[self.root], self.physical(row));
+                let root = storage.observe(map[self.root], self.physical(row));
                 root.is_record() || root.is_null()
             }
         }
@@ -453,7 +496,7 @@ impl<'p, 'a> Bound<'p, 'a> {
     pub(super) fn columnar(&self) -> bool {
         match self.source {
             Source::Input(v) => {
-                matches!(v.column(), Column::Struct(_))
+                matches!(v.column(), Column::Struct(_) | Column::Computed(..))
                     || v.len() > 1 && matches!(v.column(), Column::Any(_) | Column::Json(_))
             }
             Source::Linked(..) | Source::Items(_) => true,

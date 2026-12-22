@@ -5,7 +5,7 @@ use crate::model::GraphContent;
 use crate::nodes::custom::{DynamicCustomNode, NoopCustomNode};
 use crate::nodes::function::http_handler::DynamicHttpHandler;
 use crate::nodes::NodeHandlerExtensions;
-use crate::{DecisionGraphValidationError, EvaluationError};
+use crate::{DecisionGraphValidationError, EvaluationError, RuntimeOptions};
 use serde_json::Value;
 use std::cell::OnceCell;
 use std::sync::Arc;
@@ -19,17 +19,12 @@ pub struct Decision {
     adapter: DynamicCustomNode,
     http_handler: DynamicHttpHandler,
     version: crate::compiled::Version,
+    runtime: RuntimeOptions,
 }
 
 impl From<GraphContent> for Decision {
     fn from(value: GraphContent) -> Self {
-        Self {
-            content: value.into(),
-            loader: Arc::new(NoopLoader::default()),
-            adapter: Arc::new(NoopCustomNode::default()),
-            http_handler: None,
-            version: Default::default(),
-        }
+        Self::from(Arc::new(value))
     }
 }
 
@@ -41,11 +36,18 @@ impl From<Arc<GraphContent>> for Decision {
             adapter: Arc::new(NoopCustomNode::default()),
             http_handler: None,
             version: Default::default(),
+            runtime: RuntimeOptions::default(),
         }
     }
 }
 
 impl Decision {
+    /// Set expression defaults for V2 evaluation and preparation.
+    pub fn with_runtime_options(mut self, options: RuntimeOptions) -> Self {
+        self.runtime = options;
+        self
+    }
+
     pub fn with_version(mut self, version: crate::compiled::Version) -> Self {
         self.version = version;
         self
@@ -153,6 +155,7 @@ impl Decision {
             steps,
         )
         .await
+        .map(|program| program.with_runtime_options(self.runtime))
     }
 
     pub fn validate(&self) -> Result<(), DecisionGraphValidationError> {

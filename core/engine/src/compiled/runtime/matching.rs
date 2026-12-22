@@ -47,10 +47,77 @@ impl Switch {
     }
 }
 #[derive(Default)]
-struct TableRow {
-    output: Option<Variable>,
-    collected: Vec<Vec<Variable>>,
-    records: Vec<Variable>,
+struct Groups<'a> {
+    parents: Vec<usize>,
+    columns: Vec<Vec<Cell<'a>>>,
+}
+impl<'a> Groups<'a> {
+    fn append(&mut self, rows: &[usize], j: usize, out: &Output<'a>, start: usize) {
+        if self.columns.len() <= j {
+            self.columns.resize_with(j + 1, Vec::new)
+        }
+        let v = &mut self.columns[j];
+        v.resize(start, Cell::Missing);
+        v.extend((0..rows.len()).map(|i| out.at(i)));
+    }
+    fn collect(&mut self, rows: &[usize], out: &Output<'a>) {
+        self.append(rows, 0, out, self.parents.len());
+        self.parents.extend_from_slice(rows)
+    }
+    fn publish(
+        self,
+        frame: &mut Frame<'a>,
+        slot: Slot,
+        rows: &[usize],
+        records: bool,
+        cx: &mut Context,
+    ) {
+        frame.changed(slot);
+        frame
+            .data
+            .group(slot, rows, &self.parents, |data, order, fields| {
+                if records {
+                    let mut root = data.buffer();
+                    root.values().resize(order.len(), Cell::EmptyRecord);
+                    data.set(Slot::ROOT, root)
+                }
+                for (j, col) in self.columns.into_iter().enumerate() {
+                    if col.is_empty() {
+                        continue;
+                    }
+                    let target = if records { fields[j] } else { Slot::ROOT };
+                    let mut out = data.buffer();
+                    if col.len() == order.len() && !col.iter().any(|v| matches!(v, Cell::Missing)) {
+                        out.collect_typed(order.len(), |i| col[order[i]].clone());
+                        data.set(target, out);
+                    } else {
+                        let mut active = Vec::new();
+                        let values = out.values();
+                        for (i, &j) in order.iter().enumerate() {
+                            if let Some(v) = col.get(j).filter(|v| !matches!(v, Cell::Missing)) {
+                                active.push(i);
+                                values.push(v.clone())
+                            }
+                        }
+                        data.commit(target, &active, out);
+                    }
+                }
+            });
+        cx.observe(|d| d.list_domains += 1)
+    }
+}
+#[derive(Default)]
+pub(super) struct Collections<'a> {
+    records: Groups<'a>,
+    fields: Vec<Groups<'a>>,
+}
+impl<'a> Collections<'a> {
+    fn field(&mut self, j: usize) -> &mut Groups<'a> {
+        if self.fields.len() <= j {
+            self.fields.resize_with(j + 1, Groups::default)
+        }
+        &mut self.fields[j]
+    }
 }
 impl<'a> Frame<'a> {
     pub(super) fn select(
@@ -62,7 +129,38 @@ impl<'a> Frame<'a> {
     ) -> Vec<Pick> {
         let n = self.data.len();
         let mut picks: Vec<Pick> = (0..n).map(|_| Pick::default()).collect();
-        self.dispatch(s, rows, &mut picks, site, cx);
+        let mut lists = Collections::default();
+        self.dispatch(s, rows, &mut picks, site, cx, &mut lists);
+        if let Site::Node(node) = site {
+            match s.mode {
+                Mode::Collect => lists.records.publish(self, node.value, rows, true, cx),
+                Mode::First => {
+                    let missing: Vec<_> = rows
+                        .iter()
+                        .copied()
+                        .filter(|&r| picks[r].hits.is_empty())
+                        .collect();
+                    if !missing.is_empty() {
+                        self.write(node.value, &missing, cx, |_, _| Cell::Null)
+                    }
+                    for (j, field) in s.outputs.iter().enumerate().filter(|(_, f)| f.collect) {
+                        let live: Vec<_> = rows
+                            .iter()
+                            .copied()
+                            .filter(|&r| !picks[r].hits.is_empty())
+                            .collect();
+                        std::mem::take(lists.field(j)).publish(
+                            self,
+                            field.target.slot,
+                            &live,
+                            false,
+                            cx,
+                        )
+                    }
+                }
+                _ => {}
+            }
+        }
         picks
     }
     pub(super) fn evaluate_cases(
@@ -72,6 +170,7 @@ impl<'a> Frame<'a> {
         picks: &mut [Pick],
         site: Site,
         cx: &mut Context,
+        lists: &mut Collections<'a>,
         groups: Option<std::collections::BTreeMap<usize, Vec<usize>>>,
     ) {
         let n = self.data.len();
@@ -80,22 +179,14 @@ impl<'a> Frame<'a> {
             _ => Site::Quiet,
         };
         let graph_table = matches!(s.mode, Mode::First | Mode::Collect);
-        let mut results: Vec<TableRow> = if graph_table {
-            (0..n).map(|_| TableRow::default()).collect()
-        } else {
-            vec![]
-        };
+        let mut pending = Vec::new();
+        let mut subsets: Vec<Vec<usize>> = Vec::new();
         let mut ready = vec![vec![false; n]; s.inputs.len()];
         let extras = groups.is_none() && cx.options.trace && matches!(site, Site::Policy(_));
         let mut test_rows = Vec::new();
         let mut skip = 0;
         let mut matched = vec![false; n];
         let mut cache = vec![vec![None::<bool>; n]; s.predicates];
-        let mut values: Vec<Vec<(usize, Variable)>> = if graph_table {
-            (0..n).map(|_| Vec::new()).collect()
-        } else {
-            vec![]
-        };
         let indexed = groups.is_some();
         let mut batches = groups.map(|g| g.into_iter());
         let mut next = 0;
@@ -232,7 +323,7 @@ impl<'a> Frame<'a> {
                         }
                     }
                 }
-                self.pool.push(out);
+                self.data.recycle(out);
             }
             if extras && s.mode == Mode::Match {
                 for &r in rows {
@@ -248,9 +339,7 @@ impl<'a> Frame<'a> {
                     cx.observe(|d| d.skipped_rules += case.duplicates);
                     continue;
                 }
-                for &r in rows {
-                    values[r].clear()
-                }
+                subsets.clear();
                 for (j, cell) in case.values.iter().enumerate() {
                     let Some(cell) = cell else { continue };
                     test_rows.clear();
@@ -263,64 +352,87 @@ impl<'a> Frame<'a> {
                     if test_rows.is_empty() {
                         continue;
                     }
-                    let out = self.eval(cell, &test_rows, Site::Quiet, cx);
-                    for (k, &r) in test_rows.iter().enumerate() {
-                        if cell.linked.is_err() || self.vm.error(k).is_some() {
-                            matched[r] = false;
-                            continue;
+                    let mut out = self.eval(cell, &test_rows, Site::Quiet, cx);
+                    out.resolve_missing();
+                    if cell.linked.is_err() {
+                        for &r in &test_rows {
+                            matched[r] = false
                         }
-                        values[r].push((j, out.at(k).materialize().deep_clone()));
+                    } else {
+                        for &k in self.vm.failed_rows() {
+                            matched[test_rows[k]] = false
+                        }
                     }
-                    self.pool.push(out);
+                    if cx.mutable {
+                        for k in 0..out.len() {
+                            let v = out.at(k);
+                            if v.is_record() || v.list_len().is_some() {
+                                out.replace(k, v.materialize().deep_clone().into())
+                            }
+                        }
+                    }
+                    // Several fields normally share one active selection.
+                    // Only a rejection or a first/collect transition changes it.
+                    let subset = (test_rows.len() != rows.len()).then(|| {
+                        if subsets.last() != Some(&test_rows) {
+                            subsets.push(test_rows.clone())
+                        }
+                        subsets.len() - 1
+                    });
+                    pending.push((j, out, subset));
                 }
-                for &r in rows.iter().filter(|&&r| matched[r]) {
-                    let result = &mut results[r];
-                    let record = result.output.get_or_insert_with(Variable::empty_object);
-                    for (j, v) in values[r].drain(..) {
-                        let field = &s.outputs[j];
-                        if field.collect {
-                            result.collected.resize_with(s.outputs.len(), Vec::new);
-                            result.collected[j].push(v);
-                        } else {
-                            record.dot_insert(&field.target.path, v);
+                let start = lists.records.parents.len();
+                if s.mode == Mode::Collect {
+                    lists
+                        .records
+                        .parents
+                        .extend(rows.iter().copied().filter(|&r| matched[r]))
+                } else if pending.is_empty() {
+                    let Site::Node(node) = site else {
+                        unreachable!()
+                    };
+                    test_rows.clear();
+                    test_rows.extend(
+                        rows.iter()
+                            .copied()
+                            .filter(|&r| matched[r] && picks[r].hits.is_empty()),
+                    );
+                    if !test_rows.is_empty() {
+                        self.write(node.value, &test_rows, cx, |_, _| Cell::EmptyRecord)
+                    }
+                }
+                for (j, mut out, subset) in pending.drain(..) {
+                    let submitted = subset.map_or(rows, |id| subsets[id].as_slice());
+                    let mut valid = submitted;
+                    if submitted.iter().any(|&r| !matched[r]) {
+                        test_rows.clear();
+                        let mut filtered = self.data.buffer();
+                        let dst = filtered.values();
+                        for (i, &r) in submitted.iter().enumerate() {
+                            if matched[r] {
+                                test_rows.push(r);
+                                dst.push(out.at(i))
+                            }
                         }
+                        self.data.recycle(out);
+                        out = filtered;
+                        valid = &test_rows
                     }
+                    let field = &s.outputs[j];
                     if s.mode == Mode::Collect {
-                        result.records.push(result.output.take().expect("record"))
+                        lists.records.append(valid, j, &out, start)
+                    } else if field.collect {
+                        lists.field(j).collect(valid, &out)
+                    } else if !valid.is_empty() {
+                        self.scatter(field.target.slot, valid, out, cx);
+                        continue;
                     }
+                    self.data.recycle(out)
                 }
             }
             for &r in rows.iter().filter(|&&r| matched[r]) {
                 picks[r].accept(s, i)
             }
-        }
-        if graph_table {
-            self.write(
-                match site {
-                    Site::Node(n) => n.value,
-                    _ => unreachable!(),
-                },
-                rows,
-                cx,
-                |_, r| {
-                    let mut result = std::mem::take(&mut results[r]);
-                    if s.mode == Mode::Collect {
-                        return Variable::from_array(result.records).into();
-                    }
-                    let Some(record) = result.output else {
-                        return Cell::Null;
-                    };
-                    for (j, f) in s.outputs.iter().enumerate().filter(|(_, f)| f.collect) {
-                        let list = result
-                            .collected
-                            .get_mut(j)
-                            .map(std::mem::take)
-                            .unwrap_or_default();
-                        record.dot_insert(&f.target.path, Variable::from_array(list));
-                    }
-                    record.into()
-                },
-            );
         }
     }
 
@@ -337,17 +449,7 @@ impl<'a> Frame<'a> {
             self.direct_output(s, rows, picks, site, obs, cx);
             return;
         }
-        let mut collected: Vec<Vec<Vec<Variable>>> = s
-            .outputs
-            .iter()
-            .map(|o| {
-                if o.collect {
-                    vec![vec![]; self.data.len()]
-                } else {
-                    vec![]
-                }
-            })
-            .collect();
+        let mut collected = Collections::default();
         let mut groups = std::collections::BTreeMap::<(usize, usize), Vec<usize>>::new();
         for &r in rows {
             for &cell in &picks[r].cells {
@@ -376,19 +478,18 @@ impl<'a> Frame<'a> {
                 None => self.eval(value, &active, site, cx),
             };
             out.resolve_missing();
-            for (k, &r) in active.iter().enumerate() {
-                if field.collect {
-                    collected[j][r].push(out.at(k).materialize())
-                } else if let Some(events) = obs.as_deref_mut() {
-                    events[r]
-                        .writes
-                        .push((field.target.path.clone(), out.at(k).materialize()))
-                }
-            }
-            if !field.collect {
-                self.scatter(field.target.slot, &active, out, cx)
+            if field.collect {
+                collected.field(j).collect(&active, &out);
+                self.data.recycle(out)
             } else {
-                self.pool.push(out)
+                if let Some(events) = obs.as_deref_mut() {
+                    for (k, &r) in active.iter().enumerate() {
+                        events[r]
+                            .writes
+                            .push((field.target.path.clone(), out.at(k).materialize()))
+                    }
+                }
+                self.scatter(field.target.slot, &active, out, cx)
             }
         }
         let mut active = vec![];
@@ -405,19 +506,25 @@ impl<'a> Frame<'a> {
             if active.is_empty() {
                 continue;
             }
-            self.write(field.target.slot, &active, cx, |_, r| {
-                let v = if field.collect {
-                    Variable::from_array(std::mem::take(&mut collected[j][r]))
-                } else {
-                    Variable::Null
-                };
-                if let Some(events) = obs.as_deref_mut() {
-                    events[r]
-                        .writes
-                        .push((field.target.path.clone(), v.clone()))
+            if field.collect {
+                std::mem::take(collected.field(j)).publish(
+                    self,
+                    field.target.slot,
+                    &active,
+                    false,
+                    cx,
+                )
+            } else {
+                self.write(field.target.slot, &active, cx, |_, _| Cell::Null)
+            }
+            if let Some(events) = obs.as_deref_mut() {
+                for &r in &active {
+                    events[r].writes.push((
+                        field.target.path.clone(),
+                        self.data.at(field.target.slot, r).materialize(),
+                    ))
                 }
-                v.into()
-            })
+            }
         }
     }
 }

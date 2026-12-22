@@ -25,6 +25,7 @@ pub struct Session<'a> {
 }
 
 struct Context<'s> {
+    evaluation: &'s lane::EvaluationContext,
     history: Option<&'s dyn history::History>,
     code: &'s [Result<lane::Program, IsolateError>],
     mutable: bool,
@@ -43,10 +44,11 @@ pub(super) struct Frame<'a> {
     masks: execution::Masks,
     routing: Vec<scheduler::Routing>,
     members: Vec<demand::Members<'a>>,
-    pool: Vec<Output<'a>>,
     pub(super) errors: Vec<Option<Failure>>,
     pub(super) traces: Vec<Trace>,
-    child: Option<Box<Frame<'a>>>,
+    children: Vec<Box<Frame<'a>>>,
+    indices: Vec<usize>,
+    visited: Vec<Vec<bool>>,
 
     failed: usize,
     domain: usize,
@@ -71,9 +73,21 @@ impl<'a> Session<'a> {
         self.diagnostics.as_ref()
     }
     pub async fn run(&mut self, input: impl Into<View<'a>>, options: EvaluationOptions) {
+        self.run_with(input, options, self.plan.runtime).await
+    }
+    /// Replace the program defaults for this invocation only. The frozen
+    /// instant and draw stream are shared across all rows and nested calls.
+    pub async fn run_with(
+        &mut self,
+        input: impl Into<View<'a>>,
+        options: EvaluationOptions,
+        settings: RuntimeOptions,
+    ) {
+        let evaluation = settings.start();
         let input = input.into();
         let n = input.len();
         let mut cx = Context {
+            evaluation: &evaluation,
             history: None,
             code: &self.plan.code,
             mutable: self.plan.isolate,
@@ -92,7 +106,7 @@ impl<'a> Session<'a> {
         f.reset(n, options.trace, matches!(self.plan.body, Body::Policy(_)));
         f.instrument(&mut cx);
         if self.plan.isolate && !input.column().flat_record() {
-            let mut out = f.buffer();
+            let mut out = f.data.buffer();
             out.values().extend((0..n).map(|i| {
                 Cell::from(match input.at(i) {
                     Cell::Json(v) => Variable::from(v),
@@ -151,11 +165,12 @@ impl<'a> Frame<'a> {
             masks: Default::default(),
             routing: vec![],
             members: vec![],
-            pool: Vec::new(),
             errors: vec![],
             traces: vec![],
 
-            child: None,
+            children: vec![],
+            indices: vec![],
+            visited: vec![],
             failed: 0,
             domain: 0,
             versions: vec![],
@@ -163,8 +178,9 @@ impl<'a> Frame<'a> {
         }
     }
     fn reset(&mut self, n: usize, trace: bool, policy: bool) {
-        self.members.clear();
-        self.data.reset(n, &mut self.pool);
+        self.children
+            .extend(self.members.drain(..).rev().map(|m| m.frame));
+        self.data.clear(n);
         if !self.ready.is_empty() {
             self.staged.fill(None);
             self.ready.clear()
@@ -204,17 +220,18 @@ impl<'a> Frame<'a> {
             self.versions[s.index()] = self.clock
         }
     }
-    fn child(&mut self, n: usize, cx: &mut Context) -> Box<Self> {
-        let mut f = match self.child.take() {
+    fn take_child(&mut self, cx: &mut Context) -> Box<Self> {
+        match self.children.pop() {
             Some(child) => {
                 cx.observe(|d| d.reused_frames += 1);
                 child
             }
             None => Box::new(Self::new(self.data.layout())),
-        };
-        f.reset(n, cx.options.trace, false);
-        f.instrument(cx);
-        f
+        }
+    }
+    fn start_child(&mut self, n: usize, cx: &mut Context) {
+        self.reset(n, cx.options.trace, false);
+        self.instrument(cx);
     }
     fn live(&self, row: usize) -> bool {
         self.errors[row].is_none()
@@ -225,37 +242,25 @@ impl<'a> Frame<'a> {
             self.failed += 1
         }
     }
-    fn buffer(&mut self) -> Output<'a> {
-        self.pool.pop().unwrap_or_default()
-    }
     fn publish(&mut self, target: Slot, out: Output<'a>) {
         self.changed(target);
-        let old = self.data.publish(target, out);
-        if !old.is_empty() {
-            self.pool.push(old)
-        }
+        self.data.set(target, out)
     }
     fn scatter(&mut self, slot: Slot, rows: &[usize], out: Output<'a>, cx: &mut Context) {
-        if rows.len() == self.data.len() {
-            self.publish(slot, out)
-        } else {
-            self.changed(slot);
-            let visits = self.data.publish_selected(slot, rows, &out);
-            cx.observe(|d| d.copied += visits);
-            self.pool.push(out);
-        }
+        self.changed(slot);
+        let visits = self.data.commit(slot, rows, out);
+        cx.observe(|d| d.copied += visits);
     }
     fn write(
         &mut self,
         target: Slot,
         rows: &[usize],
         cx: &mut Context,
-        mut get: impl FnMut(&Storage<'a>, usize) -> Cell<'a>,
+        get: impl FnMut(&Storage<'a>, usize) -> Cell<'a>,
     ) {
-        let mut out = self.buffer();
-        out.values()
-            .extend(rows.iter().map(|&i| get(&self.data, i)));
-        self.scatter(target, rows, out, cx);
+        self.changed(target);
+        let visits = self.data.write(target, rows, get);
+        cx.observe(|d| d.copied += visits);
     }
 }
 

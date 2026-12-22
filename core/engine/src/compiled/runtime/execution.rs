@@ -195,7 +195,7 @@ impl<'a> Frame<'a> {
         site: Site,
         mut obs: Option<&mut [Observation]>,
     ) -> Output<'a> {
-        let mut out = self.buffer();
+        let mut out = self.data.buffer();
         let batch = &mut self.ready[k];
         let part = &mut batch.parts[j];
         let start = part.start;
@@ -222,7 +222,7 @@ impl<'a> Frame<'a> {
                 self.staged[moved.site] = Some((k, j))
             }
             if batch.parts.is_empty() {
-                self.pool.push(self.ready.swap_remove(k).out);
+                self.data.recycle(self.ready.swap_remove(k).out);
                 if let Some(moved) = self.ready.get(k) {
                     for (index, p) in moved.parts.iter().enumerate() {
                         self.staged[p.site] = Some((k, index))
@@ -241,7 +241,7 @@ impl<'a> Frame<'a> {
         site: Site,
         cx: &mut Context,
     ) -> Output<'a> {
-        let mut out = self.buffer();
+        let mut out = self.data.buffer();
         if rows.is_empty() {
             out.clear();
             return out;
@@ -249,7 +249,7 @@ impl<'a> Frame<'a> {
         match &e.linked {
             Ok(map) => {
                 let code = cx.code[e.id.0].as_ref().expect("linked code");
-                let mut bound = code.link(map, &self.data);
+                let mut bound = code.link(map, &self.data).with_context(cx.evaluation);
                 let counts = history::Counts::default();
                 let records;
                 if let Some(bindings) = &e.records {
@@ -261,9 +261,7 @@ impl<'a> Frame<'a> {
                     };
                     bound = bound.with_records(&records)
                 }
-                if rows.len() != self.data.len()
-                    || matches!(site, Site::Quiet) && !rows.iter().copied().eq(0..rows.len())
-                {
+                if rows.len() != self.data.len() || !rows.iter().copied().eq(0..rows.len()) {
                     bound = bound.select(rows);
                     cx.observe(|d| d.gathered += rows.len());
                 }
@@ -403,7 +401,7 @@ impl<'a> Frame<'a> {
                 if record.is_none() {
                     self.scatter(a.target.slot, &active, out, cx)
                 } else {
-                    self.pool.push(out)
+                    self.data.recycle(out)
                 }
                 if self.failed != before {
                     active.to_mut().retain(|&i| self.live(i))
@@ -464,10 +462,10 @@ impl<'a> Frame<'a> {
                     events[r].conditions.push(flag)
                 }
             }
-            self.pool.push(out);
+            self.data.recycle(out);
             active.retain(|&r| self.live(r));
         }
-        let mut out = self.buffer();
+        let mut out = self.data.buffer();
         let dst = out.booleans();
         for (i, &r) in rows.iter().enumerate() {
             let mut value = None;

@@ -293,3 +293,216 @@ fn nested_result_checks_list_presence_without_reading_items() {
         json!({"items":[7]})
     );
 }
+
+#[test]
+fn mapped_parent_columns_keep_numeric_execution_and_selection_order() {
+    let program = Program::standard("base + 2").unwrap();
+    let mut slots = Slots::new();
+    let map = slots.link(program.slots());
+    let base = slots.intern("base");
+    let mut parent = Storage::new(&slots, 3);
+    let input = Columns::new(2).with("base", Column::I64(&[4, 9]));
+    parent.bind_view(Slot::ROOT, View::from(&input).select(&[1, 0, 1]));
+    let mut items = Storage::new(&slots, 4);
+    items.bind_parent(base, &parent, &std::rc::Rc::from([1, 2, 0, 1]));
+    assert!(matches!(items.column(base), Some(Column::Dictionary(ids, _)) if ids == [0, 1, 1, 0]));
+    let mut runner = Runner::new();
+    let mut out = Output::new();
+    runner.enable_diagnostics(true);
+    runner.run(&program.link(&map, &items), &mut out);
+    assert!(matches!(out.column(), Column::I64(v) if v == [6,11,11,6]));
+    assert_eq!(runner.diagnostics().unwrap().scalar_cells, 0);
+    runner.run(&program.link(&map, &items).select(&[1, 0, 1]), &mut out);
+    assert!(matches!(out.column(), Column::I64(v) if v == [11,6,11]));
+    assert_eq!(runner.diagnostics().unwrap().scalar_cells, 0);
+}
+
+#[test]
+fn collection_buffers_cross_registers_and_resets() {
+    let child = Column::I64(&[1, 4, 3, 7]);
+    let cols = Columns::new(3)
+        .with("xs", Column::List(&[0, 2, 2, 4], &child))
+        .with("flag", Column::Bool(&[true, false, true]));
+    let mut vm = Runner::new();
+    vm.enable_diagnostics(true);
+    let mut out = Output::new();
+    let map = Program::standard("map(filter(map(xs, # + 1), # > 2), # * 2)").unwrap();
+    vm.run(&map.bind(&cols), &mut out);
+    assert_eq!(vm.diagnostics().unwrap().list_outputs, 3);
+    assert_eq!(vm.diagnostics().unwrap().gathered_items, 0);
+    let (o, c) = out.grouped().unwrap();
+    assert_eq!(o, [0, 1, 1, 3]);
+    assert!(matches!(c.column(), Column::I64(_) | Column::Decimal(_)));
+    let saved = out.at(2);
+    let masked = Program::standard("flag ? map(xs, # + 1) : []").unwrap();
+    vm.run(
+        &masked.bind(View::from(&cols).select(&[2, 1, 0, 2])),
+        &mut out,
+    );
+    for (i, expected) in [json!([4, 8]), json!([]), json!([2, 5]), json!([4, 8])]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(out.at(i).materialize().to_value(), expected);
+    }
+    assert_eq!(saved.materialize().to_value(), json!([8, 16]));
+    let nested = Program::standard("map(xs, map(#, # * 3))").unwrap();
+    let input = [json!({"xs":[[1,2],[],[5]]}), json!({"xs":[]})];
+    let mut nested_vm = Runner::new();
+    let mut result = Output::new();
+    nested_vm.run(&nested.bind(&input[..]), &mut result);
+    assert_eq!(
+        result.at(0).materialize().to_value(),
+        json!([[3, 6], [], [15]])
+    );
+    assert!(result.grouped().unwrap().1.grouped().is_some());
+}
+
+#[test]
+fn sparse_linked_lists_keep_empty_and_absent_parents_separate() {
+    let p = Program::standard("sum(map(xs, # + 1))").unwrap();
+    let mut slots = Slots::new();
+    let map = slots.link(p.slots());
+    let s = slots.intern("xs");
+    let item = slots.scope();
+    let mut data = Storage::new(&slots, 5);
+    let mut child = Storage::new(&slots, 3);
+    child.bind(item, Column::I64(&[1, 4, 9]));
+    data.publish_list(s, vec![0, 2, 2, 2, 3, 3], &mut child, item);
+    data.list_absences(s, vec![(1, true), (4, false)]);
+    let mut vm = Runner::new();
+    vm.enable_diagnostics(true);
+    let mut out = Output::new();
+    vm.run(&p.link(&map, &data).select(&[3, 1, 2, 4, 0, 3]), &mut out);
+    assert_eq!(vm.diagnostics().unwrap().linked_reductions, 1);
+    assert_eq!(vm.failed_rows(), [1, 3]);
+    for (i, x) in [(0, 10), (2, 0), (4, 7), (5, 10)] {
+        assert_eq!(out.at(i).number(), Some(x.into()))
+    }
+    assert!(matches!(data.observe(s, 1), ValueRef::Null));
+    assert!(matches!(data.observe(s, 4), ValueRef::Missing));
+}
+
+#[test]
+fn borrowed_aggregates_match_scalar_errors_and_dates() {
+    let input = [
+        json!({"xs":[1.125,-3,8]}),
+        json!({"xs":[]}),
+        json!({"xs":[3,null]}),
+        json!({"xs":["bad"]}),
+        json!({"xs":null}),
+    ];
+    for source in [
+        "min(xs)",
+        "max(xs)",
+        "avg(xs)",
+        "avg(map(xs, # + 1))",
+        "min([d('2024-01-01'), d('2022-01-01')])",
+        "max([d('2024-01-01'), d('2022-01-01')])",
+        "avg([79228162514264337593543950335, 1, null])",
+    ] {
+        let mut vm = Runner::new();
+        vm.enable_diagnostics(true);
+        let mut out = Output::new();
+        let p = Program::standard(source).unwrap();
+        vm.run(&p.bind(&input[..]), &mut out);
+        let expected = compile_expression(source).unwrap();
+        for (i, row) in input.iter().enumerate() {
+            let old = expected
+                .evaluate(row.into())
+                .map(|v| v.to_value())
+                .map_err(|e| e.to_string());
+            let new = vm.error(i).map_or_else(
+                || Ok(out.at(i).materialize().to_value()),
+                |e| Err(e.to_string()),
+            );
+            assert_eq!(old, new, "{source} row {i}");
+        }
+        if source == "avg(xs)" {
+            assert_eq!(vm.diagnostics().unwrap().borrowed_aggregates, 4)
+        }
+    }
+}
+
+#[test]
+fn frozen_batch_reaches_date_builtins_and_selected_items() {
+    let settings = RuntimeOptions {
+        now: Some("2024-01-01T01:02:03Z".parse().unwrap()),
+        seed: None,
+    };
+    let evaluation = settings.start();
+    let row = json!({"zone":"America/New_York"});
+    let p = Program::standard("[d().timestamp(), d(zone).hour(), date('now'), time('now'), year('now'), d().isToday(), d().sub(1, 'day').isYesterday(), d().add(1, 'day').isTomorrow(), d().isSame('UTC')]").unwrap();
+    assert_eq!(
+        json!(p.evaluate_with(&row, settings).unwrap()),
+        json!([
+            1704070923000i64,
+            20,
+            1704070923,
+            3723,
+            2024,
+            true,
+            true,
+            true,
+            true
+        ])
+    );
+    let p = Program::standard("map(xs, d(#).timestamp())").unwrap();
+    assert!(p.observable() && !p.ordered_with_frozen_time());
+    let zones = Column::Text(&["UTC", "Asia/Tokyo", "Europe/Berlin"]);
+    let input = Columns::new(3).with("xs", Column::List(&[0, 2, 2, 3], &zones));
+    let mut runner = Runner::new();
+    let mut out = Output::new();
+    runner.enable_diagnostics(true);
+    runner.run(
+        &p.bind(View::from(&input).select(&[2, 0, 2, 1]))
+            .with_context(&evaluation),
+        &mut out,
+    );
+    assert_eq!(runner.diagnostics().unwrap().path, ExecutionPath::Columns);
+    let v = 1704070923000i64;
+    for (i, expected) in [json!([v]), json!([v, v]), json!([v]), json!([])]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(json!(out.at(i).materialize()), expected);
+    }
+    let clock = Program::standard("d().timestamp()").unwrap();
+    let input = vec![json!({}); 1024];
+    let mut runner = Runner::new();
+    let mut out = Output::new();
+    runner.run(&clock.bind(&input), &mut out);
+    assert!(runner.failed_rows().is_empty());
+    assert!((1..1024).all(|i| out.at(i).number() == out.at(0).number()));
+}
+
+#[test]
+fn seeded_stream_is_local_and_consumed_only_by_valid_draws() {
+    let options = RuntimeOptions {
+        now: None,
+        seed: Some(73),
+    };
+    let evaluation = options.start();
+    let p = Program::standard("take ? rand(limit) : 0").unwrap();
+    let data = [
+        json!({"take":true,"limit":99}),
+        json!({"take":false}),
+        json!({"take":true,"limit":-1}),
+    ];
+    let mut runner = Runner::new();
+    let mut out = Output::new();
+    let before = fastrand::get_seed();
+    let mut expected = fastrand::Rng::with_seed(73);
+    for _ in 0..2 {
+        runner.run(
+            &p.bind(View::from(&data[..]).select(&[0, 2, 1, 0]))
+                .with_context(&evaluation),
+            &mut out,
+        );
+        assert_eq!(runner.failed_rows(), &[1]);
+        assert_eq!(out.at(0).number(), Some(expected.i64(0..=99).into()));
+        assert_eq!(out.at(2).number(), Some(0.into()));
+        assert_eq!(out.at(3).number(), Some(expected.i64(0..=99).into()));
+    }
+    assert_eq!(before, fastrand::get_seed());
+}

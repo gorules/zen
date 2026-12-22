@@ -53,6 +53,7 @@ impl Program {
             ..Default::default()
         });
         Ok(Self {
+            runtime: RuntimeOptions::default(),
             code: linker.code,
             sites: linker.sites,
             modules,
@@ -237,16 +238,16 @@ impl Compiler {
             // Only arrays and records pass intact between nodes. Keep the original
             // slot for history and trace, even when the incoming value is scalar.
             let incoming = match edges.as_slice() {
-                [edge]
-                    if matches!(
-                        nodes[edge.from.0].model.kind,
-                        InputNode { .. }
-                            | FunctionNode { .. }
-                            | CustomNode { .. }
-                            | DecisionTableNode { .. }
-                    ) =>
-                {
-                    Some(input)
+                [edge] => {
+                    let source = &nodes[edge.from.0];
+                    let nullable = source.output == source.value
+                        && matches!(&source.op, Op::Switch(s) if s.mode == Mode::First);
+                    (nullable
+                        || matches!(
+                            source.model.kind,
+                            InputNode { .. } | FunctionNode { .. } | CustomNode { .. }
+                        ))
+                    .then_some(input)
                 }
                 _ => None,
             };
@@ -297,7 +298,7 @@ impl Compiler {
                 nodes
                     .iter()
                     .find(|prev| prev.list == Some(arg))
-                    .map_or(s, |prev| prev.value)
+                    .map_or(s, |prev| prev.item_result())
             });
             if let Some(nodes) = scope.nodes.as_mut() {
                 nodes.items = each.is_some()
@@ -469,6 +470,12 @@ impl Compiler {
                 }
             };
             self.optimize(&mut op);
+            if let Op::Switch(s) = &op {
+                if s.mode == Mode::Collect {
+                    self.slots
+                        .collection(value, s.outputs.iter().map(|f| f.target.path.as_ref()));
+                }
+            }
             let output = if attrs.pass_through || attrs.output_path.is_some() || each.is_some() {
                 self.slots.scope()
             } else {
@@ -480,6 +487,7 @@ impl Compiler {
             let list = each
                 .filter(|_| {
                     !attrs.pass_through
+                        || attrs.output_path.is_none()
                         || attrs
                             .output_path
                             .as_ref()
@@ -501,20 +509,37 @@ impl Compiler {
                 None
             };
             let mut patches = vec![];
-            if attrs.pass_through && each.is_none() && attrs.output_path.is_none() && !overlapping {
-                if let Op::Assign(fields) = &op {
-                    if fields.iter().all(|a| !a.target.path.contains('.')) {
-                        for a in fields {
-                            let key = &a.target.path;
-                            let patch = (
-                                self.slots.field(output, key),
-                                self.slots.field(input, key),
-                                a.target.slot,
-                            );
-                            if !patches.contains(&patch) {
-                                patches.push(patch)
-                            }
-                        }
+            if attrs.pass_through && !overlapping {
+                let outputs: Vec<_> = self
+                    .slots
+                    .children(value)
+                    .iter()
+                    .filter_map(|&src| {
+                        let Step::Field(k) = &self.slots[src].step else {
+                            return None;
+                        };
+                        Some((k.clone(), src))
+                    })
+                    .collect();
+                let mut field = |key: &str, src: Slot| {
+                    let patch = (
+                        self.slots.field(output, key),
+                        self.slots.field(each.unwrap_or(input), key),
+                        src,
+                    );
+                    if !patches.contains(&patch) {
+                        patches.push(patch)
+                    }
+                };
+                if let Some(key) = attrs.output_path.as_deref().filter(|_| each.is_none()) {
+                    if !key.is_empty() && !key.contains('.') {
+                        field(key, value)
+                    }
+                } else if matches!(&op, Op::Assign(_))
+                    || matches!(&op,Op::Switch(s) if s.mode==Mode::First)
+                {
+                    for (key, src) in outputs {
+                        field(&key, src)
                     }
                 }
             }
@@ -522,27 +547,36 @@ impl Compiler {
                 edges.len() > 1
                     && edges.iter().all(|e| {
                         let prior = &nodes[e.from.0];
-                        prior.input == *base && !prior.patches.is_empty()
+                        prior.input == *base && prior.each.is_none() && !prior.patches.is_empty()
                     })
             });
             let mut join: Vec<JoinField> = vec![];
             if edges.len() > 1 {
                 for (k, edge) in edges.iter().enumerate() {
                     let prev = &nodes[edge.from.0];
-                    let Op::Assign(fields) = &prev.op else {
-                        join.clear();
-                        break;
-                    };
-                    if join_base.is_none() && prev.output != prev.value && prev.wrap.is_none() {
+                    if join_base.is_none()
+                        && prev.output != prev.value
+                        && prev.wrap.is_none()
+                        && (prev.list.is_none()
+                            || prev.attrs.pass_through
+                            || prev.attrs.output_path.as_deref().is_none_or(str::is_empty))
+                    {
                         join.clear();
                         break;
                     }
-                    for field in fields {
-                        let path = prev
-                            .attrs
-                            .output_path
-                            .as_deref()
-                            .unwrap_or(&field.target.path);
+                    // A wrapper publishes exactly one root field, regardless
+                    // of whether its producer is a call, a loop or a table.
+                    let mut fields = Vec::new();
+                    if let Some(path) = prev.attrs.output_path.as_deref().filter(|p| !p.is_empty())
+                    {
+                        fields.push(path);
+                    } else if let Op::Assign(a) = &prev.op {
+                        fields.extend(a.iter().map(|a| a.target.path.as_ref()));
+                    } else {
+                        join.clear();
+                        break;
+                    }
+                    for path in fields {
                         let key = path.split('.').next().expect("field");
                         let target = self.slots.field(input, key);
                         let source = (k, self.slots.field(prev.output, key));
@@ -570,12 +604,8 @@ impl Compiler {
                     .edges
                     .iter()
                     .filter(|e| e.source_id == node.id)
-                    .take(2)
-                    .count()
-                    > 1
-                    && (matches!(node.kind, InputNode { .. })
-                        || wrap.is_some()
-                        || matches!(&op,Op::Assign(a) if a.iter().any(|x|x.target.path.contains('.'))));
+                    .nth(1)
+                    .is_some();
             let effects = self.effects - prior_effects;
             let span = match &op {
                 Op::Assign(a) if effects > 1 => Span::plan(a.iter().map(|a| {
@@ -583,7 +613,7 @@ impl Compiler {
                         usize::from(
                             self.code[a.source.id.0]
                                 .as_ref()
-                                .is_ok_and(lane::Program::observable),
+                                .is_ok_and(lane::Program::draws),
                         ),
                         false,
                     )
@@ -754,11 +784,10 @@ impl Compiler {
             // A selector and a body are separate observable sites. Child
             // graphs and assignments otherwise delimit their own intervals.
             let atomic = matches!(node.op, Op::Switch(_))
-                || node.select.as_ref().is_some_and(|e| {
-                    self.code[e.id.0]
-                        .as_ref()
-                        .is_ok_and(lane::Program::observable)
-                });
+                || node
+                    .select
+                    .as_ref()
+                    .is_some_and(|e| self.code[e.id.0].as_ref().is_ok_and(lane::Program::draws));
             (node.effects, atomic)
         }));
 

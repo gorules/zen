@@ -7,6 +7,7 @@ use crate::functions::{
     arguments::Arguments, defs::FunctionDefinition, FunctionKind, FunctionRegistry,
     InternalFunction as F, MethodKind, MethodRegistry,
 };
+use crate::vm::date::DynamicVariableExt;
 use crate::Variable;
 #[cfg(not(feature = "regex-lite"))]
 use regex::Regex;
@@ -83,6 +84,73 @@ impl Call {
             kind,
         })
     }
+    pub(super) fn aggregate(&self) -> bool {
+        matches!(
+            self.kind,
+            Kind::Function(FunctionKind::Internal(F::Min | F::Max | F::Avg | F::Sum))
+        )
+    }
+    /// The result never borrows the input. Validate numeric elements even
+    /// after overflow, as the original array conversion precedes arithmetic.
+    pub(super) fn fold<'v>(
+        &self,
+        n: usize,
+        mut get: impl FnMut(usize) -> Cell<'v>,
+    ) -> Result<Cell<'static>> {
+        let error = |msg: &str| {
+            Kernel::error(
+                "CallFunction",
+                format!("Function `{}` failed: {msg}", self.name),
+            )
+        };
+        let Kind::Function(FunctionKind::Internal(f)) = &self.kind else {
+            unreachable!()
+        };
+        if matches!(f, F::Avg | F::Sum) {
+            let mut sum = NumberSum::default();
+            for i in 0..n {
+                sum.add(get(i).number())
+            }
+            let total = sum.finish().map_err(error)?;
+            return Ok(Cell::Number(if matches!(f, F::Avg) {
+                total
+                    .checked_div(n.into())
+                    .ok_or_else(|| error("Empty array"))?
+            } else {
+                total
+            }));
+        }
+        if n == 0 {
+            return Err(error("Empty array"));
+        }
+        let min = matches!(f, F::Min);
+        let invalid = || error("Expected a number array");
+        let first = get(0);
+        if let Some(mut best) = first.number() {
+            for i in 1..n {
+                let v = get(i).number().ok_or_else(invalid)?;
+                if (v < best) == min {
+                    best = v
+                }
+            }
+            return Ok(Cell::Number(best));
+        }
+        let date = |item: Cell<'v>| match item {
+            Cell::Owned(Variable::Dynamic(d)) => d.as_date().cloned().ok_or_else(invalid),
+            _ => Err(invalid()),
+        };
+        let mut best = date(first)?;
+        for i in 1..n {
+            let v = date(get(i))?;
+            if (v < best) == min {
+                best = v
+            }
+        }
+        Ok(Cell::Owned(Variable::Dynamic(Rc::new(best))))
+    }
+    pub(super) fn length(&self) -> bool {
+        matches!(self.kind, Kind::Function(FunctionKind::Internal(F::Len)))
+    }
     pub(super) fn is_type(&self) -> bool {
         matches!(self.kind, Kind::Function(FunctionKind::Internal(F::Type)))
     }
@@ -93,6 +161,7 @@ impl Call {
         &self,
         args: &[Reg],
         get: impl Fn(Reg) -> &'r Cell<'a>,
+        evaluation: Option<&super::EvaluationContext>,
     ) -> Result<Cell<'a>>
     where
         'a: 'r,
@@ -144,14 +213,8 @@ impl Call {
                         return Ok(Cell::Number(n.into()));
                     }
                 }
-                (F::Sum, Some(v)) => {
-                    if let Some(len) = v.list_len() {
-                        let mut sum = Sum::default();
-                        for i in 0..len {
-                            sum.add(&v.element(i))
-                        }
-                        return sum.finish();
-                    }
+                (_, Some(v)) if self.aggregate() && v.list_len().is_some() => {
+                    return self.fold(v.list_len().unwrap(), |i| v.element(i));
                 }
                 (F::Abs, Some(Cell::Number(n))) => return Ok(Cell::Number(n.abs())),
                 (F::Floor, Some(Cell::Number(n))) => return Ok(Cell::Number(n.floor())),
@@ -174,7 +237,7 @@ impl Call {
             scratch.as_slice()
         };
         self.definition
-            .call(Arguments(values))
+            .call(Arguments { values, evaluation })
             .map(Cell::from)
             .map_err(|e| {
                 let (op, label) = match self.kind {

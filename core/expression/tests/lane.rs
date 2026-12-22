@@ -800,7 +800,6 @@ fn facts_follow_the_syntax() {
     }
     assert!(of("x * 3").integer.is_some() && of("x * 3000000000").integer.is_none());
     assert!(of("rand(5)").unconditional && !of("rand(-1)").unconditional);
-    assert!(of("sum(map(x, #.a))").reduction && !of("map(x, #)").reduction);
     let unary = Program::unary("> 5").unwrap().facts;
     let range = Test::Range((Excluded(n(5)), Unbounded));
     assert_eq!(unary.tests.unwrap()[0].1, range);

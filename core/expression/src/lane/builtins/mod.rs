@@ -13,6 +13,7 @@ use crate::Variable;
 use regex::Regex;
 #[cfg(feature = "regex-lite")]
 use regex_lite::Regex;
+use rust_decimal::{prelude::ToPrimitive, RoundingStrategy};
 use smallvec::SmallVec;
 use std::rc::Rc;
 
@@ -182,6 +183,20 @@ impl Call {
         }
         if let Kind::Function(FunctionKind::Internal(f)) = &self.kind {
             let first = args.first().map(|r| get(*r));
+            if let (F::Round | F::Trunc, Some(Cell::Number(n))) = (f, first) {
+                let places = match args.get(1).map(|r| get(*r)) {
+                    None => Some(0),
+                    Some(places) => places.number().and_then(|n| n.to_u32()),
+                };
+                if let Some(places) = places {
+                    return Ok(Cell::Number(match f {
+                        F::Trunc => n.trunc_with_scale(places),
+                        _ => {
+                            n.round_dp_with_strategy(places, RoundingStrategy::MidpointAwayFromZero)
+                        }
+                    }));
+                }
+            }
             match (f, first) {
                 (F::Type, Some(v)) if v.is_record() => return Ok(Cell::Text("object")),
                 (F::Type, Some(v)) if v.list_len().is_some() => return Ok(Cell::Text("array")),

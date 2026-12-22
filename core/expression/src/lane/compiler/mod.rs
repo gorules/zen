@@ -3,7 +3,10 @@ use super::{Key, Slot, Slots, Step, ValueRef as Cell};
 mod facts;
 use crate::compiler::CompilerError as Error;
 use crate::functions::{ClosureFunction as Loop, FunctionKind, InternalFunction as F};
-use crate::lexer::{ArithmeticOperator as A, Bracket, Lexer, LogicalOperator as L, Operator};
+use crate::lexer::{
+    ArithmeticOperator as A, Bracket, ComparisonOperator as C, Lexer, LogicalOperator as L,
+    Operator,
+};
 use crate::parser::{Node, Parser};
 use crate::{ExpressionKind, IsolateError, Variable};
 use bumpalo::Bump;
@@ -170,7 +173,7 @@ impl Program {
                 .filter(|i| matches!(i.op, Op::BeginAssignments(_)))
                 .count()
                 == 1;
-        let facts = c.facts(parsed.root, &body, dollar.is_some());
+        let facts = c.facts(parsed.root, dollar.is_some());
         Ok(Self {
             facts,
             locals,
@@ -281,6 +284,8 @@ pub(super) enum Op {
     Object(Box<[(Reg, Reg)]>),
     Join(Box<[Reg]>),
     Call(Box<Call>, Box<[Reg]>),
+    Fold(Box<Call>, Box<[Reg]>),
+    Within(Reg, Box<Test>, Operator),
     Iterate(Box<Iteration>),
     Store(Slot, Reg),
     BeginAssignments(bool),
@@ -499,6 +504,12 @@ impl<'a> Compiler<'a> {
                         self.guards -= 1;
                         Op::Branch(a, Box::new(Branch::Short(*l, rhs)))
                     }
+                    Operator::Comparison(C::In | C::NotIn)
+                        if self.metadata.is_none() && Self::members(right).is_some() =>
+                    {
+                        let test = Self::members(right).expect("constant members");
+                        Op::Within(a, Box::new(test), *operator)
+                    }
                     Operator::Arithmetic(_) | Operator::Comparison(_) => {
                         Op::Binary(*operator, a, self.node(right, code)?)
                     }
@@ -621,7 +632,14 @@ impl<'a> Compiler<'a> {
                     }
                     op
                 } else {
-                    Op::Call(Box::new(call), self.args(arguments, code)?)
+                    match *arguments {
+                        [Node::Array(items)]
+                            if call.aggregate() && self.metadata.is_none() && !items.is_empty() =>
+                        {
+                            Op::Fold(Box::new(call), self.args(items, code)?)
+                        }
+                        _ => Op::Call(Box::new(call), self.args(arguments, code)?),
+                    }
                 }
             }
             Node::MethodCall {

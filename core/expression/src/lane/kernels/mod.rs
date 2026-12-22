@@ -1,4 +1,4 @@
-use super::ValueRef as Cell;
+use super::{Test, ValueRef as Cell};
 use crate::lexer::{ArithmeticOperator as A, Bracket, ComparisonOperator as C, Operator};
 use crate::vm::{
     date::DynamicVariableExt,
@@ -11,6 +11,7 @@ use rust_decimal::{
     Decimal, MathematicalOps,
 };
 use std::cmp::Ordering;
+use std::ops::Bound;
 use std::rc::Rc;
 mod dense;
 pub(super) use dense::Numbers;
@@ -104,6 +105,29 @@ impl Kernel {
             right,
         }))
         .into())
+    }
+    pub fn within<'a>(op: Operator, v: &Cell, test: &Test) -> Result<Cell<'a>> {
+        if let Some(found) = test.check(v) {
+            return Ok(Cell::Bool(found ^ (op == Operator::Comparison(C::NotIn))));
+        }
+        let members = match test {
+            Test::OneOf(items) => {
+                let items = items.iter().map(|item| item.cell().materialize());
+                V::from_array(items.collect()).into()
+            }
+            Test::Range((lo, hi)) => {
+                let end = |bound: &Bound<Decimal>, open, closed| match bound {
+                    Bound::Excluded(n) => (open, Cell::Number(*n)),
+                    Bound::Included(n) => (closed, Cell::Number(*n)),
+                    Bound::Unbounded => unreachable!(),
+                };
+                let (left, lo) = end(lo, Bracket::LeftParenthesis, Bracket::LeftSquareBracket);
+                let (right, hi) = end(hi, Bracket::RightParenthesis, Bracket::RightSquareBracket);
+                Self::interval(left, right, &lo, &hi)?
+            }
+            _ => unreachable!(),
+        };
+        Self::binary(op, v, &members)
     }
     pub fn binary<'a>(op: Operator, a: &Cell, b: &Cell) -> Result<Cell<'a>> {
         match op {

@@ -1,4 +1,4 @@
-use super::{Block, Compiler, DecimalRange, Literal, Op};
+use super::{Compiler, DecimalRange, Literal};
 use crate::functions::{ClosureFunction as Loop, FunctionKind, InternalFunction as F};
 use crate::lexer::{
     ArithmeticOperator as A, Bracket, ComparisonOperator as C, LogicalOperator as L, Operator,
@@ -18,7 +18,6 @@ pub struct Facts {
     pub integer: Option<Slot>,
     pub unconditional: bool,
     pub fresh: bool,
-    pub reduction: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -73,7 +72,7 @@ impl Test {
 }
 
 impl<'a> Compiler<'a> {
-    pub(super) fn facts(&mut self, root: &'a Node<'a>, body: &Block, unary: bool) -> Facts {
+    pub(super) fn facts(&mut self, root: &'a Node<'a>, unary: bool) -> Facts {
         let root = Self::inner(root);
         let literal = Self::literal(root).filter(|_| !unary);
         let mut facts = Facts {
@@ -82,7 +81,6 @@ impl<'a> Compiler<'a> {
             projection: self.field(root).filter(|_| !unary),
             tests: self.tests(root, unary),
             fresh: Self::fresh(root),
-            reduction: !self.ordered && self.reduces(body),
             ..Default::default()
         };
         if let Node::Binary {
@@ -209,14 +207,8 @@ impl<'a> Compiler<'a> {
                 let test = Test::Equal(v);
                 Some((s, if *op == C::Equal { test } else { negate(test) }))
             }
-            Operator::Comparison(op @ (C::In | C::NotIn))
-                if matches!(Self::inner(right), Node::Array(_)) =>
-            {
-                let Node::Array(items) = Self::inner(right) else {
-                    return None;
-                };
-                let items: Option<_> = items.iter().map(|n| Self::constant(n)).collect();
-                let test = Test::OneOf(items?);
+            Operator::Comparison(op @ (C::In | C::NotIn)) => {
+                let test = Self::members(right)?;
                 Some((
                     self.field(left)?,
                     if *op == C::In { test } else { negate(test) },
@@ -224,6 +216,34 @@ impl<'a> Compiler<'a> {
             }
             _ => self.range(n).map(|(s, range)| (s, Test::Range(range))),
         }
+    }
+    pub(super) fn members(n: &'a Node<'a>) -> Option<Test> {
+        Some(match Self::inner(n) {
+            Node::Array(items) => {
+                let items: Option<_> = items.iter().map(|n| Self::constant(n)).collect();
+                Test::OneOf(items?)
+            }
+            Node::Interval {
+                left,
+                right,
+                left_bracket,
+                right_bracket,
+            } => {
+                let (lo, hi) = (Self::number(left)?, Self::number(right)?);
+                let lo = match left_bracket {
+                    Bracket::LeftParenthesis => Excluded(lo),
+                    Bracket::LeftSquareBracket => Included(lo),
+                    _ => return None,
+                };
+                let hi = match right_bracket {
+                    Bracket::RightParenthesis => Excluded(hi),
+                    Bracket::RightSquareBracket => Included(hi),
+                    _ => return None,
+                };
+                Test::Range((lo, hi))
+            }
+            _ => return None,
+        })
     }
     fn range(&mut self, n: &'a Node<'a>) -> Option<(Slot, DecimalRange)> {
         let Node::Binary {
@@ -250,29 +270,8 @@ impl<'a> Compiler<'a> {
             Operator::Comparison(op) => op,
             _ => return None,
         };
-        if let (
-            C::In,
-            Node::Interval {
-                left: lo,
-                right: hi,
-                left_bracket,
-                right_bracket,
-            },
-        ) = (op, Self::inner(right))
-        {
-            let s = self.field(left)?;
-            let (lo, hi) = (Self::number(lo)?, Self::number(hi)?);
-            let lo = match left_bracket {
-                Bracket::LeftParenthesis => Excluded(lo),
-                Bracket::LeftSquareBracket => Included(lo),
-                _ => return None,
-            };
-            let hi = match right_bracket {
-                Bracket::RightParenthesis => Excluded(hi),
-                Bracket::RightSquareBracket => Included(hi),
-                _ => return None,
-            };
-            return Some((s, (lo, hi)));
+        if let (C::In, Some(Test::Range(range))) = (op, Self::members(right)) {
+            return Some((self.field(left)?, range));
         }
         let (s, n, op) = match Self::number(left) {
             Some(n) => {
@@ -330,26 +329,6 @@ impl<'a> Compiler<'a> {
                 kind,
                 FunctionKind::Internal(F::Flatten | F::Merge | F::MergeDeep | F::Values)
             ),
-            _ => false,
-        }
-    }
-    fn reduces(&self, body: &Block) -> bool {
-        match body.code.last().map(|i| &i.op) {
-            Some(Op::Call(call, _)) => {
-                call.length() || call.is_type() || call.keys() || call.aggregate()
-            }
-            Some(Op::Iterate(it)) if it.kind == Loop::Map && !it.sum => {
-                it.independent
-                    && matches!(it.body.code.as_slice(), [i] if matches!(i.op, Op::Read(s, _)
-                        if self.slots[s].parent == it.scope && s != it.scope))
-            }
-            Some(Op::Iterate(it)) => {
-                it.sum
-                    || matches!(
-                        it.kind,
-                        Loop::Count | Loop::One | Loop::All | Loop::Some | Loop::None
-                    )
-            }
             _ => false,
         }
     }

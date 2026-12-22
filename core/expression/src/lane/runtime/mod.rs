@@ -92,9 +92,10 @@ pub struct RunStats {
 }
 #[derive(Default)]
 struct Arm<'a> {
-    out: Output<'a>,
+    first: Vector<'a>,
     rows: Vec<usize>,
     mask: Vec<bool>,
+    sides: Vec<Option<bool>>,
 }
 /// Reusable scratch. Borrowed results last as long as the input. One failure
 /// affects only its logical row, including repeated physical indices.
@@ -357,6 +358,8 @@ impl<'a> Runner<'a> {
             Op::Call(call, args) => {
                 call.invoke(args, get, b.evaluation.or(self.implicit.as_ref()))?
             }
+            Op::Fold(call, args) => call.fold(args.len(), |i| get(args[i]).clone())?,
+            Op::Within(a, test, op) => Kernel::within(*op, get(*a), test)?,
             Op::Branch(test, branch) => {
                 let v = get(*test);
                 let chosen = match branch.as_ref() {

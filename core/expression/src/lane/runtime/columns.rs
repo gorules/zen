@@ -85,7 +85,11 @@ impl Op {
     fn operands(&self, mut visit: impl FnMut(Reg)) {
         match self {
             Self::Read(..) | Self::Literal(_) | Self::PointerError => {}
-            Self::Neg(a) | Self::Not(a) | Self::Branch(a, _) | Self::LastIndex(a) => visit(*a),
+            Self::Neg(a)
+            | Self::Not(a)
+            | Self::Branch(a, _)
+            | Self::LastIndex(a)
+            | Self::Within(a, ..) => visit(*a),
             Self::Binary(_, a, b) | Self::Fetch(a, b) | Self::Interval(_, _, a, b) => {
                 visit(*a);
                 visit(*b)
@@ -95,7 +99,7 @@ impl Op {
                 visit(*b);
                 visit(*c)
             }
-            Self::Array(args) | Self::Join(args) | Self::Call(_, args) => {
+            Self::Array(args) | Self::Join(args) | Self::Call(_, args) | Self::Fold(_, args) => {
                 args.iter().copied().for_each(visit)
             }
             Self::Object(pairs) => {
@@ -157,75 +161,75 @@ impl<'a> Runner<'a> {
         }
         let predicate = std::mem::take(&mut self.vectors[test.index()]);
         let mut arm = self.arms.pop().unwrap_or_default();
-        let out = &mut arm.out;
-        out.values().resize(domain.len, Cell::Missing);
-        for yes in [true, false] {
-            let chosen = match branch {
-                Branch::If(t, f) => Some(if yes { t } else { f }),
-                Branch::Short(_, rhs) => yes.then_some(rhs),
-            };
-            domain.rows.refine(domain.len, &mut arm.rows, |i| {
-                if self.faults.failed(i) {
-                    return false;
-                }
-                let v = predicate.at(b, i);
-                let take = match branch {
-                    Branch::Short(L::NullishCoalescing, _) => Ok(v.is_null()),
-                    Branch::Short(L::Or, _) => Kernel::boolean(&v, "JumpIfTrue").map(|v| !v),
-                    _ => Kernel::boolean(&v, "JumpIfFalse"),
-                };
-                match take {
-                    Ok(v) => v == yes,
-                    Err(e) => {
-                        self.faults.set(i, e);
-                        false
-                    }
-                }
-            });
-            if arm.rows.is_empty() {
-                continue;
+        arm.sides.clear();
+        arm.sides.resize(domain.len, None);
+        domain.rows.refine(domain.len, &mut arm.rows, |i| {
+            if self.faults.failed(i) {
+                return false;
             }
-            let result = if let Some(code) = chosen {
-                let all = arm.rows.len() == domain.len;
-                if !all {
-                    arm.mask.resize(domain.len, false);
-                    for &r in &arm.rows {
-                        arm.mask[r] = true
-                    }
-                }
-                self.execute_columns(
-                    b,
-                    code,
-                    Domain {
-                        len: domain.len,
-                        mask: (!all).then_some(&arm.mask),
-                        rows: if all {
-                            Selection::All
-                        } else {
-                            Selection::Indices(&arm.rows)
-                        },
-                    },
-                );
-                if !all {
-                    for &r in &arm.rows {
-                        arm.mask[r] = false
-                    }
-                }
-                &self.vectors[code.result.index()]
-            } else {
-                &predicate
+            let v = predicate.at(b, i);
+            let take = match branch {
+                Branch::Short(L::NullishCoalescing, _) => Ok(v.is_null()),
+                Branch::Short(L::Or, _) => Kernel::boolean(&v, "JumpIfTrue").map(|v| !v),
+                _ => Kernel::boolean(&v, "JumpIfFalse"),
             };
-            for &i in &arm.rows {
-                if !self.faults.failed(i) {
-                    out.replace(i, result.at(b, i))
-                }
+            match take {
+                Ok(side) => arm.sides[i] = Some(side),
+                Err(e) => self.faults.set(i, e),
             }
+            arm.sides[i] == Some(true)
+        });
+        let taken = arm.rows.len();
+        if taken > 0 {
+            let yes = match branch {
+                Branch::If(yes, _) | Branch::Short(_, yes) => yes,
+            };
+            self.arm(b, yes, domain.len, &mut arm);
+            std::mem::swap(&mut arm.first, &mut self.vectors[yes.result.index()]);
         }
+        let rows = &mut arm.rows;
+        (domain.rows).refine(domain.len, rows, |i| arm.sides[i] == Some(false));
+        let rest = arm.rows.len();
+        let second = match branch {
+            Branch::If(_, no) => {
+                if rest > 0 {
+                    self.arm(b, no, domain.len, &mut arm)
+                }
+                no.result.index()
+            }
+            Branch::Short(..) => test.index(),
+        };
         self.vectors[test.index()] = predicate;
-        self.vectors[d]
-            .output
-            .collect_typed(domain.len, |i| out.at(i));
+        if rest == 0 && taken > 0 {
+            std::mem::swap(&mut self.vectors[d], &mut arm.first)
+        } else if taken == 0 && rest > 0 && matches!(branch, Branch::If(..)) {
+            self.vectors.swap(d, second)
+        } else {
+            let mut output = std::mem::take(&mut self.vectors[d].output);
+            output.collect_typed(domain.len, |i| match arm.sides[i] {
+                _ if self.faults.failed(i) => Cell::Missing,
+                Some(true) => arm.first.at(b, i),
+                Some(false) => self.vectors[second].at(b, i),
+                None => Cell::Missing,
+            });
+            self.vectors[d].output = output
+        }
         self.arms.push(arm);
+    }
+    fn arm(&mut self, b: &Bound<'_, 'a>, code: &Block, len: usize, arm: &mut Arm<'a>) {
+        if arm.rows.len() == len {
+            let (mask, rows) = (None, Selection::All);
+            return self.execute_columns(b, code, Domain { len, mask, rows });
+        }
+        arm.mask.resize(len, false);
+        for &r in &arm.rows {
+            arm.mask[r] = true
+        }
+        let (mask, rows) = (Some(arm.mask.as_slice()), Selection::Indices(&arm.rows));
+        self.execute_columns(b, code, Domain { len, mask, rows });
+        for &r in &arm.rows {
+            arm.mask[r] = false
+        }
     }
     fn equality(
         &mut self,
@@ -499,12 +503,22 @@ impl<'a> Runner<'a> {
             } else {
                 None
             };
-            let values = output.values();
-            values.reserve(n);
-            for i in 0..n {
+            let constant = |r: &Reg| matches!(self.vectors[r.index()].location, Location::Constant);
+            if matches!(&inst.op, Op::Call(_, args) if args.iter().all(constant)) {
+                inst.op
+                    .operands(|r| self.cells[r.index()] = self.vectors[r.index()].literal.clone());
+                if let Ok(value) = self.scalar(b, &inst.op) {
+                    if !value.is_record() && value.list_len().is_none() {
+                        self.vectors[d].output = output;
+                        self.vectors[d].location = Location::Constant;
+                        self.vectors[d].literal = value;
+                        continue;
+                    }
+                }
+            }
+            output.collect_typed(n, |i| {
                 if !domain.active(i) || self.faults.failed(i) {
-                    values.push(Cell::Missing);
-                    continue;
+                    return Cell::Missing;
                 }
                 if let Some((slot, key)) = projection {
                     let projected = if type_query {
@@ -518,8 +532,7 @@ impl<'a> Runner<'a> {
                         b.projection(slot, i, Projection::Keys)
                     };
                     if let Some(v) = projected {
-                        values.push(v);
-                        continue;
+                        return v;
                     }
                 }
                 if let Op::Fetch(list, key) = &inst.op {
@@ -527,8 +540,7 @@ impl<'a> Runner<'a> {
                     let key = self.vectors[key.index()].at(b, i).number();
                     if let (Location::Input(s), Some(at)) = (list, key.and_then(|n| n.to_usize())) {
                         if let Some(v) = b.element(s, i, at) {
-                            values.push(v);
-                            continue;
+                            return v;
                         }
                     }
                 }
@@ -544,13 +556,13 @@ impl<'a> Runner<'a> {
                     stats.scalar_cells += 1
                 }
                 match self.scalar(b, &inst.op) {
-                    Ok(v) => values.push(v),
+                    Ok(v) => v,
                     Err(e) => {
                         self.faults.set(i, e);
-                        values.push(Cell::Missing)
+                        Cell::Missing
                     }
                 }
-            }
+            });
             self.vectors[d].output = output;
         }
     }

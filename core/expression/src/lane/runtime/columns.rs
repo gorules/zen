@@ -2,6 +2,7 @@ use super::*;
 use crate::functions::ClosureFunction as Loop;
 use crate::lane::kernels::Numbers;
 use crate::lexer::{ComparisonOperator as C, Operator};
+use rust_decimal::prelude::ToPrimitive;
 
 #[derive(Default, Copy, Clone)]
 pub(super) enum Location {
@@ -533,6 +534,16 @@ impl<'a> Runner<'a> {
                     if let Some(v) = projected {
                         values.push(v);
                         continue;
+                    }
+                }
+                if let Op::Fetch(list, key) = &inst.op {
+                    let list = self.vectors[list.index()].location;
+                    let key = self.vectors[key.index()].at(b, i).number();
+                    if let (Location::Input(s), Some(at)) = (list, key.and_then(|n| n.to_usize())) {
+                        if let Some(v) = b.element(s, i, at) {
+                            values.push(v);
+                            continue;
+                        }
                     }
                 }
                 if matches!(

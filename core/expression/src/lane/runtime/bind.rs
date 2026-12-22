@@ -217,6 +217,14 @@ impl<'p, 'a> Bound<'p, 'a> {
         let (offsets, child, item, exceptions) = storage.list_rows(map[s])?;
         Some((offsets, child, item, map, selection, exceptions))
     }
+    pub(super) fn element(&self, s: Slot, row: usize, i: usize) -> Option<Cell<'a>> {
+        match self.source {
+            Source::Linked(storage, map, _) if self.records.is_none() => {
+                storage.element(map[s], self.physical(row), i)
+            }
+            _ => None,
+        }
+    }
     pub(super) fn dense_offsets(&self, s: Slot) -> Option<&'p [usize]> {
         let (offsets, _, _, _, _, exceptions) = self.stored_rows(s)?;
         exceptions.is_empty().then_some(offsets)

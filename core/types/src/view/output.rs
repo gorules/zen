@@ -154,6 +154,12 @@ impl<'a> Output<'a> {
             Some(&self.values[id - 1])
         }
     }
+    pub fn exception_rows(&self) -> impl Iterator<Item = usize> + '_ {
+        self.exceptions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &id)| (id != 0).then_some(i))
+    }
     pub fn len(&self) -> usize {
         self.base().len()
     }

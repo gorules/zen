@@ -1,4 +1,4 @@
-use super::{Cell, Decimal, Kernel, Operator, ToPrimitive, A, C};
+use super::{Cell, Decimal, Kernel, Operator, A, C};
 use crate::lane::{
     runtime::{Domain, Faults},
     Column, Output,
@@ -28,12 +28,16 @@ impl<'a> Numbers<'a> {
         }
     }
     pub fn literal(n: Decimal) -> Self {
-        if n.scale() == 0 {
-            if let Some(i) = n.to_i64() {
-                return Self::Integer(i);
-            }
+        Self::exact(n)
+            .map(Self::Integer)
+            .unwrap_or(Self::Decimal(n))
+    }
+    #[inline]
+    fn exact(n: Decimal) -> Option<i64> {
+        if n.scale() != 0 || n.is_zero() && n.is_sign_negative() {
+            return None;
         }
-        Self::Decimal(n)
+        n.mantissa().try_into().ok()
     }
     #[inline(always)]
     fn number(self, i: usize) -> Decimal {
@@ -70,34 +74,73 @@ impl<'a> Numbers<'a> {
             _ => unreachable!(),
         }
     }
-    // None checks just the physical type. A concrete index additionally
-    // checks every presence and validity layer before reading the buffer.
-    #[inline(always)]
-    fn integer_column(mut c: Column<'a>, row: Option<usize>) -> Option<&'a [i64]> {
+    pub fn integer_base(self) -> bool {
+        let Self::Guarded(mut c) = self else {
+            return self.is_integer();
+        };
         loop {
             c = match c {
-                Column::Nullable(inner, valid) | Column::Present(inner, valid)
-                    if row.is_none_or(|i| valid.get(i) == Some(&true)) =>
-                {
-                    *inner
-                }
-                Column::Overlay(o) if row.is_none_or(|i| o.exception(i).is_none()) => o.base(),
-                Column::I64(v) => return Some(v),
-                _ => return None,
+                Column::Nullable(inner, _) | Column::Present(inner, _) => *inner,
+                Column::Overlay(o) => o.base(),
+                _ => return matches!(c, Column::I64(_) | Column::Any(_) | Column::Refs(_)),
             }
         }
     }
-    fn integer_base(self) -> bool {
+    #[inline(always)]
+    pub fn checked_integer(self, i: usize) -> Option<i64> {
+        if self.is_integer() {
+            return Some(self.integer(i));
+        }
+        self.decimal(i).and_then(Self::exact)
+    }
+    // Only initialized integer buffers can ignore the masks during pure
+    // arithmetic. Repair exceptional cells before their result is consumed.
+    fn physical(self) -> Option<Self> {
         match self {
-            Self::Guarded(c) => Self::integer_column(c, None).is_some(),
-            _ => self.is_integer(),
+            Self::Integer(_) | Self::Integers(_) => Some(self),
+            Self::Guarded(c) => {
+                let base = match c {
+                    Column::Nullable(inner, _) | Column::Present(inner, _) => *inner,
+                    Column::Overlay(o) => o.base(),
+                    _ => return None,
+                };
+                match base {
+                    Column::I64(v) => Some(Self::Integers(v)),
+                    _ => None,
+                }
+            }
+            _ => None,
         }
     }
-    #[inline(always)]
-    fn checked_integer(self, i: usize) -> Option<i64> {
+    fn exceptional(self, i: usize) -> bool {
         match self {
-            Self::Guarded(c) => Some(Self::integer_column(c, Some(i))?[i]),
-            _ => Some(self.integer(i)),
+            Self::Guarded(Column::Nullable(_, bits) | Column::Present(_, bits)) => {
+                bits.get(i) != Some(&true)
+            }
+            Self::Guarded(Column::Overlay(o)) => o.exception(i).is_some(),
+            _ => false,
+        }
+    }
+    fn visit_exceptions(self, n: usize, mut visit: impl FnMut(usize)) {
+        match self {
+            Self::Guarded(Column::Nullable(_, bits) | Column::Present(_, bits)) => {
+                let valid = &bits[..bits.len().min(n)];
+                for (chunk, part) in valid.chunks(16).enumerate() {
+                    if part == [true; 16] {
+                        continue;
+                    }
+                    for (j, &ok) in part.iter().enumerate() {
+                        if !ok {
+                            visit(chunk * 16 + j)
+                        }
+                    }
+                }
+                (valid.len()..n).for_each(visit);
+            }
+            Self::Guarded(Column::Overlay(o)) => {
+                o.exception_rows().take_while(|&i| i < n).for_each(visit)
+            }
+            _ => {}
         }
     }
     pub fn run(
@@ -139,58 +182,53 @@ impl<'a> Numbers<'a> {
                 }
             }
             Operator::Arithmetic(kind) => {
-                let simple = matches!(kind, A::Add | A::Subtract | A::Multiply);
-                if simple && dense && a.is_integer() && b.is_integer() {
-                    Self::dense_integer(kind, a, b, n, out, faults);
+                if matches!(kind, A::Add | A::Subtract | A::Multiply)
+                    && a.integer_base()
+                    && b.integer_base()
+                {
+                    Self::integers(kind, a, b, domain, out, faults)
                 } else if dense {
                     Self::dense_decimal(kind, a, b, n, out, faults);
                 } else {
                     let mut unsupported = 0;
-                    let mut calculate = |i: usize, faults: &mut Faults| {
-                        if let (Some(x), Some(y)) = (a.decimal(i), b.decimal(i)) {
-                            return Kernel::decimal(kind, x, y)
-                                .ok_or_else(|| Self::exception(kind, i, faults));
+                    out.collect_decimals(n, |i| {
+                        if !domain.active(i) || faults.failed(i) {
+                            return Ok(Decimal::ZERO);
                         }
-                        if kind == A::Add {
-                            if let Some(value) = Kernel::concat(&a.cell(i), &b.cell(i)) {
-                                return Err(value);
-                            }
+                        match Self::fallback(kind, a, b, i, faults, &mut unsupported) {
+                            Cell::Number(n) => Ok(n),
+                            other => Err(other),
                         }
-                        faults.share(i, &mut unsupported, || {
-                            Kernel::unsupported(Kernel::name(kind)).into()
-                        });
-                        Ok(Decimal::ZERO)
-                    };
-                    if simple && a.integer_base() && b.integer_base() {
-                        out.collect_integers(n, |i| {
-                            if !domain.active(i) || faults.failed(i) {
-                                return Ok(0);
-                            }
-                            if let (Some(x), Some(y)) = (a.checked_integer(i), b.checked_integer(i))
-                            {
-                                if let Some(v) = Self::checked(kind, x, y) {
-                                    return Ok(v);
-                                }
-                            }
-                            match calculate(i, faults) {
-                                Ok(_) if faults.failed(i) => Ok(0),
-                                Ok(v) => Err(Cell::Number(v)),
-                                Err(v) => Err(v),
-                            }
-                        })
-                    } else {
-                        out.collect_decimals(n, |i| {
-                            if !domain.active(i) || faults.failed(i) {
-                                return Ok(Decimal::ZERO);
-                            }
-                            calculate(i, faults)
-                        })
-                    }
+                    })
                 }
             }
             _ => return false,
         }
         true
+    }
+    fn fallback<'v>(
+        kind: A,
+        a: Self,
+        b: Self,
+        i: usize,
+        faults: &mut Faults,
+        unsupported: &mut usize,
+    ) -> Cell<'v> {
+        if let (Some(x), Some(y)) = (a.decimal(i), b.decimal(i)) {
+            return Kernel::math(kind, x, y).unwrap_or_else(|e| {
+                faults.set(i, e);
+                Cell::Missing
+            });
+        }
+        if kind == A::Add {
+            if let Some(value) = Kernel::concat(&a.cell(i), &b.cell(i)) {
+                return value;
+            }
+        }
+        faults.share(i, unsupported, || {
+            Kernel::unsupported(Kernel::name(kind)).into()
+        });
+        Cell::Missing
     }
     #[cold]
     fn exception<'v>(kind: A, i: usize, faults: &mut Faults) -> Cell<'v> {
@@ -230,30 +268,66 @@ impl<'a> Numbers<'a> {
         }
     }
 
-    fn dense_integer(kind: A, a: Self, b: Self, n: usize, out: &mut Output, faults: &mut Faults) {
-        let dst = out.integer_slice(n);
+    fn integers(kind: A, a: Self, b: Self, domain: Domain, out: &mut Output, faults: &mut Faults) {
+        let n = domain.len;
+        let mut unsupported = 0;
+        if let (Some(x), Some(y)) = (a.physical(), b.physical()) {
+            let overflow = Self::dense_integer(kind, x, y, out.integer_slice(n));
+            let mut repair = |i| {
+                if domain.active(i) && !faults.failed(i) {
+                    let value = Self::fallback(kind, a, b, i, faults, &mut unsupported);
+                    if !faults.failed(i) {
+                        out.replace(i, value)
+                    }
+                }
+            };
+            if overflow {
+                for i in 0..n {
+                    if Self::checked(kind, x.integer(i), y.integer(i)).is_none()
+                        && !a.exceptional(i)
+                        && !b.exceptional(i)
+                    {
+                        repair(i)
+                    }
+                }
+            }
+            a.visit_exceptions(n, &mut repair);
+            b.visit_exceptions(n, |i| {
+                if !a.exceptional(i) {
+                    repair(i)
+                }
+            });
+        } else {
+            out.collect_integers(n, |i| {
+                if !domain.active(i) || faults.failed(i) {
+                    return Ok(0);
+                }
+                if let (Some(x), Some(y)) = (a.checked_integer(i), b.checked_integer(i)) {
+                    if let Some(v) = Self::checked(kind, x, y) {
+                        return Ok(v);
+                    }
+                }
+                let result = Self::fallback(kind, a, b, i, faults, &mut unsupported);
+                if faults.failed(i) {
+                    Ok(0)
+                } else {
+                    Err(result)
+                }
+            })
+        }
+    }
+    fn dense_integer(kind: A, a: Self, b: Self, dst: &mut [i64]) -> bool {
+        let n = dst.len();
         let exact = |v| match v {
             Self::Integers(values) => Self::Integers(&values[..n]),
             other => other,
         };
-        let overflow = match (exact(a), exact(b)) {
+        match (exact(a), exact(b)) {
             (Self::Integers(x), Self::Integers(y)) => Self::fill(kind, dst, |i| x[i], |i| y[i]),
             (Self::Integers(x), Self::Integer(y)) => Self::fill(kind, dst, |i| x[i], |_| y),
             (Self::Integer(x), Self::Integers(y)) => Self::fill(kind, dst, |_| x, |i| y[i]),
             (Self::Integer(x), Self::Integer(y)) => Self::fill(kind, dst, |_| x, |_| y),
             _ => unreachable!(),
-        };
-        if overflow {
-            for i in 0..n {
-                let (x, y) = (a.integer(i), b.integer(i));
-                if Self::checked(kind, x, y).is_none() {
-                    let v = Kernel::math(kind, x.into(), y.into()).unwrap_or_else(|e| {
-                        faults.set(i, e);
-                        Cell::Missing
-                    });
-                    out.replace(i, v)
-                }
-            }
         }
     }
     // Only the sign bit matters. OR reduction keeps the loop branch-free.

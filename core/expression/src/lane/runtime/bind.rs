@@ -250,7 +250,20 @@ impl<'p, 'a> Bound<'p, 'a> {
             Column::I64(v) => gather!(v, out.integers()),
             Column::Decimal(v) => gather!(v, out.decimals()),
             Column::Bool(v) => gather!(v, out.booleans()),
-            _ => return false,
+            _ => {
+                let Some(numbers) =
+                    crate::lane::kernels::Numbers::column(column).filter(|v| v.integer_base())
+                else {
+                    return false;
+                };
+                out.collect_integers(indices.len(), |row| {
+                    let i = indices[row];
+                    if i >= view.column().len() {
+                        return Err(Cell::Missing);
+                    }
+                    numbers.checked_integer(i).ok_or_else(|| column.at(i))
+                })
+            }
         }
         true
     }

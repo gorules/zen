@@ -27,7 +27,7 @@ fn median(mut f: impl FnMut()) -> f64 {
 }
 
 fn main() {
-    println!("case,rows,compile_ns,bind_ns,one_ns,batch_ns,column_ns,v1_ns,bind_one_ns");
+    println!("case,rows,compile_ns,bind_ns,one_ns,batch_ns,column_ns,v1_ns,bind_one_ns,fresh_ns");
     for n in [1usize, 32, 512, 8192] {
         for (case, source) in [
             ("flat", "price * quantity + 1"),
@@ -38,6 +38,8 @@ fn main() {
             ("mixed", "price * quantity + 1"),
             ("nested", "sum(map(orders, #.price * #.quantity))"),
             ("nullable", "price * quantity + 1"),
+            ("sparse", "price * quantity + 1"),
+            ("dense_nulls", "price * quantity + 1"),
             ("hetero", "price * quantity + 1"),
             ("add", "price + quantity - 1"),
             (
@@ -64,7 +66,12 @@ fn main() {
             let mixed: Vec<_> = price
                 .iter()
                 .map(|i| {
-                    if i % 31 == 0 {
+                    if i % match case {
+                        "sparse" => 509,
+                        "dense_nulls" => 2,
+                        _ => 31,
+                    } == 0
+                    {
                         Variable::Null
                     } else {
                         Variable::Number((*i).into())
@@ -104,7 +111,7 @@ fn main() {
                     if case == "hetero" {
                         v.dot_insert("price", hetero[i].clone());
                     }
-                    if matches!(case, "mixed" | "nullable") {
+                    if matches!(case, "mixed" | "nullable" | "sparse" | "dense_nulls") {
                         v.dot_insert("price", mixed[i].clone());
                     }
                     if case == "decimal" {
@@ -128,7 +135,7 @@ fn main() {
             let child = Column::Struct(&children);
             let prices = Column::I64(&price);
             let column = match case {
-                "nullable" => Column::Nullable(&prices, &valid),
+                "nullable" | "sparse" | "dense_nulls" => Column::Nullable(&prices, &valid),
                 "hetero" => Column::Any(&hetero),
                 "decimal" => Column::Decimal(&decimals),
                 "mixed" => Column::Any(&mixed),
@@ -202,7 +209,14 @@ fn main() {
                 runner.run(&bound, &mut out);
                 black_box(&out);
             }) / size;
-            println!("{case},{n},{compile:.1},{bind:.1},{one:.2},{batch:.2},{column:.2},{v1:.2},{bind_one:.2}");
+            // A compiled expression, one new binding, and no retained buffers.
+            let fresh = median(|| {
+                let mut result = Output::new();
+                let mut fresh_runner = Runner::new();
+                fresh_runner.run(&prog.bind(black_box(view)), &mut result);
+                black_box((&fresh_runner, &result));
+            }) / size;
+            println!("{case},{n},{compile:.1},{bind:.1},{one:.2},{batch:.2},{column:.3},{v1:.2},{bind_one:.2},{fresh:.2}");
         }
     }
 }

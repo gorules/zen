@@ -361,6 +361,10 @@ fn verify_rows<'a>(src: &str, view: View<'a>) -> Output<'a> {
         let expected = v1
             .evaluate(view.at(i).materialize())
             .map_err(|e| e.to_string());
+        if let (Ok(Variable::Number(actual)), Ok(Variable::Number(want))) = (&got, &expected) {
+            assert_eq!(actual.scale(), want.scale(), "{src} scale at {i}");
+            assert_eq!(actual.to_string(), want.to_string(), "{src} render at {i}");
+        }
         assert_eq!(got, expected, "{src} at {i}");
     }
     out
@@ -416,11 +420,8 @@ fn guarded_operands_keep_numeric_neighbors_and_first_faults() {
         "x == null ? 5 : x * 2",
     ] {
         let out = verify_rows(src, (&c).into());
-        if src == "z * 3 + 1" {
+        if matches!(src, "z * 3 + 1" | "x + y" | "x * y + z") {
             assert!(matches!(out.base(), Column::I64(_)))
-        }
-        if src == "x + y" || src == "x * y + z" {
-            assert!(matches!(out.base(), Column::Decimal(_)))
         }
         verify_rows(src, View::from(&c).select(&[4, 3, 0, 1, 3, 2, 5, 0]));
     }
@@ -479,6 +480,136 @@ fn record_projection_and_nested_faults() {
             "orders[0:]",
         ] {
             verify_rows(src, view.select(&[2, 3, 1, 0, 1, 2]));
+        }
+    }
+}
+
+#[test]
+fn decimal_and_dynamic_inputs_preserve_rendering() {
+    let values = [
+        Decimal::new(120, 2),
+        Decimal::ZERO,
+        Decimal::MAX,
+        Decimal::MIN,
+        Decimal::new(-75, 3),
+        Decimal::new(5, 28),
+        Decimal::from(i64::MAX),
+    ];
+    let dynamic = values.map(Variable::Number);
+    for column in [Column::Decimal(&values), Column::Any(&dynamic)] {
+        let cols = Columns::new(values.len()).with("x", column);
+        for src in [
+            "x + 1",
+            "x - 1",
+            "x * 2",
+            "x * 0.5",
+            "x * 3 - x",
+            "(x + 1) * 2",
+            "string(x * 0.0001)",
+        ] {
+            verify_rows(src, (&cols).into());
+            verify_rows(src, View::from(&cols).select(&[2, 1, 3, 5, 6, 0, 4, 0]));
+        }
+    }
+}
+
+#[test]
+fn integer_results_with_dynamic_exceptions_are_reusable() {
+    let values: Vec<_> = [
+        json!(2),
+        json!("a"),
+        json!(null),
+        json!(false),
+        json!(1.25),
+        json!(5),
+    ]
+    .into_iter()
+    .map(Variable::from)
+    .collect();
+    let cols = Columns::new(values.len())
+        .with("x", Column::Any(&values))
+        .with("y", Column::Any(&values));
+    for src in ["x+x", "x+y", "x*2+1", "x == null ? 7 : x + x", "x*y+1"] {
+        let out = verify_rows(src, (&cols).into());
+        if !src.contains('?') {
+            assert!(matches!(out.base(), Column::I64(_)));
+        }
+        verify_rows(src, View::from(&cols).select(&[4, 1, 3, 1, 0, 5, 2, 4]));
+    }
+    let mut layout = Slots::new();
+    let first = Program::standard("x * 2").unwrap();
+    let second = Program::standard("p + x").unwrap();
+    let a = layout.link(first.slots());
+    let b = layout.link(second.slots());
+    let x = layout.intern("x");
+    let product = layout.intern("p");
+    let sum = layout.intern("sum");
+    let mut storage = Storage::new(&layout, values.len());
+    storage.bind(x, Column::Any(&values));
+    let mut r = Runner::new();
+    r.run_into(&first, &a, &mut storage, product);
+    assert!(r.error(1).is_some());
+    assert!(
+        matches!(storage.column(product),Some(Column::Overlay(o)) if matches!(o.base(),Column::I64(_)))
+    );
+    r.run_into(&second, &b, &mut storage, sum);
+    assert_eq!(storage.at(sum, 0).number(), Some(6.into()));
+    assert_eq!(storage.at(sum, 4).number(), Some(Decimal::new(375, 2)));
+    assert!(matches!(storage.at(sum, 1), ValueRef::Missing));
+    assert!(r.error(1).is_some());
+}
+
+#[test]
+fn sparse_and_dense_faults_survive_masks_and_reuse() {
+    for n in [0usize, 1, 15, 16, 17, 31, 32, 33, 64, 65, 513] {
+        let values: Vec<_> = (0..n)
+            .map(|i| if i % 5 == 0 { i64::MAX } else { i as i64 })
+            .collect();
+        let base = Column::I64(&values);
+        let active: Vec<_> = (0..n).map(|i| i % 3 != 0).collect();
+        let prog = Program::standard("x * x + 1").unwrap();
+        let inputs: Vec<Vec<bool>> = [1, 2, 31, 509, 0]
+            .map(|period| {
+                (0..n)
+                    .map(|i| period == 0 || (i + 1) % period != 0)
+                    .collect()
+            })
+            .into();
+        let cols: Vec<_> = inputs
+            .iter()
+            .map(|mask| {
+                Columns::new(n)
+                    .with("x", Column::Nullable(&base, mask))
+                    .with(
+                        "y",
+                        Column::Present(&base, &mask[..mask.len().saturating_sub(1)]),
+                    )
+                    .with("active", Column::Bool(&active))
+            })
+            .collect();
+        let mut r = Runner::new();
+        let mut out = Output::new();
+        for c in &cols {
+            for src in [
+                "x * x + 1",
+                "x+y",
+                "x * 3 + (y - 2)",
+                "active ? x * x : 4",
+                "active ? 1 : x - y",
+                "x == null ? 3 : x * 2",
+            ] {
+                verify_rows(src, c.into());
+                if n > 0 {
+                    verify_rows(src, View::from(c).select(&[n - 1, 0, n - 1, n / 2, 0]));
+                }
+            }
+            r.run(&prog.bind(c), &mut out);
+            for i in 0..n {
+                assert_eq!(r.error(i).is_some(), matches!(out.at(i), ValueRef::Missing));
+            }
+        }
+        for i in 0..n {
+            assert_eq!(r.error(i).is_some(), i % 5 == 0);
         }
     }
 }

@@ -42,7 +42,9 @@ fn example() -> Result<(), zen_expression::IsolateError> {
 
 ## Execution boundaries
 
-Dense integer addition, subtraction and multiplication use exact-length slices. An overflow reduction triggers a check of the original numeric operands and decimal widening only for rows that need it. Decimal operations use the same checked arithmetic as scalar execution. Input validity, branch selection and errors have distinct representations. Only the first error for each logical row is retained.
+Dense integer addition, subtraction and multiplication use exact-length slices. An overflow reduction triggers a check of the original numeric operands and decimal widening only for rows that need it. The dynamic integer guard accepts only exactly representable scale-zero values. Incompatible cells use the language operation and retain their own result in the overlay. `Column::Decimal` and actual decimal arithmetic use rust_decimal 1.43.0 with the same checked operations as scalar execution. Input validity, branch selection and errors have distinct representations. Only the first error for each logical row is retained.
+
+The integer kernels can compute over initialized physical buffers under a presence or validity mask. They inspect masks in groups of 16 and handle the tail. Only active exceptional rows need the language operation. No expression or effect is replayed. Nested masks use guarded reads. The runner records failing logical indices during execution and visits that list for publication and reset. An exception index can still require zero-initializing storage through the last exceptional row. Reading an existing overlay can also traverse that index.
 
 `Output::column()` and `View::from(&output)` include exceptions. Consumers matching column variants should handle `Column::Overlay` through `at(i)`. A consumer using `Output::base()` must check `exception(i)` before reading a physical cell. A masked fault exports as missing. The runner owns its diagnostic until the next evaluation.
 
@@ -52,87 +54,102 @@ Independent `sum(map(...))` bodies borrow complete contiguous child buffers when
 
 ## Paired expression measurements
 
-Apple M4, arm64, rustc 1.98.1. The same `benches/slots.rs` ran with LTO, one codegen unit and symbols retained on both revisions. Run `CARGO_PROFILE_BENCH_STRIP=none cargo bench --locked -p zen-expression --bench slots`. Each process takes the median of five samples of at least 12 ms after warmup. Figures average two process medians per revision, in baseline, candidate, candidate, baseline order. Small differences can reflect run variation.
+The baseline is the verified snapshot that became `fab877f5`. The targeted lockfile update keeps the existing `rust_decimal = "1"` requirement and features. All three builds ran the same `benches/slots.rs` on Apple M4, arm64, rustc 1.98.1 with LTO, one codegen unit and symbols retained. The command is `CARGO_PROFILE_BENCH_STRIP=none cargo bench --locked -p zen-expression --bench slots`.
 
-Every pair shows **afcdfe00 → candidate**. Compilation creates a new program in a warm process. Binding creates a column binding. Both setup costs are ns per call. Warm execution uses prebound inputs and reusable scratch. Single traverses a set of separately bound records. Record batch and column runs retain an output. All three modes check values or error strings against V1 at every logical row before timing. Input creation, verification and explicit output materialization are outside the timers.
+- A uses the checkpoint with rust_decimal 1.42.0.
+- B uses identical checkpoint source with rust_decimal 1.43.0.
+- C uses this revision with rust_decimal 1.43.0.
 
-Flat uses varying integer prices. Repeated uses equal values in distinct records. Mixed uses `Column::Any` with every 31st price null. Nullable uses the same nulls over integers. Hetero includes numbers, strings, booleans, nulls and objects. Decimal prices use scale two. Selected repeats reversed physical indices in columns and uses the corresponding logical records in row modes. Nested sums four items per parent. Guard evaluates `quantity > 2 ? price * quantity : 0`. Prefix reads two fields under `customer` and reads price twice. Double adds price to itself. Shape evaluates `type(orders)`.
+The execution order was A, B, C, C, B, A. Each process takes the median of five samples of at least 12 ms after warmup. Figures average the two process medians per build. Small differences are sensitive to run variation. In the tables, each pair shows **A → C**. Triples show **A → B → C**, so the dependency-only comparison is A to B and the Lane comparison at the same crate version is B to C. Earlier measurements against `afcdfe00` and `753a5609` are in `git show fab877f5:core/expression/LANE.md`.
+
+Flat uses varying integer prices. Repeated uses equal values in distinct records. Mixed uses `Column::Any` with every 31st price null. Nullable uses the same nulls over integers. Sparse and dense_nulls invalidate every 509th and every second integer respectively. With fewer rows than the period these cases contain no invalid row. Hetero includes numbers, strings, booleans, nulls and objects. Decimal prices use scale two. Selected repeats reversed physical indices in columns and uses the corresponding logical records in row modes. Nested sums four items per parent. Guard evaluates `quantity > 2 ? price * quantity : 0`. Prefix reads two fields under `customer` and reads price twice. Double adds price to itself. Shape evaluates `type(orders)`.
+
+### Warm column execution in ns/row
+
+All modes use the original input representation. There is no batch scan or conversion step before execution. Numeric guards and selected gathers are included in the timings. Every single, record batch and column result is checked against V1 by logical row for value or error. Input creation, validation and explicit output materialization are outside the timers.
+
+| Case | 1, A → C | 32, A → C | 512, A → B → C | 8,192, A → B → C |
+|---|---:|---:|---:|---:|
+| field | 16.648 → 16.032 | 0.637 → 0.595 | 0.114 → 0.116 → 0.114 | 0.072 → 0.082 → 0.084 |
+| flat | 43.691 → 46.024 | 1.908 → 1.980 | 0.642 → 0.649 → 0.678 | 0.570 → 0.569 → 0.594 |
+| repeated | 43.642 → 46.685 | 1.865 → 1.927 | 0.643 → 0.647 → 0.671 | 0.569 → 0.582 → 0.583 |
+| double | 29.617 → 30.727 | 1.099 → 1.151 | 0.217 → 0.213 → 0.217 | 0.161 → 0.161 → 0.161 |
+| add | 43.669 → 45.731 | 1.707 → 1.792 | 0.398 → 0.402 → 0.407 | 0.374 → 0.386 → 0.382 |
+| prefix | 41.956 → 45.453 | 1.907 → 1.973 | 0.655 → 0.652 → 0.676 | 0.569 → 0.568 → 0.581 |
+| decimal | 47.710 → 45.453 | 6.075 → 6.174 | 4.800 → 4.806 → 4.793 | 4.719 → 4.721 → 4.730 |
+| mixed | 48.763 → 49.176 | 12.465 → 5.848 | 10.395 → 10.438 → 3.737 | 10.389 → 10.259 → 3.610 |
+| nullable | 46.952 → 48.849 | 8.982 → 3.630 | 6.861 → 6.558 → 1.494 | 6.684 → 6.696 → 1.365 |
+| sparse | 48.133 → 48.982 | 4.380 → 1.970 | 5.858 → 5.990 → 0.896 | 5.771 → 6.006 → 0.776 |
+| dense_nulls | 46.658 → 48.645 | 14.726 → 10.435 | 11.895 → 11.358 → 8.073 | 11.704 → 11.598 → 7.886 |
+| hetero | 86.544 → 86.236 | 13.230 → 8.665 | 10.616 → 10.546 → 6.529 | 10.581 → 10.546 → 6.337 |
+| selected | 41.402 → 45.020 | 4.492 → 4.157 | 3.133 → 2.662 → 2.662 | 3.117 → 2.603 → 2.627 |
+| nested | 97.341 → 100.968 | 6.818 → 7.031 | 3.686 → 4.792 → 3.788 | 3.477 → 4.595 → 3.549 |
+| guard | 95.344 → 94.613 | 5.585 → 4.710 | 3.222 → 3.355 → 2.150 | 3.096 → 3.125 → 1.942 |
+| shape | 38.523 → 35.799 | 12.674 → 12.474 | 11.966 → 12.070 → 11.770 | 12.000 → 12.082 → 11.928 |
+
+At 512 and 8,192 rows, warm mixed execution took 64–65% less time, nullable took 78–80% less and heterogeneous took 39–40% less. Invalidating one row in 509 saved 85–87% while invalidating every other row saved 32–33%. Most of these gains appear between B and C. Updating the dependency alone made little difference for mixed or decimal inputs in this workload.
+
+Flat integer columns took 4–6% longer and nested columns took 2–3% longer than A at those sizes. At 512 rows the guard improved by 33% on columns but took 25% longer on record batches. Mixed record batches took 15% longer. Single flat records and binding also regressed by about 6% and 5% respectively.
 
 ### Setup and warm records at 512 rows
 
+Compilation creates a fresh program in a warm process. Binding creates a column binding. Both costs are ns per call. Warm runs use prebound inputs and retain scratch. Single traverses separately bound records. The record batch retains the result buffer.
+
 | Case | Compile | Bind | Single ns/row | Batch ns/row |
 |---|---:|---:|---:|---:|
-| field | 135.30 → 135.65 | 17.50 → 18.20 | 37.20 → 32.79 | 12.66 → 15.00 |
-| flat | 312.40 → 308.05 | 22.40 → 22.50 | 77.80 → 89.12 | 28.96 → 36.93 |
-| repeated | 317.25 → 312.15 | 22.25 → 22.25 | 77.31 → 89.50 | 30.54 → 37.69 |
-| double | 192.70 → 187.60 | 18.05 → 17.90 | 59.08 → 49.53 | 27.07 → 17.09 |
-| add | 312.60 → 309.10 | 22.25 → 22.80 | 76.53 → 88.91 | 29.44 → 36.78 |
-| prefix | 405.55 → 403.40 | 31.55 → 32.80 | 145.82 → 155.14 | 243.81 → 44.36 |
-| decimal | 316.20 → 308.65 | 22.35 → 22.60 | 77.81 → 90.00 | 30.82 → 37.58 |
-| mixed | 317.45 → 312.45 | 22.35 → 22.80 | 78.80 → 89.18 | 45.80 → 47.32 |
-| nullable | 311.15 → 310.05 | 22.90 → 24.40 | 78.56 → 89.56 | 46.22 → 48.17 |
-| hetero | 316.95 → 311.75 | 22.55 → 22.45 | 81.78 → 90.81 | 60.53 → 52.92 |
-| selected | 314.30 → 307.20 | 22.25 → 22.70 | 78.45 → 88.19 | 30.94 → 36.96 |
-| nested | 535.65 → 531.60 | 30.90 → 31.05 | 366.21 → 317.26 | 346.19 → 149.16 |
-| guard | 446.55 → 439.40 | 21.70 → 22.60 | 112.31 → 112.48 | 71.15 → 52.58 |
-| shape | 272.90 → 269.75 | 17.10 → 18.05 | 65.48 → 42.11 | 39.41 → 28.66 |
+| field | 138.70 → 138.75 | 17.40 → 19.15 | 32.34 → 34.02 | 14.95 → 14.69 |
+| flat | 310.10 → 313.00 | 23.35 → 24.50 | 88.64 → 93.88 | 36.71 → 35.52 |
+| repeated | 308.30 → 315.80 | 23.60 → 25.00 | 88.87 → 92.80 | 37.34 → 34.98 |
+| double | 188.55 → 192.65 | 17.65 → 19.20 | 49.22 → 49.88 | 16.94 → 16.61 |
+| add | 303.55 → 313.00 | 23.10 → 24.95 | 88.42 → 93.60 | 36.37 → 35.78 |
+| prefix | 399.05 → 409.75 | 33.20 → 34.70 | 157.90 → 159.99 | 45.53 → 44.80 |
+| decimal | 309.15 → 317.45 | 23.20 → 25.10 | 90.68 → 92.17 | 36.76 → 35.30 |
+| mixed | 308.70 → 314.60 | 23.75 → 25.20 | 89.00 → 92.09 | 46.94 → 53.77 |
+| nullable | 308.55 → 312.95 | 23.85 → 25.40 | 88.71 → 93.30 | 47.70 → 54.70 |
+| sparse | 305.15 → 309.30 | 23.80 → 25.45 | 88.78 → 91.78 | 45.39 → 53.73 |
+| dense_nulls | 307.20 → 314.30 | 23.85 → 26.10 | 86.55 → 89.20 | 49.39 → 55.55 |
+| hetero | 309.75 → 319.30 | 23.20 → 24.55 | 90.25 → 92.05 | 50.77 → 55.66 |
+| selected | 309.10 → 314.05 | 23.70 → 24.85 | 88.94 → 92.55 | 37.36 → 35.70 |
+| nested | 537.30 → 550.95 | 32.70 → 32.05 | 309.39 → 337.68 | 150.39 → 150.69 |
+| guard | 438.15 → 437.05 | 23.55 → 24.80 | 111.15 → 115.25 | 52.84 → 66.22 |
+| shape | 293.85 → 270.70 | 18.45 → 19.20 | 41.05 → 44.69 | 29.30 → 29.28 |
 
-### Warm columns in ns/row
+### One-use columns in ns/row
+
+The program is already compiled. Each call binds the view, creates a runner and output, executes once and drops both. This includes initial scratch allocation. The warm column table isolates subsequent execution.
 
 | Case | 1 | 32 | 512 | 8,192 |
 |---|---:|---:|---:|---:|
-| field | 16.71 → 16.88 | 1.10 → 0.64 | 0.42 → 0.11 | 0.38 → 0.08 |
-| flat | 34.31 → 43.70 | 3.52 → 1.91 | 2.42 → 0.65 | 2.97 → 0.57 |
-| repeated | 34.38 → 43.47 | 3.52 → 1.85 | 2.54 → 0.64 | 2.92 → 0.57 |
-| double | 24.67 → 29.96 | 1.91 → 1.10 | 1.38 → 0.22 | 1.58 → 0.16 |
-| add | 34.30 → 43.48 | 3.47 → 1.75 | 2.54 → 0.40 | 3.02 → 0.37 |
-| prefix | 33.95 → 41.17 | 3.22 → 1.85 | 2.44 → 0.66 | 2.92 → 0.57 |
-| decimal | 39.83 → 48.20 | 5.69 → 6.18 | 4.42 → 4.80 | 4.33 → 4.72 |
-| mixed | 62.69 → 49.05 | 30.96 → 12.27 | 27.75 → 10.22 | 27.14 → 10.08 |
-| nullable | 64.29 → 46.50 | 32.30 → 8.98 | 28.87 → 6.40 | 28.38 → 6.33 |
-| hetero | 112.46 → 84.78 | 41.94 → 13.33 | 41.08 → 10.41 | 40.89 → 10.46 |
-| selected | 32.44 → 41.60 | 5.82 → 4.46 | 4.66 → 3.13 | 5.67 → 3.05 |
-| nested | 81.69 → 98.69 | 11.07 → 6.86 | 8.64 → 3.75 | 9.93 → 3.48 |
-| guard | 75.38 → 94.89 | 5.59 → 5.50 | 3.63 → 3.26 | 3.83 → 3.08 |
-| shape | 354.63 → 38.10 | 329.58 → 12.52 | 317.76 → 11.78 | 320.26 → 11.96 |
+| field | 124.34 → 120.98 | 3.88 → 3.73 | 0.32 → 0.31 | 0.12 → 0.11 |
+| flat | 196.74 → 205.49 | 6.60 → 6.97 | 1.06 → 1.10 | 0.73 → 0.72 |
+| repeated | 188.61 → 194.88 | 6.49 → 6.88 | 1.06 → 1.08 | 0.72 → 0.73 |
+| double | 138.88 → 140.94 | 4.77 → 4.82 | 0.49 → 0.50 | 0.24 → 0.24 |
+| add | 189.06 → 196.47 | 6.62 → 6.77 | 0.80 → 0.81 | 0.55 → 0.56 |
+| prefix | 195.38 → 201.39 | 6.79 → 7.17 | 1.08 → 1.10 | 0.76 → 0.74 |
+| decimal | 206.12 → 202.84 | 11.41 → 40.41 | 5.38 → 35.57 | 4.95 → 35.39 |
+| mixed | 203.81 → 194.88 | 19.45 → 13.55 | 11.96 → 5.14 | 11.04 → 4.17 |
+| nullable | 193.80 → 196.64 | 15.66 → 11.29 | 8.20 → 3.03 | 7.13 → 2.01 |
+| sparse | 189.18 → 199.97 | 9.09 → 6.97 | 6.22 → 1.54 | 6.28 → 1.38 |
+| dense_nulls | 187.88 → 196.13 | 29.30 → 28.40 | 14.30 → 11.99 | 12.56 → 9.68 |
+| hetero | 294.22 → 326.61 | 28.50 → 26.27 | 13.45 → 9.47 | 11.39 → 7.34 |
+| selected | 206.52 → 216.17 | 10.25 → 10.25 | 3.63 → 3.21 | 3.26 → 2.72 |
+| nested | 253.41 → 262.53 | 12.46 → 12.75 | 4.37 → 4.34 | 3.76 → 3.77 |
+| guard | 258.22 → 259.51 | 11.04 → 10.04 | 3.65 → 2.58 | 3.23 → 2.08 |
+| shape | 153.10 → 147.03 | 16.91 → 16.81 | 12.25 → 12.05 | 12.09 → 11.91 |
 
-### Tradeoffs and secondary reference
+One-use decimal execution regressed sharply in both C runs. At 512 rows A, B and C took 5.38, 5.39 and 35.57 ns/row. At 8,192 they took 4.95, 5.01 and 35.39 ns/row. The dependency-only build did not reproduce the slowdown. The cause remains unresolved. Retaining the runner and output avoided it in the warm measurements.
 
-At 512 rows the candidate cut column time by 73% for flat arithmetic, 63% for mixed prices, 78% for nullable prices and 57% for nested sums. It also reduced shared-prefix batch time by 82%. Decimal columns cost 9% more at both 512 and 8,192 rows. A flat record took 15% longer alone and 27% longer in a 512-row batch. A batch of field reads took 18% longer despite the faster single and column field results. Most one-row dense column cases also regressed. Tiny setup differences are sensitive to measurement noise.
+### Allocation, code generation and size
 
-The historical `753a5609` measurements in `afcdfe00` used a separate adapter, specialized programs and a batch callback that counted successes. The current batch retains an output. These numbers give context only. Earlier setup and selection modes have no direct comparison. The single field comparison includes binding on the candidate to match the prior measurement convention.
+A separate `stats_alloc` harness counted 100 warmed calls at 512 rows. Counts were identical on A and C. Field reads, flat arithmetic, decimal arithmetic, conditional arithmetic, nested sums in records and columns, `type(orders)` and borrowed list reads had zero allocations and reallocations. The mixed, heterogeneous, nullable, sparse and dense-null cases each allocated 200 times for 2,400 bytes. Repeated type errors in a single instruction share the diagnostic. Returning `map(orders, #.price)` or evaluating `len(keys(orders))` still allocated 102,400 times for 9,011,200 bytes each. Explicitly materializing 100 four-item lists allocated 600 times for 212,800 bytes. Counts exclude capacity growth during warmup.
 
-| 512-row workload, ns/row | Historical 753a5609 | Candidate |
-|---|---:|---:|
-| Mixed column | 9.14 | 10.22 |
-| Decimal column | 3.92 | 4.80 |
-| Nested column | 16.09 | 3.75 |
-| Guard column | 5.68 | 3.26 |
-| Nested record batch | 146.36 | 149.16 |
-| Guard record batch | 23.55 | 52.58 |
-| Single field, including binding | 29.03 | 38.59 |
+A second run counted fresh calls with the same 512-row inputs. Decimal execution allocated four times for 17,184 bytes per call on both builds with no reallocations. Mixed went from 10 allocations and 10 reallocations to 11 and 12 per call, with bytes falling from 25,880 to 17,816. The extra vector records failing rows. With every second row null, allocation and reallocation counts went from 10 and 20 to 11 and 26, with bytes rising from 25,624 to 27,672.
 
-### Generated code and allocations
-
-The linked arm64 benchmark disassembly shows four two-lane `add.2d` or `sub.2d` operations per unrolled iteration, vector XOR, AND and OR for the overflow reduction, and a scalar tail. The baseline column executor contained no such vector add or subtract loop. Checked i64 multiplication still uses scalar high-half products. Decimal arithmetic retains rust_decimal semantics.
-
-An isolated `stats_alloc` harness counted 100 warmed calls over 512 rows, independently of the timers. Both builds recorded zero allocations and reallocations on field reads, flat integer arithmetic, decimal arithmetic, conditional arithmetic, nested sums in records and columns, and borrowed list reads. Binding, single and batch runs for the flat and field workloads were also allocation-free after warmup.
-
-| Operation | Allocations | Allocated bytes |
-|---|---:|---:|
-| Mixed or nullable arithmetic, each | 4,800 → 200 | 128,000 → 2,400 |
-| `type(orders)` | 307,200 → 0 | 108,953,600 → 0 |
-| `len(keys(orders))` | 409,600 → 102,400 | 117,964,800 → 9,011,200 |
-| Returning `map(orders, #.price)` | 102,400 → 102,400 | 9,011,200 → 9,011,200 |
-| Materializing one four-item list per call | 600 → 600 | 212,800 → 212,800 |
-
-Mixed and nullable inputs still allocate diagnostic strings once per failing instruction per run. Repeated type faults share that diagnostic. All rows retain their own error lookup. The first exception also needs reusable index and value storage. Allocation counts exclude initial capacity growth.
-
-Production Rust lines excluding blanks and comment-only lines increased from 1,933 to 2,317 in `src/lane` and from 713 to 851 in `core/types/src/view`. This counts the changed production modules and excludes tests and the benchmark.
+The linked arm64 executable retains vectorized integer add/subtract and the vector overflow reduction. Checked i64 multiplication remains scalar. Production Rust lines excluding blanks and comment-only lines grew from 2,317 to 2,409 in `core/expression/src/lane` and 851 to 857 in `core/types/src/view`, a net increase of 98 lines. Counts exclude tests and benchmarks.
 
 ## Validation
 
-- `cargo test --locked -p zen-expression -p zen-types` passed 145 tests and doctests. The Lane integration suite includes 865 existing CSV comparisons, signed widening and tail lengths through 513, layered validity, mixed addition, ordered draws and segmented fault checks. It also passed with `--no-default-features --features regex-lite,arbitrary_precision`.
+- `cargo test --locked -p zen-expression -p zen-types` passed 148 tests and doctests. The 16-test Lane integration suite includes 865 existing CSV comparisons, signed widening and tail lengths through 513, layered validity, mixed addition, decimal rendering, linked dynamic results, repeated mask changes, ordered draws and segmented fault checks. It also passed with `--no-default-features --features regex-lite,arbitrary_precision`.
 - A separate differential harness read 28,828 expression cases from `753a5609` with UTC and a fixed clock. It compared exact values, dynamic renderings and error strings to this checkout's V1. There were 28,769 exact matches, including the first logical result of selected batches for compilable programs. 27,780 compatible cases also matched the first column result. Dedicated tests and the benchmark verify other rows and repeated selections.
 - On 29 large-map cases, two V1 runs also disagreed on iteration order. Lane returned the same multiset. V1 panicked during evaluation or rendering on 30 cases. Lane shared 23 panics involving invalid date formatting, extreme time zones, empty medians and negative random bounds. Seven empty-template cases completed in Lane. Panic counts are debug-profile observations.
 - Clippy across all targets needs `-A clippy::approx_constant` for three pre-existing literals in `tests/isolate.rs`. Clippy reported existing warnings outside the changed files. No engine tests or engine workloads are included.

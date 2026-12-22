@@ -19,15 +19,18 @@ use row::Row;
 #[derive(Default)]
 pub(super) struct Faults {
     rows: Vec<usize>,
+    failed_rows: Vec<usize>,
     errors: Vec<IsolateError>,
 }
 impl Faults {
     fn clear(&mut self) {
-        self.rows.clear();
+        for i in self.failed_rows.drain(..) {
+            self.rows[i] = 0
+        }
         self.errors.clear()
     }
     pub fn is_empty(&self) -> bool {
-        self.rows.is_empty()
+        self.failed_rows.is_empty()
     }
     #[inline]
     pub fn failed(&self, row: usize) -> bool {
@@ -54,6 +57,8 @@ impl Faults {
         if self.rows.len() <= row {
             self.rows.resize(row + 1, 0)
         }
+        debug_assert_eq!(self.rows[row], 0);
+        self.failed_rows.push(row);
         self.rows[row] = id;
     }
 }
@@ -106,8 +111,8 @@ impl<'a> Runner<'a> {
             self.columns(b, &b.program.body);
             let r = b.program.body.result;
             self.export(b, r, out);
-            if !self.faults.is_empty() {
-                out.mask(|i| !self.faults.failed(i))
+            for &i in &self.faults.failed_rows {
+                out.replace(i, Cell::Missing)
             }
         } else {
             let values = out.values();

@@ -804,3 +804,51 @@ fn facts_follow_the_syntax() {
     let range = Test::Range((Excluded(n(5)), Unbounded));
     assert_eq!(unary.tests.unwrap()[0].1, range);
 }
+
+#[test]
+fn closures_and_constant_tests_agree_over_columns_and_rows() {
+    let rows = [
+        json!({"rate":2,"day":"2024-01-31","xs":[{"v":1,"ok":true},{"v":2.50,"ok":false}]}),
+        json!({"rate":null,"day":null,"xs":[{"v":1,"ok":true}]}),
+        json!({"rate":"text","day":"2024-02-29","xs":[]}),
+        json!({"rate":1.0,"day":"2024-02-29T10:00:00Z","xs":[{"v":3,"ok":true},{"v":"bad","ok":"bad"}]}),
+        json!({"rate":7,"day":"nope","xs":[{"v":null,"ok":false},{"ok":"bad"}]}),
+        json!({"rate":true,"day":5,"xs":null}),
+        json!({}),
+    ];
+    for source in [
+        "map(xs, #.v * rate)",
+        "sum(map(xs, #.v + rate))",
+        "filter(xs, #.v >= rate)",
+        "count(xs, #.v == rate)",
+        "map(xs, map(xs, #.v == rate))",
+        "map(xs, len(day))",
+        "some(xs, #.ok)",
+        "all(xs, #.ok)",
+        "none(xs, #.ok)",
+        "one(xs, #.ok)",
+        "some(xs, #.v > rate)",
+        "rate in [1, 2, 'text', null, true]",
+        "rate not in [1, 2]",
+        "rate in [1..5)",
+        "rate not in (1..7]",
+        "max([rate, 3, 2.50])",
+        "min([rate, 1.0])",
+        "sum([rate, 1.0])",
+        "avg([rate, 1])",
+        "round(rate / 3, 2)",
+        "round(2.345, 2) + rate",
+        "round(rate, -1)",
+        "trunc(rate, 1)",
+        "d(day).isBefore(d('2024-02-15'))",
+        "d(day).diff(d('2024-01-01'), 'day')",
+        "rate == 2 ? number('bad') : 1",
+        "rate == 2 and number('bad') > 1",
+        "rate == null ? 1 : rate",
+        "(rate ?? 5) in [5]",
+    ] {
+        for rows in [&rows[..], &rows[..1], &rows[1..2], &rows[..0]] {
+            verify_rows(source, rows.into());
+        }
+    }
+}

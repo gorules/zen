@@ -2388,3 +2388,108 @@ async fn engine_runtime_defaults_are_inherited_and_overrides_are_local() {
     let response = engine.evaluate("price", row.into()).await.unwrap();
     assert_eq!(json!(response.result)["cost"], expected);
 }
+
+async fn agrees_with_v1(decision: &Decision, rows: &[Value]) {
+    let plan = decision.prepare().await.unwrap();
+    let batches = [rows.to_vec(), rows[..1].to_vec(), vec![]];
+    let mut run = plan.session();
+    for rows in &batches {
+        for options in [EvaluationOptions::default(), traced()] {
+            run.run(rows, options).await;
+            for (i, row) in rows.iter().enumerate() {
+                let expected = decision.evaluate(row.into()).await;
+                assert_eq!(
+                    run.result(i).map(|v| json!(v)).map_err(|e| e.to_string()),
+                    expected.map(|r| json!(r.result)).map_err(|e| e.to_string()),
+                    "{row}"
+                )
+            }
+        }
+    }
+}
+fn kinds() -> Vec<Value> {
+    [
+        json!("a"),
+        json!("other"),
+        json!(5),
+        json!(5.0),
+        json!(10),
+        json!(null),
+        json!(true),
+        json!({"k":1}),
+        json!([1]),
+        json!("2024-01-01"),
+    ]
+    .into_iter()
+    .map(|x| json!({"x":x,"y":3,"r":{"keep":1}}))
+    .chain([json!({"y":"bad"})])
+    .collect()
+}
+#[tokio::test]
+async fn table_classes_keep_kinds_errors_and_overlapping_outputs() {
+    for policy in ["first", "collect"] {
+        for tests in [
+            ["'a'", "5", "null"],
+            ["'a', 'b'", "[5..10)", ""],
+            ["not in ['a']", "> 5", "true"],
+            ["$ == 'a'", "$ + 1 > 5", "len($) > 1"],
+            ["", "", ""],
+        ] {
+            let rule = |i: usize| json!({"_id":i.to_string(),"x":tests[i],"y":if i==1 {"> 2"} else {""},"p":i.to_string(),"q":if i==2 {""} else {"y * 2"}});
+            let table = json!({"id":"t","name":"t","type":"decisionTableNode","content":{"hitPolicy":policy,"passThrough":policy=="first","inputs":[{"id":"x","name":"x","field":"x"},{"id":"y","name":"y","field":"y"}],"outputs":[{"id":"p","name":"p","field":"r.p"},{"id":"q","name":"q","field":"r.q"}],"rules":[rule(0),rule(1),rule(2)]}});
+            let d = chain(
+                vec![input_node(), table, output_node()],
+                &[("i", "t", None), ("t", "o", None)],
+            );
+            agrees_with_v1(&d, &kinds()).await;
+        }
+    }
+}
+#[tokio::test]
+async fn table_branches_join_when_no_rule_hits() {
+    let table = |id: &str, test: &str| json!({"id":id,"name":id,"type":"decisionTableNode","content":{"hitPolicy":"first","passThrough":true,"inputs":[{"id":"x","name":"x","field":"x"}],"outputs":[{"id":"p","name":"p","field":"rate"}],"rules":[{"_id":"1","x":test,"p":"7"}]}});
+    let route = json!({"id":"s","name":"s","type":"switchNode","content":{"hitPolicy":"first","statements":[{"id":"yes","condition":"x == 5"},{"id":"no","condition":""}]}});
+    let d = chain(
+        vec![
+            input_node(),
+            route,
+            table("a", "10"),
+            table("b", "'a'"),
+            calc("c", "(rate ?? 1) * 2"),
+            output_node(),
+        ],
+        &[
+            ("i", "s", None),
+            ("s", "a", Some("yes")),
+            ("s", "b", Some("no")),
+            ("a", "c", None),
+            ("b", "c", None),
+            ("c", "o", None),
+        ],
+    );
+    agrees_with_v1(&d, &kinds()).await;
+}
+#[tokio::test]
+async fn closures_read_fields_a_loop_only_passed_through() {
+    let each = json!({"id":"e","name":"e","type":"expressionNode","content":{"executionMode":"loop","passThrough":true,"inputField":"xs","outputPath":"xs","expressions":[{"id":"g","key":"gross","value":"price * 2"}]}});
+    let total = json!({"id":"t","name":"t","type":"expressionNode","content":{"expressions":[
+        {"id":"a","key":"sum","value":"sum(map(filter(xs, #.kind == 'k'), #.gross + #.extra.fee))"},
+        {"id":"b","key":"any","value":"some(xs, #.kind == want)"},
+        {"id":"c","key":"kinds","value":"map(xs, #.kind)"}]}});
+    let d = chain(
+        vec![input_node(), each, total, output_node()],
+        &[("i", "e", None), ("e", "t", None), ("t", "o", None)],
+    );
+    let item = |kind: Value, price: Value| json!({"kind":kind,"price":price,"extra":{"fee":0.50}});
+    agrees_with_v1(
+        &d,
+        &[
+            json!({"want":"k","xs":[item(json!("k"), json!(1)), item(json!("z"), json!(2.0))]}),
+            json!({"want":null,"xs":[item(json!(null), json!(1))]}),
+            json!({"want":"k","xs":[]}),
+            json!({"want":"k","xs":[{"kind":"k","price":3}]}),
+            json!({"want":"k","xs":[item(json!("k"), json!("bad"))]}),
+        ],
+    )
+    .await;
+}

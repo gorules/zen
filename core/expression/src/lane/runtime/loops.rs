@@ -4,22 +4,14 @@ use crate::lane::{builtins::Sum, compiler::Iteration};
 use crate::vm::interval::VmInterval;
 
 impl<'a> Runner<'a> {
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
     pub(super) fn iterate(
         &mut self,
         b: &Bound<'_, 'a>,
         it: &Iteration,
-        mut source: Cell<'a>,
+        source: Cell<'a>,
     ) -> Result<Cell<'a>> {
-        if let Cell::Owned(v) = &source {
-            if let Some(interval) = v.dynamic::<VmInterval>() {
-                source = Variable::from_array(
-                    interval
-                        .to_array()
-                        .ok_or_else(|| Kernel::unsupported("Begin"))?,
-                )
-                .into();
-            }
-        }
+        let source = Self::begin(source)?;
         let n = source
             .list_len()
             .ok_or_else(|| Kernel::unsupported("Begin"))?;
@@ -28,7 +20,8 @@ impl<'a> Runner<'a> {
         let mut sum = Sum::default();
         for index in 0..n {
             let item = source.element(index);
-            self.row.push_item(it.scope, item.clone());
+            let keep = (it.kind == Loop::Filter).then(|| item.clone());
+            self.row.push_item(it.scope, item);
             let result = self.block(b, &it.body);
             self.row.pop_item();
             let v = result?;
@@ -61,7 +54,7 @@ impl<'a> Runner<'a> {
                     if Kernel::boolean(&v, "JumpIfFalse")? {
                         count += 1usize;
                         if it.kind == Loop::Filter {
-                            values.push(item.materialize())
+                            values.push(keep.unwrap().materialize())
                         }
                     }
                 }
@@ -77,70 +70,107 @@ impl<'a> Runner<'a> {
         })
     }
 
-    /// A complete, ordered child domain can execute the same block once over
-    /// child columns. Segments restore the first item error for each parent.
-    pub(super) fn reduce_children(
+    fn begin(value: Cell<'a>) -> Result<Cell<'a>> {
+        if let Cell::Owned(v) = &value {
+            if let Some(interval) = v.dynamic::<VmInterval>() {
+                return Ok(Variable::from_array(
+                    interval
+                        .to_array()
+                        .ok_or_else(|| Kernel::unsupported("Begin"))?,
+                )
+                .into());
+            }
+        }
+        Ok(value)
+    }
+
+    /// Borrow contiguous lists directly. For record batches gather only the
+    /// item handles, in logical order, into reusable scratch.
+    pub(super) fn reduce(&mut self, b: &Bound<'_, 'a>, it: &Iteration, dst: usize, domain: Domain) {
+        let source = &self.vectors[it.input.index()];
+        if let columns::Location::Input(s) = source.location {
+            if let Some((offsets, child)) = b
+                .list(s)
+                .filter(|_| domain.mask.is_none() && self.faults.is_empty())
+            {
+                let items = Bound::new(b.program, (*child).into(), it.scope);
+                self.reduce_children(&items, it, offsets, dst);
+                return;
+            }
+        }
+        self.items.clear();
+        self.offsets.clear();
+        self.offsets.push(0);
+        for i in 0..b.len() {
+            if domain.active(i) && !self.faults.failed(i) {
+                match Self::begin(source.at(b, i)) {
+                    Ok(Cell::Owned(Variable::Array(a))) => self
+                        .items
+                        .extend(a.borrow().iter().cloned().map(Cell::from)),
+                    Ok(list) => {
+                        if let Some(n) = list.list_len() {
+                            self.items.extend((0..n).map(|j| list.element(j)))
+                        } else {
+                            self.faults.set(i, Kernel::unsupported("Begin"))
+                        }
+                    }
+                    Err(e) => self.faults.set(i, e),
+                }
+            }
+            self.offsets.push(self.items.len());
+        }
+        let rows = std::mem::take(&mut self.items);
+        let offsets = std::mem::take(&mut self.offsets);
+        let items = Bound::items(b.program, &rows, it.scope);
+        self.reduce_children(&items, it, &offsets, dst);
+        self.items = rows;
+        self.offsets = offsets;
+    }
+
+    fn reduce_children(
         &mut self,
-        b: &Bound<'_, 'a>,
+        items: &Bound<'_, 'a>,
         it: &Iteration,
         offsets: &[usize],
-        child: Column<'a>,
         dst: usize,
-    ) -> bool {
-        let items = Bound::new(b.program, child.into(), it.scope);
+    ) {
         let mut faults = std::mem::take(&mut self.children);
         faults.clear();
-        faults.resize_with(items.len(), || None);
         std::mem::swap(&mut faults, &mut self.faults);
-        self.columns(&items, &it.body);
+        self.columns(items, &it.body);
         std::mem::swap(&mut faults, &mut self.faults);
         let (out, input) = self.vectors.split_at_mut(dst + 1);
         let results = &input[it.body.result.index() - dst - 1];
-        if let Some(crate::lane::kernels::Numbers::Integers(values)) = results.numbers(&items) {
-            let totals = out[dst].output.integers();
-            totals.reserve(b.len());
-            for pair in offsets.windows(2) {
-                let Some(total) = values[pair[0]..pair[1]]
-                    .iter()
-                    .copied()
-                    .try_fold(0i64, i64::checked_add)
-                else {
-                    break;
-                };
-                totals.push(total);
-            }
-            if totals.len() == b.len() {
-                self.children = faults;
-                return false;
-            }
-        }
-        let totals = out[dst].output.decimals();
-        let mut failed = false;
-        for (row, pair) in offsets.windows(2).enumerate() {
+        let totals = &mut out[dst].output;
+        let n = offsets.len() - 1;
+        let base = self.faults.errors.len();
+        self.faults.errors.append(&mut faults.errors);
+        let mut sum = |row: usize| {
             let mut sum = Sum::default();
-            for (i, fault) in faults.iter_mut().enumerate().take(pair[1]).skip(pair[0]) {
-                if fault.is_some() {
-                    self.faults[row] = fault.take();
-                    break;
+            for i in offsets[row]..offsets[row + 1] {
+                if faults.failed(i) {
+                    self.faults.record(row, base + faults.rows[i]);
+                    return Cell::Missing;
                 }
-                sum.add(&results.at(&items, i));
+                sum.add(&results.at(items, i));
             }
-            let mut total = rust_decimal::Decimal::ZERO;
-            if self.faults[row].is_none() {
-                match sum.finish() {
-                    Ok(Cell::Number(n)) => total = n,
-                    Err(err) => self.faults[row] = Some(Box::new(err.into())),
-                    _ => unreachable!(),
-                }
+            sum.finish().unwrap_or_else(|err| {
+                self.faults.set(row, err);
+                Cell::Missing
+            })
+        };
+        match results.numbers(items) {
+            Some(crate::lane::kernels::Numbers::Integers(values)) if faults.is_empty() => {
+                totals.collect_integers(n, |row| {
+                    values[offsets[row]..offsets[row + 1]]
+                        .iter()
+                        .copied()
+                        .try_fold(0i64, i64::checked_add)
+                        .ok_or_else(|| sum(row))
+                });
             }
-            failed |= self.faults[row].is_some();
-            totals.push(total);
-        }
-        if failed {
-            let buffer = &mut out[dst].output;
-            buffer.mask(|i| self.faults[i].is_none());
+            _ => totals.collect_numeric(n, &mut sum),
         }
         self.children = faults;
-        failed
     }
 }

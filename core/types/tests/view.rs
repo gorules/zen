@@ -40,3 +40,26 @@ fn publishing_a_parent_invalidates_its_descendants() {
     assert_eq!(data.at(field, 0).number(), Some(3.into()));
     assert_eq!(first[0]["b"], 1);
 }
+
+#[test]
+fn exceptions_are_logical_cells_and_reset_on_reuse() {
+    let mut out = Output::new();
+    out.collect_numeric(5, |i| match i {
+        0 => ValueRef::Missing,
+        1 => ValueRef::Null,
+        3 => ValueRef::Text("other"),
+        _ => ValueRef::Number(i.into()),
+    });
+    assert!(matches!(out.base(), Column::Decimal(_)));
+    let selected = View::from(&out).select(&[3, 1, 3, 4, 0]);
+    assert_eq!(selected.at(0).text(), Some("other"));
+    assert!(matches!(selected.at(1), ValueRef::Null));
+    assert_eq!(selected.at(2).text(), Some("other"));
+    assert_eq!(selected.at(3).number(), Some(4.into()));
+    assert!(matches!(selected.at(4), ValueRef::Missing));
+    out.mask(|i| i != 3);
+    assert!(matches!(out.cells()[3], ValueRef::Missing));
+    out.collect_integers(2, |i| Ok(i as i64));
+    assert!(matches!(out.column(), Column::I64([0, 1])));
+    assert!(matches!(out.at(3), ValueRef::Missing));
+}

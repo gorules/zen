@@ -6,6 +6,7 @@ use smallvec::SmallVec;
 #[derive(Clone, Copy)]
 enum Source<'p, 'a> {
     Input(View<'a>),
+    Items(&'p [Cell<'a>]),
     Linked(&'p Storage<'a>, &'p Mapping),
 }
 
@@ -71,12 +72,21 @@ impl<'p, 'a> Bound<'p, 'a> {
             columns,
         }
     }
+    pub(super) fn items(program: &'p Program, rows: &'p [Cell<'a>], root: Slot) -> Self {
+        Self {
+            program,
+            source: Source::Items(rows),
+            root,
+            columns: SmallVec::new(),
+        }
+    }
     pub fn program(&self) -> &Program {
         self.program
     }
     pub fn len(&self) -> usize {
         match self.source {
             Source::Input(v) => v.len(),
+            Source::Items(rows) => rows.len(),
             Source::Linked(s, _) => s.len(),
         }
     }
@@ -86,7 +96,7 @@ impl<'p, 'a> Bound<'p, 'a> {
     pub(super) fn column(&self, s: Slot) -> Option<Column<'_>> {
         match self.source {
             Source::Input(v) if matches!(v.selection(), Selection::All) => self.columns[s.index()],
-            Source::Input(_) => None,
+            Source::Input(_) | Source::Items(_) => None,
             Source::Linked(storage, map) => {
                 storage.column(map[s]).filter(|c| c.len() >= self.len())
             }
@@ -112,6 +122,7 @@ impl<'p, 'a> Bound<'p, 'a> {
         }
     }
     /// Flat row leaves do not need a cached parent or an owned record.
+    #[inline]
     pub(super) fn load(&self, s: Slot, mode: Lookup, row: usize) -> Option<Result<Cell<'a>>> {
         let Source::Input(view) = self.source else {
             return self.direct(s, row).map(Ok);
@@ -154,26 +165,62 @@ impl<'p, 'a> Bound<'p, 'a> {
         mode: Lookup,
         out: &mut Output<'a>,
         faults: &mut Faults,
+        domain: Domain,
+        prefixes: &mut Vec<Vec<Cell<'a>>>,
     ) -> bool {
-        let Source::Input(view) = self.source else {
-            return false;
-        };
-        let path = &self.program.slots()[s];
-        if !self.columns.is_empty() || path.parent != self.root {
+        if !self.columns.is_empty() || s == self.root {
             return false;
         }
+        let slots = self.program.slots();
+        let path = &slots[s];
         let Step::Field(key) = &path.step else {
             return false;
         };
-        let mut hint = s.index().saturating_sub(1);
-        out.collect_numeric(view.len(), |i| {
-            if faults[i].is_some() {
-                return Cell::Missing;
+        let mut hint = s.index().saturating_sub(self.root.index() + 1);
+        let parents = if path.parent == self.root {
+            None
+        } else {
+            // Cache only complete projections. Masked arms must never consume
+            // placeholders from a sibling that skipped some of these rows.
+            if domain.mask.is_some() {
+                return false;
             }
-            Self::field(view, i, key, mode, &mut hint).unwrap_or_else(|err| {
-                faults[i] = Some(Box::new(err.into()));
-                Cell::Missing
-            })
+            let p = path.parent;
+            if slots[p].parent != self.root {
+                return false;
+            }
+            let Step::Field(name) = &slots[p].step else {
+                return false;
+            };
+            if prefixes.len() <= p.index() {
+                prefixes.resize_with(p.index() + 1, Vec::new)
+            }
+            let parents = &mut prefixes[p.index()];
+            if parents.is_empty() {
+                let mut pos = p.index().saturating_sub(self.root.index() + 1);
+                parents.extend((0..domain.len).map(|i| match self.source {
+                    Source::Input(v) => v.field(i, name, &mut pos).unwrap_or_default(),
+                    Source::Items(rows) => rows[i].field_at(name, &mut pos),
+                    Source::Linked(..) => unreachable!(),
+                }));
+            }
+            Some(parents.as_slice())
+        };
+        out.collect_numeric(domain.len, |i| {
+            if !domain.active(i) || faults.failed(i) {
+                return Cell::Number(rust_decimal::Decimal::ZERO);
+            }
+            if let Some(rows) = parents {
+                return rows[i].field_at(key, &mut hint);
+            }
+            match self.source {
+                Source::Input(v) => Self::field(v, i, key, mode, &mut hint).unwrap_or_else(|e| {
+                    faults.set(i, e);
+                    Cell::Missing
+                }),
+                Source::Items(rows) => rows[i].field_at(key, &mut hint),
+                Source::Linked(..) => unreachable!(),
+            }
         });
         true
     }
@@ -209,12 +256,14 @@ impl<'p, 'a> Bound<'p, 'a> {
     }
     pub(super) fn addressed(&self, s: Slot) -> bool {
         match self.source {
+            Source::Items(_) => s == self.root,
             Source::Input(_) => self.columns.get(s.index()).is_some_and(Option::is_some),
             Source::Linked(..) => true,
         }
     }
     pub(super) fn direct(&self, s: Slot, row: usize) -> Option<Cell<'a>> {
         match self.source {
+            Source::Items(rows) => (s == self.root).then(|| rows[row].clone()),
             Source::Input(v) if self.columns.is_empty() => (s == self.root).then(|| v.at(row)),
             Source::Input(v) => self.columns[s.index()]
                 .map(|c| v.physical(row).map(|i| c.at(i)).unwrap_or_default()),
@@ -224,6 +273,7 @@ impl<'p, 'a> Bound<'p, 'a> {
     pub(super) fn record(&self, row: usize) -> bool {
         match self.source {
             Source::Input(v) => v.at(row).is_record(),
+            Source::Items(rows) => rows[row].is_record(),
             Source::Linked(..) => true,
         }
     }
@@ -233,7 +283,7 @@ impl<'p, 'a> Bound<'p, 'a> {
                 matches!(v.column(), Column::Struct(_))
                     || v.len() > 1 && matches!(v.column(), Column::Any(_) | Column::Json(_))
             }
-            Source::Linked(..) => true,
+            Source::Linked(..) | Source::Items(_) => true,
         }
     }
 }

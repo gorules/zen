@@ -262,6 +262,17 @@ impl<'a> Compiler<'a> {
                         mode = Lookup::Identifier
                     }
                     self.note(Access::Read(s), mode == Lookup::Original);
+                    // Adjacent reads of the same live sibling need one load.
+                    if let Some(Instruction {
+                        dst: prev,
+                        op: Op::Read(slot, lookup),
+                    }) = code.last()
+                    {
+                        if prev.index() + 1 == dst.index() && *slot == s && *lookup == mode {
+                            self.next -= 1;
+                            return Ok(*prev);
+                        }
+                    }
                     Op::Read(s, mode)
                 } else if let Node::Member { node, property } = n {
                     let a = self.node(node, code)?;

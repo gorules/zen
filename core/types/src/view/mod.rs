@@ -86,6 +86,19 @@ impl<'a> ValueRef<'a> {
         }
         .unwrap_or_default()
     }
+    /// The position is a hint, checked against the key even for equal-sized records.
+    #[inline]
+    pub fn field_at(&self, key: &str, position: &mut usize) -> Self {
+        match self {
+            Self::Owned(Variable::Object(o)) => o
+                .borrow()
+                .get_positioned(key, position)
+                .cloned()
+                .map(Self::from)
+                .unwrap_or_default(),
+            _ => self.field(key),
+        }
+    }
     pub fn element(&self, i: usize) -> Self {
         match self {
             Self::List(c, r) if i < r.len() => Some(c.at(r.start + i)),
@@ -157,6 +170,7 @@ pub enum Column<'a> {
     Any(&'a [Variable]),
     Json(&'a [Value]),
     Refs(&'a [ValueRef<'a>]),
+    Overlay(&'a Output<'a>),
     Struct(&'a Columns<'a>),
     List(&'a [usize], &'a Column<'a>),
     Nullable(&'a Column<'a>, &'a [bool]),
@@ -172,6 +186,7 @@ impl<'a> Column<'a> {
             Self::Any(v) => v.len(),
             Self::Json(v) => v.len(),
             Self::Refs(v) => v.len(),
+            Self::Overlay(o) => o.len(),
             Self::Struct(c) => c.len(),
             Self::List(o, _) | Self::Utf8(o, _) => o.len().saturating_sub(1),
             Self::Nullable(v, _) | Self::Present(v, _) => v.len(),
@@ -192,6 +207,7 @@ impl<'a> Column<'a> {
             Self::Any(v) => v[i].clone().into(),
             Self::Json(v) => (&v[i]).into(),
             Self::Refs(v) => v[i].clone(),
+            Self::Overlay(o) => o.at(i),
             Self::Struct(c) => ValueRef::Record(c, i),
             Self::List(o, child) if o[i] <= o[i + 1] && o[i + 1] <= child.len() => {
                 ValueRef::List(child, o[i]..o[i + 1])

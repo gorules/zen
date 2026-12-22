@@ -73,6 +73,17 @@ impl Call {
         if let Kind::Function(FunctionKind::Internal(f)) = &self.kind {
             let first = args.first().map(|r| get(*r));
             match (f, first) {
+                (F::Type, Some(v)) if v.is_record() => return Ok(Cell::Text("object")),
+                (F::Type, Some(v)) if v.list_len().is_some() => return Ok(Cell::Text("array")),
+                (F::Bool | F::IsNumeric, Some(v)) if v.is_record() || v.list_len().is_some() => {
+                    return Ok(Cell::Bool(matches!(f, F::Bool)))
+                }
+                (F::Keys, Some(v)) if v.list_len().is_some() => {
+                    let indices = (0..v.list_len().unwrap())
+                        .map(|i| Variable::Number(i.into()))
+                        .collect();
+                    return Ok(Variable::from_array(indices).into());
+                }
                 (F::Len, Some(v)) => {
                     if let Some(n) = v.list_len().or_else(|| v.text().map(str::len)) {
                         return Ok(Cell::Number(n.into()));
@@ -93,9 +104,22 @@ impl Call {
                 _ => {}
             }
         }
-        let values: SmallVec<[Variable; 4]> = args.iter().map(|r| get(*r).materialize()).collect();
+        let scratch: SmallVec<[Variable; 4]>;
+        let borrowed = match args {
+            [r] => match get(*r) {
+                Cell::Owned(v) => Some(std::slice::from_ref(v)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let values = if let Some(values) = borrowed {
+            values
+        } else {
+            scratch = args.iter().map(|r| get(*r).materialize()).collect();
+            scratch.as_slice()
+        };
         self.definition
-            .call(Arguments(&values))
+            .call(Arguments(values))
             .map(Cell::from)
             .map_err(|e| {
                 let (op, label) = match self.kind {

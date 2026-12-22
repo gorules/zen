@@ -342,3 +342,143 @@ fn csv_oracle() {
     }
     println!("{count} expression CSV cases");
 }
+
+fn verify_rows<'a>(src: &str, view: View<'a>) -> Output<'a> {
+    let v1 = compile_expression(src).unwrap();
+    let p = Program::standard(src).unwrap();
+    let mut r = Runner::new();
+    let mut out = Output::new();
+    r.run(&p.bind(view), &mut out);
+    assert_eq!(out.len(), view.len());
+    for i in 0..view.len() {
+        let got = r.error(i).map_or_else(
+            || Ok(out.at(i).materialize()),
+            |e| {
+                assert!(matches!(out.at(i), ValueRef::Missing));
+                Err(e.to_string())
+            },
+        );
+        let expected = v1
+            .evaluate(view.at(i).materialize())
+            .map_err(|e| e.to_string());
+        assert_eq!(got, expected, "{src} at {i}");
+    }
+    out
+}
+
+#[test]
+fn guarded_operands_keep_numeric_neighbors_and_first_faults() {
+    let mixed: Vec<_> = [
+        json!(5),
+        json!(null),
+        json!(true),
+        json!("left"),
+        json!({"x":1}),
+        json!(9),
+    ]
+    .into_iter()
+    .map(Variable::from)
+    .collect();
+    let other: Vec<_> = [
+        json!(3),
+        json!(2),
+        json!(0),
+        json!("right"),
+        json!([]),
+        json!(1),
+    ]
+    .into_iter()
+    .map(Variable::from)
+    .collect();
+    let data = Column::I64(&[1, 2, 3, 4, 5, 6]);
+    let nullable = Column::Nullable(&data, &[true, true, false, true, false, true]);
+    let c = Columns::new(6)
+        .with("x", Column::Any(&mixed))
+        .with("y", Column::Any(&other))
+        .with(
+            "z",
+            Column::Present(&nullable, &[true, false, true, true, true, true]),
+        )
+        .with(
+            "active",
+            Column::Bool(&[true, false, false, true, false, true]),
+        );
+    for src in [
+        "x + y",
+        "x * y + z",
+        "x * 2 + (z - 1)",
+        "z * 3 + 1",
+        "x == y",
+        "x >= y",
+        "active ? x + y : 4",
+        "(active ? x * y : 3) + 1",
+        "(z / 0) ?? 4",
+        "x == null ? 5 : x * 2",
+    ] {
+        let out = verify_rows(src, (&c).into());
+        if src == "z * 3 + 1" {
+            assert!(matches!(out.base(), Column::I64(_)))
+        }
+        if src == "x + y" || src == "x * y + z" {
+            assert!(matches!(out.base(), Column::Decimal(_)))
+        }
+        verify_rows(src, View::from(&c).select(&[4, 3, 0, 1, 3, 2, 5, 0]));
+    }
+}
+
+#[test]
+fn dense_tails_and_signed_widening() {
+    for n in [0usize, 1, 2, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 513] {
+        let x: Vec<_> = (0..n)
+            .map(|i| [i64::MAX, i64::MIN, 0, -1, 7, -3, i64::MAX][i % 7])
+            .collect();
+        let y: Vec<_> = (0..n)
+            .map(|i| [1, 1, i64::MIN, -1, 4, i64::MAX, i64::MAX][i % 7])
+            .collect();
+        let c = Columns::new(n)
+            .with("x", Column::I64(&x))
+            .with("y", Column::I64(&y));
+        for src in [
+            "x + y",
+            "x - y",
+            "x * y",
+            "x + 1",
+            "1 - x",
+            "x - 1",
+            "x * 2",
+            "x + x",
+            "(x + y) - 1",
+            "x * y + 1",
+        ] {
+            let out = verify_rows(src, (&c).into());
+            assert!(matches!(out.base(), Column::I64(_)), "{src} {n}");
+        }
+    }
+}
+
+#[test]
+fn record_projection_and_nested_faults() {
+    let rows = vec![
+        json!({"a":{"x":2,"y":5},"orders":[{"x":1},{"x":2}]}),
+        json!({"a":{"y":3,"x":4},"orders":[{"x":null},{"x":"bad"}]}),
+        json!({"a":{"z":4},"orders":[]}),
+        json!({"a":null,"orders":[{"x":10}]}),
+    ];
+    let vars: Vec<_> = rows.iter().map(Variable::from).collect();
+    for view in [View::from(&rows), View::from(&vars)] {
+        for src in [
+            "a.x * a.y + a.x",
+            "sum(map(orders, #.x * 2)) + 1",
+            "a.x * 3 + sum(map(orders, #.x * 2))",
+            "a.x == 2 ? sum(map(orders, #.x * 2)) : 1",
+            "sum(map(orders, #.x > 0 ? #.x * 2 : 0))",
+            "type(orders)",
+            "bool(orders)",
+            "isNumeric(orders)",
+            "len(keys(orders))",
+            "orders[0:]",
+        ] {
+            verify_rows(src, view.select(&[2, 3, 1, 0, 1, 2]));
+        }
+    }
+}

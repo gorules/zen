@@ -139,17 +139,21 @@ impl Kernel {
                     return Self::math(kind, *x, *y);
                 }
                 if kind == A::Add {
-                    if let (Some(x), Some(y)) = (Self::textual(a), Self::textual(b)) {
-                        let mut s = String::with_capacity(x.len() + y.len());
-                        s.push_str(x);
-                        s.push_str(y);
-                        return Ok(V::String(s.into()).into());
+                    if let Some(value) = Self::concat(a, b) {
+                        return Ok(value);
                     }
                 }
                 Err(Self::unsupported(Self::name(kind)))
             }
             _ => unreachable!(),
         }
+    }
+    fn concat<'a>(a: &Cell, b: &Cell) -> Option<Cell<'a>> {
+        let (x, y) = (Self::textual(a)?, Self::textual(b)?);
+        let mut s = String::with_capacity(x.len() + y.len());
+        s.push_str(x);
+        s.push_str(y);
+        Some(V::String(s.into()).into())
     }
     pub fn compare(c: C, order: Ordering) -> bool {
         match c {
@@ -215,22 +219,33 @@ impl Kernel {
             A::Power => "Exponent",
         }
     }
-    pub fn math<'a>(kind: A, x: Decimal, y: Decimal) -> Result<Cell<'a>> {
-        let n = match kind {
+    #[inline(always)]
+    pub fn decimal(kind: A, x: Decimal, y: Decimal) -> Option<Decimal> {
+        match kind {
             A::Add => x.checked_add(y),
             A::Subtract => x.checked_sub(y),
             A::Multiply => x.checked_mul(y),
-            A::Divide => return Ok(x.checked_div(y).map(Cell::Number).unwrap_or(Cell::Null)),
-            A::Modulus => return Ok(x.checked_rem(y).map(Cell::Number).unwrap_or(Cell::Null)),
-            A::Power => {
-                return x
-                    .checked_powd(y)
-                    .or_else(|| Decimal::from_f64(x.to_f64()?.powf(y.to_f64()?)))
-                    .map(Cell::Number)
-                    .ok_or_else(|| Self::error("Exponent", "Failed to calculate exponent"))
-            }
-        };
-        n.map(Cell::Number)
-            .ok_or_else(|| Self::error(Self::name(kind), "Number overflow"))
+            A::Divide => x.checked_div(y),
+            A::Modulus => x.checked_rem(y),
+            A::Power => Self::power(x, y),
+        }
+    }
+    fn power(x: Decimal, y: Decimal) -> Option<Decimal> {
+        x.checked_powd(y)
+            .or_else(|| Decimal::from_f64(x.to_f64()?.powf(y.to_f64()?)))
+    }
+    #[cold]
+    pub fn arithmetic_exception<'a>(kind: A) -> Result<Cell<'a>> {
+        match kind {
+            A::Divide | A::Modulus => Ok(Cell::Null),
+            A::Power => Err(Self::error("Exponent", "Failed to calculate exponent")),
+            _ => Err(Self::error(Self::name(kind), "Number overflow")),
+        }
+    }
+    pub fn math<'a>(kind: A, x: Decimal, y: Decimal) -> Result<Cell<'a>> {
+        match Self::decimal(kind, x, y) {
+            Some(n) => Ok(Cell::Number(n)),
+            None => Self::arithmetic_exception(kind),
+        }
     }
 }

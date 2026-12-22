@@ -27,7 +27,7 @@ fn median(mut f: impl FnMut()) -> f64 {
 }
 
 fn main() {
-    println!("case,rows,compile_ns,bind_ns,one_ns,batch_ns,column_ns,v1_ns");
+    println!("case,rows,compile_ns,bind_ns,one_ns,batch_ns,column_ns,v1_ns,bind_one_ns");
     for n in [1usize, 32, 512, 8192] {
         for (case, source) in [
             ("flat", "price * quantity + 1"),
@@ -37,6 +37,15 @@ fn main() {
             ("selected", "price * quantity + 1"),
             ("mixed", "price * quantity + 1"),
             ("nested", "sum(map(orders, #.price * #.quantity))"),
+            ("nullable", "price * quantity + 1"),
+            ("hetero", "price * quantity + 1"),
+            ("add", "price + quantity - 1"),
+            (
+                "prefix",
+                "customer.price * customer.quantity + customer.price",
+            ),
+            ("double", "price + price"),
+            ("shape", "type(orders)"),
             ("guard", "quantity > 2 ? price * quantity : 0"),
         ] {
             let price: Vec<_> = (0..n)
@@ -62,13 +71,24 @@ fn main() {
                     }
                 })
                 .collect();
+            let valid: Vec<_> = mixed.iter().map(|v| !matches!(v, Variable::Null)).collect();
+            let hetero: Vec<_> = price
+                .iter()
+                .map(|&p| match p % 11 {
+                    0 => Variable::Null,
+                    1 => Variable::Bool(false),
+                    2 => Variable::String("3".into()),
+                    3 => Variable::empty_object(),
+                    _ => Variable::Number(p.into()),
+                })
+                .collect();
             let offsets: Vec<_> = (0..=n).map(|i| 4 * i).collect();
             let p: Vec<_> = (1..=(4 * n) as i64).collect();
             let q = vec![2i64; n * 4];
             let select: Vec<_> = (0..n).map(|i| n - 1 - (i / 2)).collect();
             let rows: Vec<_> = (0..n)
                 .map(|i| {
-                    if case == "nested" {
+                    if matches!(case, "nested" | "shape") {
                         let orders: Vec<_> = (i * 4..i * 4 + 4)
                             .map(|j| json!({"price":p[j],"quantity":q[j]}))
                             .collect();
@@ -76,7 +96,15 @@ fn main() {
                     }
                     let i = if case == "selected" { select[i] } else { i };
                     let v = Variable::from(json!({"price":price[i],"quantity":qty[i]}));
-                    if case == "mixed" {
+                    if case == "prefix" {
+                        return Variable::from(
+                            json!({"customer":{"price":price[i],"quantity":qty[i]}}),
+                        );
+                    }
+                    if case == "hetero" {
+                        v.dot_insert("price", hetero[i].clone());
+                    }
+                    if matches!(case, "mixed" | "nullable") {
                         v.dot_insert("price", mixed[i].clone());
                     }
                     if case == "decimal" {
@@ -98,15 +126,26 @@ fn main() {
                 .with("price", Column::I64(&p))
                 .with("quantity", Column::I64(&q));
             let child = Column::Struct(&children);
+            let prices = Column::I64(&price);
             let column = match case {
+                "nullable" => Column::Nullable(&prices, &valid),
+                "hetero" => Column::Any(&hetero),
                 "decimal" => Column::Decimal(&decimals),
                 "mixed" => Column::Any(&mixed),
                 _ => Column::I64(&price),
             };
+            let customer = Columns::new(n)
+                .with("price", prices)
+                .with("quantity", Column::I64(&qty));
             let cols = Columns::new(n)
                 .with("price", column)
                 .with("quantity", Column::I64(&qty))
                 .with("orders", Column::List(&offsets, &child));
+            let cols = if case == "prefix" {
+                Columns::new(n).with("customer", Column::Struct(&customer))
+            } else {
+                cols
+            };
             let view = if case == "selected" {
                 View::from(&cols).select(&select)
             } else {
@@ -121,29 +160,49 @@ fn main() {
             });
             let mut runner = Runner::new();
             let mut out = Output::new();
-            let one = median(|| {
+            let singles: Vec<_> = rows.iter().map(|row| prog.bind(row)).collect();
+            let records = prog.bind(&rows);
+            let bound = prog.bind(view);
+            let expected: Vec<_> = rows
+                .iter()
+                .map(|row| expression.evaluate(row.clone()).map_err(|e| e.to_string()))
+                .collect();
+            for (i, single) in singles.iter().enumerate() {
+                let actual = runner
+                    .one(single)
+                    .map(|v| v.materialize())
+                    .map_err(|e| e.to_string());
+                assert_eq!(actual, expected[i], "single {case} at {i}");
+            }
+            for binding in [&records, &bound] {
+                runner.run(binding, &mut out);
+                assert_eq!(out.len(), n);
+                for (i, want) in expected.iter().enumerate() {
+                    let actual = runner
+                        .error(i)
+                        .map_or_else(|| Ok(out.at(i).materialize()), |e| Err(e.to_string()));
+                    assert_eq!(&actual, want, "{case} at {i}");
+                }
+            }
+            let bind_one = median(|| {
                 for row in &rows {
                     black_box(runner.one(&prog.bind(row)).is_ok());
                 }
             }) / size;
+            let one = median(|| {
+                for binding in &singles {
+                    black_box(runner.one(binding).is_ok());
+                }
+            }) / size;
             let batch = median(|| {
-                runner.run(&prog.bind(&rows), &mut out);
+                runner.run(&records, &mut out);
                 black_box(&out);
             }) / size;
-            let bound = prog.bind(view);
-            runner.run(&bound, &mut out);
-            for (i, row) in rows.iter().enumerate() {
-                let expected = expression.evaluate(row.clone()).map_err(|e| e.to_string());
-                let actual = runner
-                    .error(i)
-                    .map_or_else(|| Ok(out.at(i).materialize()), |e| Err(e.to_string()));
-                assert_eq!(actual, expected, "{case} at {i}");
-            }
             let column = median(|| {
                 runner.run(&bound, &mut out);
                 black_box(&out);
             }) / size;
-            println!("{case},{n},{compile:.1},{bind:.1},{one:.2},{batch:.2},{column:.2},{v1:.2}");
+            println!("{case},{n},{compile:.1},{bind:.1},{one:.2},{batch:.2},{column:.2},{v1:.2},{bind_one:.2}");
         }
     }
 }

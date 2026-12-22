@@ -14,7 +14,60 @@ pub use bind::Bound;
 use columns::Vector;
 use row::Row;
 
-type Faults = Vec<Option<Box<IsolateError>>>;
+/// Zero denotes a live row. Allocate the index only on the first fault.
+/// Identical type errors in one instruction can share one diagnostic.
+#[derive(Default)]
+pub(super) struct Faults {
+    rows: Vec<usize>,
+    errors: Vec<IsolateError>,
+}
+impl Faults {
+    fn clear(&mut self) {
+        self.rows.clear();
+        self.errors.clear()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+    #[inline]
+    pub fn failed(&self, row: usize) -> bool {
+        self.rows.get(row).is_some_and(|&id| id != 0)
+    }
+    fn error(&self, row: usize) -> Option<&IsolateError> {
+        self.errors.get(self.rows.get(row)?.checked_sub(1)?)
+    }
+    #[inline]
+    pub fn set(&mut self, row: usize, e: impl Into<IsolateError>) {
+        self.share(row, &mut 0, || e.into());
+    }
+    pub fn share(&mut self, row: usize, id: &mut usize, make: impl FnOnce() -> IsolateError) {
+        if self.failed(row) {
+            return;
+        }
+        if *id == 0 {
+            self.errors.push(make());
+            *id = self.errors.len()
+        }
+        self.record(row, *id);
+    }
+    fn record(&mut self, row: usize, id: usize) {
+        if self.rows.len() <= row {
+            self.rows.resize(row + 1, 0)
+        }
+        self.rows[row] = id;
+    }
+}
+#[derive(Clone, Copy)]
+pub(super) struct Domain<'m> {
+    pub len: usize,
+    pub mask: Option<(&'m [bool], bool)>,
+}
+impl Domain<'_> {
+    #[inline]
+    pub fn active(self, i: usize) -> bool {
+        self.mask.is_none_or(|(flags, active)| flags[i] == active)
+    }
+}
 
 /// Reusable scratch. Borrowed results last as long as the input. One failure
 /// affects only its logical row, including repeated physical indices.
@@ -25,6 +78,9 @@ pub struct Runner<'a> {
     row: Row<'a>,
     faults: Faults,
     children: Faults,
+    prefixes: Vec<Vec<Cell<'a>>>,
+    items: Vec<Cell<'a>>,
+    offsets: Vec<usize>,
     spare: Output<'a>,
 }
 impl<'a> Runner<'a> {
@@ -32,7 +88,7 @@ impl<'a> Runner<'a> {
         Self::default()
     }
     pub fn error(&self, row: usize) -> Option<&IsolateError> {
-        self.faults.get(row)?.as_deref()
+        self.faults.error(row)
     }
     pub fn one(&mut self, b: &Bound<'_, 'a>) -> std::result::Result<Cell<'a>, IsolateError> {
         assert_eq!(b.len(), 1);
@@ -44,12 +100,15 @@ impl<'a> Runner<'a> {
         let n = b.len();
         self.cells.resize(b.program.count, Cell::Missing);
         self.faults.clear();
-        self.faults.resize_with(n, || None);
         if !b.program.ordered && b.columnar() && b.program.dollar.is_none() {
             self.vectors.resize_with(b.program.count, Vector::default);
+            self.prefixes.iter_mut().for_each(Vec::clear);
             self.columns(b, &b.program.body);
             let r = b.program.body.result;
             self.export(b, r, out);
+            if !self.faults.is_empty() {
+                out.mask(|i| !self.faults.failed(i))
+            }
         } else {
             let values = out.values();
             values.reserve(n);
@@ -57,7 +116,7 @@ impl<'a> Runner<'a> {
                 match self.evaluate_row(b, i) {
                     Ok(v) => values.push(v),
                     Err(e) => {
-                        self.faults[i] = Some(Box::new(e));
+                        self.faults.set(i, e);
                         values.push(Cell::Missing)
                     }
                 }
@@ -91,13 +150,19 @@ impl<'a> Runner<'a> {
         }
         Ok(v)
     }
-    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
+    #[inline]
     fn block(&mut self, b: &Bound<'_, 'a>, block: &Block) -> Result<Cell<'a>> {
-        for inst in &block.code {
+        let (last, body) = block.code.split_last().expect("expression has a result");
+        for inst in body {
             self.cells[inst.dst.index()] = self.scalar(b, &inst.op)?;
         }
-        Ok(std::mem::take(&mut self.cells[block.result.index()]))
+        self.scalar(b, &last.op)
     }
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
+    fn nested(&mut self, b: &Bound<'_, 'a>, block: &Block) -> Result<Cell<'a>> {
+        self.block(b, block)
+    }
+    #[inline]
     fn scalar(&mut self, b: &Bound<'_, 'a>, op: &Op) -> Result<Cell<'a>> {
         let cells = &self.cells;
         let get = |r: Reg| &cells[r.index()];
@@ -117,9 +182,16 @@ impl<'a> Runner<'a> {
             Op::Binary(op, a, c) => Kernel::binary(*op, get(*a), get(*c))?,
             Op::Interval(l, r, a, c) => Kernel::interval(*l, *r, get(*a), get(*c))?,
             Op::LastIndex(a) => {
-                let v = internal::imp::len(Arguments(&[get(*a).materialize()]))
-                    .map_err(|e| Kernel::error("Len", e.to_string()))?;
-                Cell::Number(v.as_number().unwrap() - rust_decimal::Decimal::ONE)
+                let value = get(*a);
+                let len = if let Some(n) = value.list_len().or_else(|| value.text().map(str::len)) {
+                    n.into()
+                } else {
+                    internal::imp::len(Arguments(&[value.materialize()]))
+                        .map_err(|e| Kernel::error("Len", e.to_string()))?
+                        .as_number()
+                        .unwrap()
+                };
+                Cell::Number(len - rust_decimal::Decimal::ONE)
             }
             Op::Slice(a, f, t) => Kernel::slice(get(*a), get(*f), get(*t))?,
             Op::Array(args) => {
@@ -167,7 +239,7 @@ impl<'a> Runner<'a> {
                         rhs
                     }
                 };
-                self.block(b, chosen)?
+                self.nested(b, chosen)?
             }
             Op::Iterate(it) => self.iterate(b, it, get(it.input).clone())?,
             Op::BeginAssignments(build) => {

@@ -101,7 +101,14 @@ impl<'a> Runner<'a> {
         out.integers().resize(n, 0);
         for (active, arm) in [(true, yes), (false, no)] {
             self.execute_columns(b, arm, Some((flags, active)));
-            let result = &self.vectors[arm.result.index()];
+            let result = &mut self.vectors[arm.result.index()];
+            if active
+                && matches!(result.location, Location::Buffer)
+                && matches!(result.output.base(), Column::I64(_) | Column::Decimal(_))
+            {
+                std::mem::swap(&mut result.output, &mut out);
+                continue;
+            }
             if let Some(nums) = result.numbers(b) {
                 if nums.is_integer() && matches!(out.column(), Column::I64(_)) {
                     let values = out.integer_buffer().unwrap();
@@ -113,10 +120,9 @@ impl<'a> Runner<'a> {
                     continue;
                 }
             }
-            let values = out.cells();
-            for i in 0..n {
-                if flags[i] == active {
-                    values[i] = result.at(b, i)
+            for (i, &flag) in flags[..n].iter().enumerate() {
+                if flag == active && !self.faults.failed(i) {
+                    out.replace(i, result.at(b, i))
                 }
             }
         }
@@ -128,9 +134,8 @@ impl<'a> Runner<'a> {
         self.execute_columns(b, block, None)
     }
     fn execute_columns(&mut self, b: &Bound<'_, 'a>, block: &Block, mask: Option<(&[bool], bool)>) {
-        let inactive = |i: usize| mask.is_some_and(|(flags, active)| flags[i] != active);
         let n = b.len();
-        let mut failed = false;
+        let domain = Domain { len: n, mask };
         for inst in &block.code {
             let d = inst.dst.index();
             self.vectors[d].location = Location::Buffer;
@@ -147,39 +152,36 @@ impl<'a> Runner<'a> {
                     continue;
                 }
                 Op::Read(slot, mode)
-                    if mask.is_none()
-                        && b.project(
-                            *slot,
-                            *mode,
-                            &mut self.vectors[d].output,
-                            &mut self.faults,
-                        ) =>
+                    if b.project(
+                        *slot,
+                        *mode,
+                        &mut self.vectors[d].output,
+                        &mut self.faults,
+                        domain,
+                        &mut self.prefixes,
+                    ) =>
                 {
                     continue
                 }
-                Op::Binary(kind, x, y) if !failed => {
+                Op::Binary(kind, x, y) => {
                     let (dst, src) = self.vectors.split_at_mut(d + 1);
                     let nums = |r: Reg| src[r.index() - d - 1].numbers(b);
                     if let (Some(a), Some(c)) = (nums(*x), nums(*y)) {
-                        if Numbers::run(*kind, a, c, n, &mut dst[d].output, mask) {
+                        if Numbers::run(*kind, a, c, domain, &mut dst[d].output, &mut self.faults) {
                             continue;
                         }
                     }
                 }
-                Op::Branch(r, branch) if mask.is_none() && !failed => {
+                Op::Branch(r, branch) if mask.is_none() => {
                     if let Branch::If(yes, no) = branch.as_ref() {
                         if self.conditional(b, *r, yes, no, d) {
                             continue;
                         }
                     }
                 }
-                Op::Iterate(it) if mask.is_none() && !failed && it.sum && it.independent => {
-                    if let Location::Input(s) = self.vectors[it.input.index()].location {
-                        if let Some((offsets, items)) = b.list(s) {
-                            failed = self.reduce_children(b, it, offsets, *items, d);
-                            continue;
-                        }
-                    }
+                Op::Iterate(it) if it.sum && it.independent => {
+                    self.reduce(b, it, d, domain);
+                    continue;
                 }
                 _ => {}
             }
@@ -190,12 +192,11 @@ impl<'a> Runner<'a> {
                 let a = &self.vectors[x.index()];
                 let c = &self.vectors[y.index()];
                 output.collect_numeric(n, |i| {
-                    if inactive(i) || self.faults[i].is_some() {
+                    if !domain.active(i) || self.faults.failed(i) {
                         return Cell::Missing;
                     }
                     Kernel::binary(kind, &a.at(b, i), &c.at(b, i)).unwrap_or_else(|e| {
-                        self.faults[i] = Some(Box::new(e.into()));
-                        failed = true;
+                        self.faults.set(i, e);
                         Cell::Missing
                     })
                 });
@@ -205,7 +206,7 @@ impl<'a> Runner<'a> {
             let values = output.values();
             values.reserve(n);
             for i in 0..n {
-                if inactive(i) || self.faults[i].is_some() {
+                if !domain.active(i) || self.faults.failed(i) {
                     values.push(Cell::Missing);
                     continue;
                 }
@@ -220,8 +221,7 @@ impl<'a> Runner<'a> {
                 match self.scalar(b, &inst.op) {
                     Ok(v) => values.push(v),
                     Err(e) => {
-                        failed = true;
-                        self.faults[i] = Some(Box::new(e.into()));
+                        self.faults.set(i, e);
                         values.push(Cell::Missing)
                     }
                 }

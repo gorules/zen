@@ -20,38 +20,155 @@ pub struct Output<'a> {
     decimals: Vec<Decimal>,
     bools: Vec<bool>,
     values: Vec<ValueRef<'a>>,
+    // Empty for a dense buffer. A nonzero entry indexes an exceptional
+    // value (including null, missing or an integer widened to Decimal).
+    exceptions: Vec<usize>,
 }
 impl<'a> Output<'a> {
     pub fn new() -> Self {
         Self::default()
     }
-    /// Optimistically write numeric results. Widen the populated prefix
-    /// once on the first exception, without re-reading any source.
+    /// Keep a numeric buffer as long as any numbers are present. In a
+    /// completely nonnumeric projection the values vector is already dense.
     pub fn collect_numeric(&mut self, n: usize, mut get: impl FnMut(usize) -> ValueRef<'a>) {
-        let dst = self.decimals();
-        dst.reserve(n);
+        self.values();
         for i in 0..n {
             match get(i) {
-                ValueRef::Number(v) => dst.push(v),
+                ValueRef::Number(value) => {
+                    self.kind = Kind::Decimal;
+                    self.exceptions.extend(1..=i);
+                    self.decimals.resize(n, Decimal::ZERO);
+                    self.decimals[..i].fill(Decimal::ZERO);
+                    self.decimals[i] = value;
+                    Self::fill(
+                        &mut self.decimals[i + 1..],
+                        &mut self.values,
+                        &mut self.exceptions,
+                        i + 1,
+                        |j| match get(j) {
+                            ValueRef::Number(x) => Ok(x),
+                            other => Err(other),
+                        },
+                    );
+                    return;
+                }
                 other => {
-                    self.kind = Kind::Values;
-                    self.values.reserve(n);
-                    self.values
-                        .extend(self.decimals.iter().copied().map(ValueRef::Number));
-                    self.values.push(other);
-                    self.values.extend((i + 1..n).map(get));
-                    break;
+                    if i == 0 {
+                        self.values.reserve(n)
+                    }
+                    self.values.push(other)
                 }
             }
         }
     }
+
+    /// Collect exact integers with sparse wider or nonnumeric results.
+    #[inline]
+    pub fn collect_integers(
+        &mut self,
+        n: usize,
+        get: impl FnMut(usize) -> Result<i64, ValueRef<'a>>,
+    ) {
+        self.integer_slice(n);
+        Self::fill(
+            &mut self.ints,
+            &mut self.values,
+            &mut self.exceptions,
+            0,
+            get,
+        );
+    }
+    /// Fill a known decimal destination. Only exceptional rows need cells.
+    #[inline]
+    pub fn collect_decimals(
+        &mut self,
+        n: usize,
+        get: impl FnMut(usize) -> Result<Decimal, ValueRef<'a>>,
+    ) {
+        self.reset(Kind::Decimal);
+        self.decimals.resize(n, Decimal::ZERO);
+        Self::fill(
+            &mut self.decimals,
+            &mut self.values,
+            &mut self.exceptions,
+            0,
+            get,
+        );
+    }
+    #[inline(always)]
+    fn fill<T: Default>(
+        dst: &mut [T],
+        values: &mut Vec<ValueRef<'a>>,
+        exceptions: &mut Vec<usize>,
+        start: usize,
+        mut get: impl FnMut(usize) -> Result<T, ValueRef<'a>>,
+    ) {
+        for (i, d) in (start..).zip(dst) {
+            *d = match get(i) {
+                Ok(v) => v,
+                Err(other) => {
+                    Self::override_cell(values, exceptions, i, other);
+                    T::default()
+                }
+            }
+        }
+    }
+    /// Override an existing cell without expanding all other rows.
+    pub fn replace(&mut self, row: usize, v: ValueRef<'a>) {
+        assert!(row < self.len());
+        if self.exception(row).is_some() {
+            Self::override_cell(&mut self.values, &mut self.exceptions, row, v);
+            return;
+        }
+        match (&self.kind, v) {
+            (Kind::Values, v) => self.values[row] = v,
+            (Kind::Decimal, ValueRef::Number(n)) => self.decimals[row] = n,
+            (Kind::Bool, ValueRef::Bool(b)) => self.bools[row] = b,
+            (_, v) => Self::override_cell(&mut self.values, &mut self.exceptions, row, v),
+        }
+    }
+    #[inline(never)]
+    fn override_cell(
+        values: &mut Vec<ValueRef<'a>>,
+        exceptions: &mut Vec<usize>,
+        row: usize,
+        v: ValueRef<'a>,
+    ) {
+        if exceptions.len() <= row {
+            exceptions.resize(row + 1, 0)
+        }
+        let id = &mut exceptions[row];
+        if *id == 0 {
+            values.push(v);
+            *id = values.len()
+        } else {
+            values[*id - 1] = v
+        }
+    }
+    #[inline]
+    pub fn exception(&self, row: usize) -> Option<&ValueRef<'a>> {
+        let id = *self.exceptions.get(row)?;
+        if id == 0 {
+            None
+        } else {
+            Some(&self.values[id - 1])
+        }
+    }
     pub fn len(&self) -> usize {
-        self.column().len()
+        self.base().len()
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
     pub fn column(&self) -> Column<'_> {
+        if self.exceptions.is_empty() {
+            self.base()
+        } else {
+            Column::Overlay(self)
+        }
+    }
+    /// Physical buffer. Consumers must honor exception(row) when reading it.
+    pub fn base(&self) -> Column<'_> {
         match self.kind {
             Kind::I64 => Column::I64(&self.ints),
             Kind::Decimal => Column::Decimal(&self.decimals),
@@ -60,6 +177,9 @@ impl<'a> Output<'a> {
         }
     }
     pub fn at(&self, row: usize) -> ValueRef<'a> {
+        if let Some(cell) = self.exception(row) {
+            return cell.clone();
+        }
         match self.kind {
             Kind::I64 => self.ints.get(row).map(|n| ValueRef::Number((*n).into())),
             Kind::Decimal => self.decimals.get(row).copied().map(ValueRef::Number),
@@ -68,38 +188,49 @@ impl<'a> Output<'a> {
         }
         .unwrap_or_default()
     }
-    pub fn integers(&mut self) -> &mut Vec<i64> {
+    fn reset(&mut self, kind: Kind) {
+        self.kind = kind;
+        self.exceptions.clear();
         self.values.clear();
-        self.kind = Kind::I64;
+    }
+    /// Entries retain their previous contents until overwritten by the caller.
+    pub fn integer_slice(&mut self, n: usize) -> &mut [i64] {
+        self.reset(Kind::I64);
+        self.ints.resize(n, 0);
+        &mut self.ints
+    }
+    pub fn integers(&mut self) -> &mut Vec<i64> {
+        self.reset(Kind::I64);
         self.ints.clear();
         &mut self.ints
     }
     pub fn decimals(&mut self) -> &mut Vec<Decimal> {
-        self.values.clear();
-        self.kind = Kind::Decimal;
+        self.reset(Kind::Decimal);
         self.decimals.clear();
         &mut self.decimals
     }
     pub fn booleans(&mut self) -> &mut Vec<bool> {
-        self.values.clear();
-        self.kind = Kind::Bool;
+        self.reset(Kind::Bool);
         self.bools.clear();
         &mut self.bools
     }
     pub fn values(&mut self) -> &mut Vec<ValueRef<'a>> {
-        self.kind = Kind::Values;
-        self.values.clear();
+        self.reset(Kind::Values);
         &mut self.values
     }
     pub fn integer_buffer(&mut self) -> Option<&mut [i64]> {
-        matches!(self.kind, Kind::I64).then_some(&mut self.ints)
+        (self.exceptions.is_empty() && matches!(self.kind, Kind::I64)).then_some(&mut self.ints)
     }
     /// Widen the current buffer for heterogeneous updates.
     pub fn cells(&mut self) -> &mut [ValueRef<'a>] {
         if !matches!(self.kind, Kind::Values) {
-            self.values.clear();
-            for i in 0..self.len() {
-                self.values.push(self.at(i))
+            if self.exceptions.is_empty() {
+                for i in 0..self.len() {
+                    self.values.push(self.at(i))
+                }
+            } else {
+                self.values = (0..self.len()).map(|i| self.at(i)).collect();
+                self.exceptions.clear();
             }
             self.kind = Kind::Values;
         }
@@ -107,9 +238,9 @@ impl<'a> Output<'a> {
     }
     /// Keep the logical row positions when a consumer rejects some results.
     pub fn mask(&mut self, valid: impl Fn(usize) -> bool) {
-        for (i, v) in self.cells().iter_mut().enumerate() {
+        for i in 0..self.len() {
             if !valid(i) {
-                *v = ValueRef::Missing
+                self.replace(i, ValueRef::Missing)
             }
         }
     }

@@ -20,6 +20,7 @@ pub(super) struct Row<'a> {
 }
 
 impl<'a> Row<'a> {
+    #[inline]
     pub fn reset(&mut self, b: &Bound<'_, 'a>, i: usize) {
         self.index = i;
         self.entries.clear();
@@ -45,10 +46,19 @@ impl<'a> Row<'a> {
         }
     }
 
+    #[inline]
     pub fn read(&mut self, b: &Bound<'_, 'a>, slot: Slot, mode: Lookup) -> Result<Cell<'a>> {
         if !b.program.ordered && self.items.is_empty() {
             if let Some(v) = b.load(slot, mode, self.index) {
                 return v;
+            }
+        } else if let Some((scope, item, _)) = self.items.last() {
+            let path = &b.program.slots()[slot];
+            if slot == *scope {
+                return Ok(item.clone());
+            }
+            if path.parent == *scope {
+                return Ok(item.project(&path.step));
             }
         }
         if mode == Lookup::Identifier && !b.record(self.index) {

@@ -1,4 +1,5 @@
 use serde_json::json;
+use zen_types::variable::Variable;
 use zen_types::view::*;
 
 #[test]
@@ -153,4 +154,70 @@ fn a_masked_parent_stops_inherited_reads_of_the_forwarded_version() {
     assert_eq!(data.at(leaf, 1).number(), Some(7.into()));
     assert_eq!(data.observe(leaf, 0).number(), Some(1.into()));
     assert_eq!(data.observe(leaf, 1).number(), Some(7.into()));
+}
+
+#[test]
+fn merged_results_keep_order_and_never_share_the_stored_version() {
+    let mut slots = Slots::new();
+    let names = ["r.b", "r.a", "r.$nodes", "r.n.deep", "r.n.$nodes"];
+    let [b, a, nodes, deep, hidden] = names.map(|name| slots.intern(name));
+    let record = slots.intern("r");
+    let next = slots.intern("next");
+    let extra = slots.intern("next.a");
+    let mut data = Storage::new(&slots, 2);
+    let nulls = [json!(null), json!([1, null])];
+    data.bind(b, Column::I64(&[1, 2]));
+    data.bind(a, Column::Json(&nulls));
+    data.bind(nodes, Column::I64(&[7, 7]));
+    data.bind(deep, Column::I64(&[3, 4]));
+    data.bind(hidden, Column::I64(&[8, 8]));
+    data.retain(record);
+    let text = |v: Variable| v.to_string();
+    let omit = Some(&["$nodes"][..]);
+    assert_eq!(
+        text(data.merged(record, 0, omit)),
+        r#"{"b":1,"n":{"deep":3}}"#
+    );
+    assert_eq!(
+        text(data.merged(record, 1, omit)),
+        r#"{"b":2,"a":[1,null],"n":{"deep":4}}"#
+    );
+    let kept = data.at(record, 0).materialize();
+    data.merged(record, 0, None)
+        .dot_insert("b", Variable::Null)
+        .unwrap();
+    assert_eq!(kept.dot("b"), Some(Variable::Number(1.into())));
+    assert_eq!(kept.dot("a"), Some(Variable::Null));
+    data.forward(next, record);
+    data.bind(extra, Column::Bool(&[true, false]));
+    assert_eq!(
+        text(data.merged(next, 0, omit)),
+        r#"{"b":1,"a":true,"n":{"deep":3}}"#
+    );
+    assert_eq!(kept.dot("a"), Some(Variable::Null));
+    data.retain(next);
+    data.at(next, 1).materialize();
+    data.merged(next, 1, None).dot_remove("b");
+    assert_eq!(data.at(next, 1).field("b").number(), Some(2.into()));
+}
+
+#[test]
+fn forwarded_lists_drop_reserved_keys_only_from_the_result() {
+    let mut slots = Slots::new();
+    let list = slots.intern("list");
+    let out = slots.intern("out.items");
+    let result = slots.intern("out");
+    let rows = [json!([{"$nodes":1,"x":2}, null]), json!([])];
+    let mut data = Storage::new(&slots, 2);
+    data.bind(list, Column::Json(&rows));
+    data.forward(out, list);
+    assert_eq!(
+        data.merged(result, 0, Some(&["$nodes"])).to_value(),
+        json!({"items":[{"x":2}, null]})
+    );
+    assert_eq!(
+        data.merged(result, 0, None).to_value(),
+        json!({"items":[{"$nodes":1,"x":2}, null]})
+    );
+    assert_eq!(data.merged(result, 1, None).to_value(), json!({"items":[]}));
 }

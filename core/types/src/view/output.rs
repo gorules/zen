@@ -1,7 +1,7 @@
 use super::reader::{Reader, Source};
 use super::{Column, Entries, Omit, Selection, Slot, Slots, Step, ValueRef, View};
 use crate::symbol::Text;
-use crate::variable::Variable;
+use crate::variable::{Variable, VariableMap};
 use rust_decimal::Decimal;
 use smallvec::SmallVec;
 use std::cell::OnceCell;
@@ -373,7 +373,7 @@ impl<'v> Domain<'v> {
         }
         Variable::from_array(
             self.range(row)
-                .map(|i| self.data.read(item, i, omit).materialize())
+                .map(|i| self.data.read(item, i, omit).into())
                 .collect(),
         )
         .into()
@@ -1224,14 +1224,14 @@ impl<'a> Storage<'a> {
             .then(|| (&*domain.data, item, domain.range(row)))
     }
     fn find<const OWNED: bool>(&self, s: Slot, row: usize) -> Found<'_, 'a> {
-        if OWNED && (self.patched[s.index()] || self.retained[s.index()].is_some()) {
+        if OWNED {
             return Found::Node(self, s, row);
         }
-        let s = if OWNED { s } else { self.origin(s) };
+        let s = self.origin(s);
         if !self.patched[s.index()] {
-            return self.beneath::<OWNED>(s, row);
+            return self.beneath::<false>(s, row);
         }
-        match self.beneath::<OWNED>(self.root(s, row), row) {
+        match self.beneath::<false>(self.root(s, row), row) {
             Found::Cell(v)
                 if match &v {
                     ValueRef::Missing => !self.present(s, row),
@@ -1414,14 +1414,10 @@ impl<'a> Storage<'a> {
         self.read(s, row, Some(&[])).materialize()
     }
     pub fn merged(&self, s: Slot, row: usize, omit: Omit) -> Variable {
-        match self.read(s, row, omit).materialize() {
-            Variable::Object(o) => {
-                let mut fields = match omit {
-                    Some(_) => std::mem::take(&mut *o.borrow_mut()),
-                    None => o.borrow().clone(),
-                };
-                fields.omit_nulls();
-                Variable::from_object(fields)
+        match self.read(s, row, omit).into() {
+            Variable::Object(mut o) => {
+                Rc::make_mut(&mut o).get_mut().omit_nulls();
+                Variable::Object(o)
             }
             v @ Variable::Array(_) => v,
             _ => Variable::empty_object(),
@@ -1446,7 +1442,7 @@ impl<'a> Storage<'a> {
                     } else {
                         v
                     };
-                    (!matches!(v, ValueRef::Missing)).then(|| v.materialize())
+                    (!matches!(v, ValueRef::Missing)).then(|| v.into())
                 })
                 .clone()
                 .map(ValueRef::from)
@@ -1459,8 +1455,8 @@ impl<'a> Storage<'a> {
     fn owned(&self, s: Slot, row: usize, omit: Omit) -> ValueRef<'a> {
         let omitted = |key: &str| omit.is_some_and(|keys| keys.contains(&key));
         if !self.patched[s.index()] {
-            if omit.is_some()
-                && let Some((id, item)) = self.list_binding(s)
+            if let Binding::List(id, item) = self.bindings[s.index()]
+                && self.active(s, row)
             {
                 return self.domains[id].owned(item, row, omit);
             }
@@ -1520,67 +1516,68 @@ impl<'a> Storage<'a> {
                     let Step::Field(key) = &self.layout[leaf].step else {
                         unreachable!()
                     };
-                    let mut fields = crate::variable::VariableMap::with_capacity(1);
-                    fields.insert_str(key, result.materialize());
+                    let mut fields = VariableMap::with_capacity(1);
+                    fields.insert_str(key, result.into());
                     result = Variable::from_object(fields).into();
                     leaf = self.layout[leaf].parent;
                 }
                 return result;
             }
         }
-        let mut parent = match &value {
-            ValueRef::Missing => Variable::Null,
-            ValueRef::EmptyRecord => Variable::from_object(
-                crate::variable::VariableMap::with_capacity(self.children[s.index()].len()),
-            ),
-            _ if omit.is_some() && prior != s => value.materialize(),
-            _ if omit.is_some() => value.build(omit),
-            _ => value.materialize().depth_clone(1),
+        let base = match value {
+            ValueRef::Missing | ValueRef::EmptyRecord => Variable::Null,
+            v if omit.is_some() && prior == s => v.build(omit),
+            v => v.into(),
         };
-        for &child in layers
+        let children = layers
             .iter()
             .rev()
             .flat_map(|layer| &self.children[layer.index()])
-        {
-            let path = &self.layout[child];
-            if self.active[child.index()].get(row) == Some(&false) && !self.patched[child.index()] {
-                continue;
-            }
-            match &path.step {
-                Step::Scope => continue,
-                Step::Field(key) => {
-                    if parent.is_array() || parent.is_object() && omitted(key) {
-                        continue;
-                    }
-                    let v = self.read(child, row, omit);
-                    if !parent.is_object() {
-                        if matches!(v, ValueRef::Missing) {
-                            continue;
-                        }
-                        parent = Variable::from_object(crate::variable::VariableMap::with_capacity(
-                            self.children[s.index()].len(),
-                        ))
-                    }
-                    let obj = parent.as_object().unwrap();
-                    if omitted(key) || matches!(v, ValueRef::Missing) {
-                        obj.borrow_mut().remove_str(key);
-                    } else {
-                        obj.borrow_mut().insert_str(key, v.materialize());
+            .filter(|c| self.active(**c, row) || self.patched[c.index()])
+            .map(|&child| (child, &self.layout[child].step));
+        let mut fields = match base {
+            Variable::Array(mut items) => {
+                let cells = Rc::make_mut(&mut items).get_mut();
+                for (child, step) in children {
+                    if let Step::Index(i) = step
+                        && let Some(cell) = cells.get_mut(*i)
+                    {
+                        *cell = self.read(child, row, omit).into();
                     }
                 }
-                Step::Index(i) => {
-                    if let Some(array) = parent.as_array()
-                        && let Some(cell) = array.borrow_mut().get_mut(*i)
-                    {
-                        *cell = self.read(child, row, omit).materialize();
+                return Variable::Array(items).into();
+            }
+            Variable::Object(fields) => Rc::unwrap_or_clone(fields).into_inner(),
+            _ => VariableMap::with_capacity(self.children[s.index()].len()),
+        };
+        let mut present = !absent;
+        let distinct = fields.is_empty() && layers.len() == 1;
+        for (child, step) in children {
+            let Step::Field(key) = step else { continue };
+            let hidden = omitted(key);
+            if hidden && present {
+                continue;
+            }
+            match self.read(child, row, omit) {
+                ValueRef::Missing => {
+                    fields.remove_str(key);
+                }
+                v => {
+                    present = true;
+                    if hidden {
+                        continue;
+                    }
+                    if distinct {
+                        fields.append(key, v.into());
+                    } else {
+                        fields.insert_str(key, v.into());
                     }
                 }
             }
         }
-        if absent && matches!(parent, Variable::Null) {
-            ValueRef::Missing
-        } else {
-            parent.into()
+        match present {
+            true => Variable::from_object(fields).into(),
+            false => ValueRef::Missing,
         }
     }
 }

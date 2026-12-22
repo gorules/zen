@@ -47,6 +47,15 @@ impl From<Variable> for ValueRef<'_> {
         }
     }
 }
+impl From<ValueRef<'_>> for Variable {
+    fn from(v: ValueRef<'_>) -> Self {
+        match v {
+            ValueRef::Owned(v) => v,
+            ValueRef::String(s) => Self::String(s),
+            v => v.materialize(),
+        }
+    }
+}
 impl<'a> From<&'a Value> for ValueRef<'a> {
     fn from(v: &'a Value) -> Self {
         match v {

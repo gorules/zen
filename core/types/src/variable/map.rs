@@ -1,19 +1,14 @@
 use crate::symbol::Symbol;
 use crate::variable::Variable;
 use ahash::{HashMap, HashMapExt};
-use smallvec::SmallVec;
 use std::fmt::{Debug, Formatter};
-
-const INLINE: usize = 8;
 
 const SPILL_AT: usize = 32;
 
-type Entries = SmallVec<[(Symbol, Variable); INLINE]>;
-
 #[derive(Clone)]
 enum Repr {
-    Small(Entries),
-    Large(HashMap<Symbol, Variable>),
+    Small(Vec<(Symbol, Variable)>),
+    Large(Box<HashMap<Symbol, Variable>>),
 }
 
 #[derive(Clone)]
@@ -21,13 +16,13 @@ pub struct VariableMap(Repr);
 
 impl VariableMap {
     pub fn new() -> Self {
-        Self(Repr::Small(SmallVec::new()))
+        Self(Repr::Small(Vec::new()))
     }
 
     pub fn with_capacity(capacity: usize) -> Self {
         match capacity > SPILL_AT {
-            true => Self(Repr::Large(HashMap::with_capacity(capacity))),
-            false => Self(Repr::Small(SmallVec::with_capacity(capacity))),
+            true => Self(Repr::Large(HashMap::with_capacity(capacity).into())),
+            false => Self(Repr::Small(Vec::with_capacity(capacity))),
         }
     }
 
@@ -165,6 +160,15 @@ impl VariableMap {
         }
     }
 
+    pub(crate) fn append(&mut self, key: &str, value: Variable) {
+        match &mut self.0 {
+            Repr::Small(entries) if entries.len() < SPILL_AT => entries.push((key.into(), value)),
+            _ => {
+                self.insert_str(key, value);
+            }
+        }
+    }
+
     fn spill(&mut self) {
         let Repr::Small(entries) = &mut self.0 else {
             return;
@@ -173,7 +177,7 @@ impl VariableMap {
         for (key, value) in entries.drain(..) {
             map.insert(key, value);
         }
-        self.0 = Repr::Large(map);
+        self.0 = Repr::Large(map.into());
     }
 
     pub fn entry(&mut self, key: Symbol) -> Entry<'_> {
@@ -314,7 +318,7 @@ impl<'a> Iterator for IterMut<'a> {
 }
 
 pub enum IntoIter {
-    Small(smallvec::IntoIter<[(Symbol, Variable); INLINE]>),
+    Small(std::vec::IntoIter<(Symbol, Variable)>),
     Large(std::collections::hash_map::IntoIter<Symbol, Variable>),
 }
 

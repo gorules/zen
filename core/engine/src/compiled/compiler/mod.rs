@@ -9,7 +9,6 @@ mod schema;
 pub(super) use schema::Validation;
 
 use super::*;
-use crate::loader::DynamicLoader;
 use crate::model::*;
 use ahash::HashMap;
 pub(super) use dispatch::Dispatch;

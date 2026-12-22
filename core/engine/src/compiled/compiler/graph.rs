@@ -1,9 +1,6 @@
 use super::*;
-use crate::nodes::{
-    custom::DynamicCustomNode, http_handler::DynamicHttpHandler, NodeHandlerExtensions,
-};
+use crate::nodes::{custom::DynamicCustomNode, http_handler::DynamicHttpHandler};
 use crate::Decision;
-use std::sync::atomic::Ordering;
 
 impl Program {
     pub(crate) async fn graph(
@@ -30,7 +27,9 @@ impl Program {
             steps,
             ..Default::default()
         };
-        let mut graph = linker.graph(model, &loader, Slot::ROOT, &mut stack).await?;
+        let recorder = Arc::new(cache::Recorder::new(loader.clone()));
+        let source: DynamicLoader = recorder.clone();
+        let mut graph = linker.graph(model, &source, Slot::ROOT, &mut stack).await?;
         // A stateful module in the same request could have changed a
         // prototype, even in an earlier invocation of a linked function.
         linker.specialize(&mut graph);
@@ -44,13 +43,12 @@ impl Program {
                     .collect(),
             )
         });
-        let host = Some(NodeHandlerExtensions {
-            validator_cache: Arc::new(std::cell::OnceCell::from(linker.validators)),
-            stripped_functions,
+        let host = Some(Host {
             loader,
             custom_node,
             http_handler,
-            ..Default::default()
+            validators: linker.validators,
+            stripped_functions,
         });
         Ok(Self {
             runtime: RuntimeOptions::default(),
@@ -61,6 +59,7 @@ impl Program {
             body: Body::Graph(graph),
             isolate: linker.isolate || linker.shared_state,
             host,
+            links: recorder.links(),
         })
     }
 }
@@ -156,7 +155,7 @@ impl Compiler {
         };
         let history = self.slots.scope();
         let mut names = HashMap::default();
-        let enabled = crate::ZEN_CONFIG.nodes_in_context.load(Ordering::Relaxed);
+        let enabled = cache::Links::history_enabled();
         let mut nodes: Vec<Node> = Vec::new();
         let mut ids = HashMap::default();
         let mut terminals = Vec::new();

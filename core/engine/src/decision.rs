@@ -1,7 +1,7 @@
 use crate::decision_graph::graph::{DecisionGraph, DecisionGraphConfig, DecisionGraphResponse};
 use crate::engine::{EvaluationOptions, EvaluationSerializedOptions, EvaluationTraceKind};
 use crate::loader::{DynamicLoader, NoopLoader};
-use crate::model::GraphContent;
+use crate::model::{DecisionContent, GraphContent};
 use crate::nodes::custom::{DynamicCustomNode, NoopCustomNode};
 use crate::nodes::function::http_handler::DynamicHttpHandler;
 use crate::nodes::NodeHandlerExtensions;
@@ -20,6 +20,7 @@ pub struct Decision {
     http_handler: DynamicHttpHandler,
     version: crate::compiled::Version,
     runtime: RuntimeOptions,
+    programs: crate::compiled::Cache,
 }
 
 impl From<GraphContent> for Decision {
@@ -37,6 +38,7 @@ impl From<Arc<GraphContent>> for Decision {
             http_handler: None,
             version: Default::default(),
             runtime: RuntimeOptions::default(),
+            programs: Default::default(),
         }
     }
 }
@@ -55,16 +57,19 @@ impl Decision {
 
     pub fn with_loader(mut self, loader: DynamicLoader) -> Self {
         self.loader = loader;
+        self.programs = Default::default();
         self
     }
 
     pub fn with_adapter(mut self, adapter: DynamicCustomNode) -> Self {
         self.adapter = adapter;
+        self.programs = Default::default();
         self
     }
 
     pub fn with_http_handler(mut self, http_handler: DynamicHttpHandler) -> Self {
         self.http_handler = http_handler;
+        self.programs = Default::default();
         self
     }
 
@@ -83,7 +88,13 @@ impl Decision {
         options: EvaluationOptions,
     ) -> Result<DecisionGraphResponse, Box<EvaluationError>> {
         if self.version == crate::compiled::Version::V2 {
-            return self.prepare().await?.evaluate(context, options).await;
+            let content = DecisionContent::Graph(self.content.clone());
+            return self
+                .programs
+                .get("", &content, &self.loader, self.prepare())
+                .await?
+                .evaluate_with(context, options, self.runtime)
+                .await;
         }
         let mut decision_graph = DecisionGraph::try_new(DecisionGraphConfig {
             content: self.content.clone(),

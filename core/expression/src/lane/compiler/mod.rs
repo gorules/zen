@@ -38,6 +38,10 @@ pub struct ExpressionStep {
     pub values: Vec<Variable>,
     pub(super) id: u32,
 }
+pub(super) struct StepSource {
+    pub expression: std::sync::Arc<str>,
+    pub repeated: bool,
+}
 
 /// A scalar constant that any thread may read.
 #[derive(Debug, Clone, PartialEq)]
@@ -60,7 +64,7 @@ impl Literal {
 
 pub struct Program {
     pub facts: Facts,
-    pub(super) steps: Vec<ExpressionStep>,
+    pub(super) steps: Vec<StepSource>,
     pub(super) body: Block,
     pub(super) count: usize,
     pub(super) dollar: Option<Slot>,
@@ -279,7 +283,7 @@ struct Compiler<'a> {
             nohash_hasher::BuildNoHashHasher<usize>,
         >,
     >,
-    steps: Vec<ExpressionStep>,
+    steps: Vec<StepSource>,
     slots: Slots,
     dependencies: Vec<Dependency>,
     scopes: Vec<(Slot, Option<&'a str>)>,
@@ -305,11 +309,9 @@ impl<'a> Compiler<'a> {
             return 0;
         };
         let id = self.steps.len() as u32 + 1;
-        self.steps.push(ExpressionStep {
+        self.steps.push(StepSource {
             expression: text.into(),
             repeated: !self.scopes.is_empty(),
-            id,
-            values: Vec::new(),
         });
         id
     }

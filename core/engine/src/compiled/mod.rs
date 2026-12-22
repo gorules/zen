@@ -1,11 +1,13 @@
 //! Compiled graph and goal-directed policy execution. Plans own code and
 //! addresses. A session owns the scratch and borrows the program and inputs.
+mod cache;
 mod compiler;
 mod output;
 mod program;
 mod runtime;
 mod trace;
 
+pub(crate) use cache::Cache;
 pub use program::{ExprId, Program};
 pub use runtime::{Diagnostics, Session, Submission};
 pub use trace::Trace;
@@ -18,6 +20,7 @@ pub enum Version {
     V2,
 }
 
+use crate::loader::DynamicLoader;
 use crate::nodes::function::v2::function::Bytecode;
 use crate::{EvaluationError, EvaluationOptions, Variable};
 use program::*;

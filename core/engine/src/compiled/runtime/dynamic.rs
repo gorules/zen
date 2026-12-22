@@ -210,9 +210,11 @@ impl Frame<'_> {
             code: &plan.code,
             mutable: plan.isolate,
             host: plan.host.as_ref(),
-            request: &mut cx.request.as_ref().map(|req| NodeHandlerExtensions {
-                function_runtime: req.function_runtime.clone(),
-                ..plan.host.as_ref().expect("child extensions").clone()
+            request: &mut cx.request.as_ref().map(|req| {
+                plan.host
+                    .as_ref()
+                    .expect("child extensions")
+                    .extensions(req.function_runtime.clone())
             }),
             options: cx.options,
             realm: &mut realm,

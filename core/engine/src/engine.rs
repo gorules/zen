@@ -24,6 +24,7 @@ pub struct DecisionEngine {
     version: crate::compiled::Version,
     runtime: RuntimeOptions,
     compiled: Arc<ArcSwapOption<CompiledSet>>,
+    programs: crate::compiled::Cache,
 }
 
 impl Debug for DecisionEngine {
@@ -113,12 +114,14 @@ impl DecisionEngine {
             version: Default::default(),
             runtime: RuntimeOptions::default(),
             compiled: Arc::new(ArcSwapOption::empty()),
+            programs: Default::default(),
         }
     }
 
     pub fn with_adapter(mut self, adapter: DynamicCustomNode) -> Self {
         self.adapter = adapter;
         self.compiled = Arc::new(ArcSwapOption::empty());
+        self.programs = Default::default();
         self
     }
 
@@ -137,12 +140,14 @@ impl DecisionEngine {
     pub fn with_loader(mut self, loader: DynamicLoader) -> Self {
         self.loader = loader;
         self.compiled = Arc::new(ArcSwapOption::empty());
+        self.programs = Default::default();
         self
     }
 
     pub fn with_http_handler(mut self, http_handler: DynamicHttpHandler) -> Self {
         self.http_handler = http_handler;
         self.compiled = Arc::new(ArcSwapOption::empty());
+        self.programs = Default::default();
         self
     }
 
@@ -153,6 +158,7 @@ impl DecisionEngine {
     {
         self.loader = Arc::new(ClosureLoader::new(loader));
         self.compiled = Arc::new(ArcSwapOption::empty());
+        self.programs = Default::default();
         self
     }
 
@@ -162,6 +168,15 @@ impl DecisionEngine {
         goals: &[Arc<str>],
     ) -> Result<crate::compiled::Program, Box<EvaluationError>> {
         let content = self.loader.load(key).await?;
+        self.program(key, content, goals).await
+    }
+
+    async fn program(
+        &self,
+        key: &str,
+        content: Arc<DecisionContent>,
+        goals: &[Arc<str>],
+    ) -> Result<crate::compiled::Program, Box<EvaluationError>> {
         match content.as_ref() {
             DecisionContent::Graph(g) => self.decision_from_graph(g.clone()).prepare().await,
             DecisionContent::Policy(_) => {
@@ -216,10 +231,13 @@ impl DecisionEngine {
     {
         let key_str = key.as_ref();
         if self.version == crate::compiled::Version::V2 {
+            let content = self.loader.load(key_str).await?;
+            let prepare = self.program(key_str, content.clone(), &[]);
             return self
-                .prepare(key_str, &[])
+                .programs
+                .get(key_str, &content, &self.loader, prepare)
                 .await?
-                .evaluate(context, options)
+                .evaluate_with(context, options, self.runtime)
                 .await;
         }
         if let Some(set) = self.compiled.load_full() {

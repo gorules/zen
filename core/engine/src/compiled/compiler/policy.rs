@@ -12,14 +12,18 @@ impl Program {
         content: Arc<DecisionContent>,
         goals: &[Name],
     ) -> Result<Self, Failure> {
+        let recorder = Arc::new(cache::Recorder::new(loader));
+        let source: DynamicLoader = recorder.clone();
         let documents =
-            crate::policy::runtime::collect_transitive_policies(&loader, key.into(), content)
+            crate::policy::runtime::collect_transitive_policies(&source, key.into(), content)
                 .await?;
         let mut workspace = Workspace::new();
         for (path, doc) in documents {
             workspace.set_policy_arc(path, doc);
         }
-        Self::from_workspace(&workspace, key, goals)
+        let mut program = Self::from_workspace(&workspace, key, goals)?;
+        program.links = recorder.links();
+        Ok(program)
     }
     pub fn from_workspace(
         workspace: &Workspace,
@@ -304,6 +308,7 @@ impl Program {
             slots: compiler.slots,
             isolate: compiler.isolate,
             host: None,
+            links: Default::default(),
         })
     }
 }

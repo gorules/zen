@@ -30,7 +30,7 @@ struct Context<'s> {
     code: &'s [Result<lane::Program, IsolateError>],
     mutable: bool,
     options: EvaluationOptions,
-    host: Option<&'s NodeHandlerExtensions>,
+    host: Option<&'s Host>,
     request: &'s mut Option<NodeHandlerExtensions>,
     realm: &'s mut Option<javascript::Realm>,
     metrics: Option<&'s mut Diagnostics>,
@@ -128,10 +128,9 @@ impl<'a> Session<'a> {
 
 impl Context<'_> {
     fn fresh(&self) -> NodeHandlerExtensions {
-        NodeHandlerExtensions {
-            function_runtime: Default::default(),
-            ..self.host.expect("graph extensions").clone()
-        }
+        self.host
+            .expect("graph extensions")
+            .extensions(Default::default())
     }
     // An enclosing ordered phase already owns the extension state in
     // nested calls. Otherwise open it for exactly one logical request.

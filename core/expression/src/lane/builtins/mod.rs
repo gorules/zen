@@ -17,69 +17,60 @@ use smallvec::SmallVec;
 use std::rc::Rc;
 
 pub(super) struct Call {
-    definition: Rc<dyn FunctionDefinition>,
-    name: String,
     kind: Kind,
+    name: String,
+    /// A literal pattern, or None within it when that literal is invalid.
+    pattern: Option<Option<Box<Regex>>>,
 }
 enum Kind {
     Function(FunctionKind),
-    Method,
-    Pattern {
-        regex: Option<Box<Regex>>,
-        extract: bool,
-    },
+    Method(MethodKind),
+}
+impl Kind {
+    // The registry belongs to a thread, but programs do not.
+    fn definition(&self) -> Option<Rc<dyn FunctionDefinition>> {
+        match self {
+            Self::Function(kind) => FunctionRegistry::get_definition(kind),
+            Self::Method(kind) => MethodRegistry::get_definition(kind),
+        }
+    }
 }
 
 impl Call {
     pub fn function(kind: &FunctionKind, count: usize) -> std::result::Result<Self, CompilerError> {
-        let definition = FunctionRegistry::get_definition(kind).ok_or_else(|| {
-            CompilerError::UnknownFunction {
-                name: kind.to_string(),
-            }
-        })?;
-        Self::new(
-            definition,
-            kind.to_string(),
-            Kind::Function(kind.clone()),
-            count,
-        )
-    }
-    pub fn prepare_pattern(&mut self, pattern: &str) {
-        if let Kind::Function(FunctionKind::Internal(f @ (F::Matches | F::Extract))) = &self.kind {
-            self.kind = Kind::Pattern {
-                regex: Regex::new(pattern).ok().map(Box::new),
-                extract: matches!(f, F::Extract),
-            }
-        }
+        Self::new(kind.to_string(), Kind::Function(kind.clone()), count)
     }
     pub fn method(kind: &MethodKind, count: usize) -> std::result::Result<Self, CompilerError> {
-        let definition =
-            MethodRegistry::get_definition(kind).ok_or_else(|| CompilerError::UnknownFunction {
-                name: kind.to_string(),
-            })?;
-        Self::new(definition, kind.to_string(), Kind::Method, count + 1)
+        Self::new(kind.to_string(), Kind::Method(kind.clone()), count + 1)
     }
-    fn new(
-        definition: Rc<dyn FunctionDefinition>,
-        name: String,
-        kind: Kind,
-        count: usize,
-    ) -> std::result::Result<Self, CompilerError> {
+    pub fn prepare_pattern(&mut self, pattern: &str) {
+        if matches!(
+            self.kind,
+            Kind::Function(FunctionKind::Internal(F::Matches | F::Extract))
+        ) {
+            self.pattern = Some(Regex::new(pattern).ok().map(Box::new))
+        }
+    }
+    fn new(name: String, kind: Kind, count: usize) -> std::result::Result<Self, CompilerError> {
+        let Some(definition) = kind.definition() else {
+            return Err(CompilerError::UnknownFunction { name });
+        };
         let min = definition.required_parameters();
         if !(min..=min + definition.optional_parameters()).contains(&count) {
             let message = "Invalid number of arguments".into();
             return Err(match kind {
-                Kind::Function(_) | Kind::Pattern { .. } => {
-                    CompilerError::InvalidFunctionCall { name, message }
-                }
-                Kind::Method => CompilerError::InvalidMethodCall { name, message },
+                Kind::Function(_) => CompilerError::InvalidFunctionCall { name, message },
+                Kind::Method(_) => CompilerError::InvalidMethodCall { name, message },
             });
         }
         Ok(Self {
-            definition,
-            name,
             kind,
+            name,
+            pattern: None,
         })
+    }
+    fn is(&self, f: F) -> bool {
+        matches!(&self.kind, Kind::Function(FunctionKind::Internal(k)) if *k == f)
     }
     pub(super) fn aggregate(&self) -> bool {
         matches!(
@@ -146,13 +137,13 @@ impl Call {
         Ok(Cell::Owned(Variable::Dynamic(Rc::new(best))))
     }
     pub(super) fn length(&self) -> bool {
-        matches!(self.kind, Kind::Function(FunctionKind::Internal(F::Len)))
+        self.is(F::Len)
     }
     pub(super) fn is_type(&self) -> bool {
-        matches!(self.kind, Kind::Function(FunctionKind::Internal(F::Type)))
+        self.is(F::Type)
     }
     pub(super) fn keys(&self) -> bool {
-        matches!(self.kind, Kind::Function(FunctionKind::Internal(F::Keys)))
+        self.is(F::Keys)
     }
     pub fn invoke<'a, 'r>(
         &self,
@@ -163,7 +154,7 @@ impl Call {
     where
         'a: 'r,
     {
-        if let Kind::Pattern { regex, extract } = &self.kind {
+        if let Some(regex) = &self.pattern {
             // Validate the argument before surfacing an invalid literal.
             // Other input types still use the ordinary argument diagnostics.
             if let Some(text) = get(args[0]).text() {
@@ -176,7 +167,7 @@ impl Call {
                         ),
                     )
                 })?;
-                if !extract {
+                if self.is(F::Matches) {
                     return Ok(Cell::Bool(re.is_match(text)));
                 }
                 let groups = re
@@ -233,13 +224,15 @@ impl Call {
             scratch = args.iter().map(|r| get(*r).materialize()).collect();
             scratch.as_slice()
         };
-        self.definition
+        self.kind
+            .definition()
+            .expect("registered function")
             .call(Arguments { values, evaluation })
             .map(Cell::from)
             .map_err(|e| {
                 let (op, label) = match self.kind {
-                    Kind::Function(_) | Kind::Pattern { .. } => ("CallFunction", "Function"),
-                    Kind::Method => ("CallMethod", "Method"),
+                    Kind::Function(_) => ("CallFunction", "Function"),
+                    Kind::Method(_) => ("CallMethod", "Method"),
                 };
                 Kernel::error(op, format!("{label} `{}` failed: {e}", self.name))
             })

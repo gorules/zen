@@ -283,9 +283,13 @@ impl<'a> Runner<'a> {
         if let Some(e) = entries.iter_mut().find(|e| e.id == id) {
             e.values.push(value)
         } else {
-            let mut e = b.program.steps[id as usize - 1].clone();
-            e.values.push(value);
-            entries.push(e);
+            let source = &b.program.steps[id as usize - 1];
+            entries.push(super::ExpressionStep {
+                expression: source.expression.clone(),
+                repeated: source.repeated,
+                values: vec![value],
+                id,
+            });
         }
     }
     fn evaluate_row(

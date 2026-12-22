@@ -1,6 +1,9 @@
 use super::*;
 use crate::model::{DecisionNode, TransformAttributes};
-use crate::nodes::NodeHandlerExtensions;
+use crate::nodes::{
+    custom::DynamicCustomNode, function::v2::function::Function, http_handler::DynamicHttpHandler,
+    validator_cache::ValidatorCache, NodeHandlerExtensions,
+};
 use crate::policy::{evaluator::EvalArtifact, BlockRef};
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
@@ -15,7 +18,33 @@ pub struct Program {
     pub(super) slots: Slots,
     pub(super) body: Body,
     pub(super) isolate: bool,
-    pub(super) host: Option<NodeHandlerExtensions>,
+    pub(super) host: Option<Host>,
+    pub(super) links: cache::Links,
+}
+
+/// The parts of the node extensions that outlive a request.
+pub(super) struct Host {
+    pub loader: DynamicLoader,
+    pub custom_node: DynamicCustomNode,
+    pub http_handler: DynamicHttpHandler,
+    pub validators: ValidatorCache,
+    pub stripped_functions: Option<Arc<ahash::HashMap<Name, Name>>>,
+}
+impl Host {
+    pub fn extensions(
+        &self,
+        function_runtime: Arc<tokio::sync::OnceCell<Function>>,
+    ) -> NodeHandlerExtensions {
+        NodeHandlerExtensions {
+            function_runtime,
+            validator_cache: Arc::new(self.validators.clone().into()),
+            loader: self.loader.clone(),
+            custom_node: self.custom_node.clone(),
+            http_handler: self.http_handler.clone(),
+            stripped_functions: self.stripped_functions.clone(),
+            ..Default::default()
+        }
+    }
 }
 
 pub(super) enum Body {

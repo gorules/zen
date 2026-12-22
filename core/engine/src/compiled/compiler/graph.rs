@@ -277,6 +277,8 @@ impl Compiler {
                 paths.push(path);
             } else if let Op::Assign(a) = &prev.op {
                 paths.extend(a.iter().map(|a| a.target.path.as_ref()));
+            } else if let (true, Op::Switch(s)) = (base.is_some(), &prev.op) {
+                paths.extend(s.outputs.iter().map(|f| f.target.path.as_ref()));
             } else {
                 return Some(Join {
                     base,

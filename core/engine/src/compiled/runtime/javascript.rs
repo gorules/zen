@@ -1,11 +1,12 @@
 use super::*;
-use crate::nodes::function::v2::serde::JsValue;
+use crate::nodes::function::v2::{module::console::Log, serde::JsValue, FunctionV2Trace};
 use rquickjs::{
     prelude::Func, Array, CatchResultExt, Context as JsContext, Function, Object, Promise, Runtime,
 };
 use std::cell::Cell as Local;
 use std::rc::Rc;
 use std::time::Duration;
+use zen_expression::variable::ToVariable;
 
 // Only admitted, closed handlers ever enter this realm. The references
 // live in the realm itself, never past the lifetime of its runtime.
@@ -115,6 +116,17 @@ impl Realm {
 }
 
 impl Frame<'_> {
+    fn scalar(cell: &Cell) -> bool {
+        matches!(
+            cell,
+            Cell::Number(_)
+                | Cell::Bool(_)
+                | Cell::Null
+                | Cell::Text(_)
+                | Cell::String(_)
+                | Cell::Owned(Variable::String(_))
+        )
+    }
     pub(super) fn javascript(
         &mut self,
         node: &Node,
@@ -132,37 +144,22 @@ impl Frame<'_> {
             return None;
         }
         let mut inputs = Vec::with_capacity(rows.len() * handler.inputs.len());
-        let mut regular = std::borrow::Cow::Borrowed(rows);
+        let mut scalar = Vec::with_capacity(rows.len());
         let mut exceptions = Vec::new();
         // Only scalar data can be projected. Objects need the general
         // converter and its identity map. No handler has run at this point.
-        'row: for (i, &r) in rows.iter().enumerate() {
+        for &r in rows {
             let mark = inputs.len();
-            for &slot in &handler.inputs {
-                let cell = self.data.at(slot, r);
-                if !matches!(
-                    &cell,
-                    Cell::Number(_)
-                        | Cell::Bool(_)
-                        | Cell::Null
-                        | Cell::Text(_)
-                        | Cell::String(_)
-                        | Cell::Owned(Variable::String(_))
-                ) {
-                    if exceptions.is_empty() {
-                        regular = std::borrow::Cow::Owned(rows[..i].to_vec())
-                    }
-                    exceptions.push(r);
-                    inputs.truncate(mark);
-                    continue 'row;
-                }
-                inputs.push(cell.materialize())
-            }
-            if !exceptions.is_empty() {
-                regular.to_mut().push(r)
+            let cells = handler.inputs.iter().map(|&slot| self.data.at(slot, r));
+            inputs.extend(cells.take_while(Self::scalar).map(|c| c.materialize()));
+            if inputs.len() == mark + handler.inputs.len() {
+                scalar.push(r)
+            } else {
+                inputs.truncate(mark);
+                exceptions.push(r)
             }
         }
-        let rows = regular.as_ref();
+        let rows = scalar.as_slice();
         if rows.is_empty() {
             return Some(exceptions);
         }
@@ -182,28 +179,27 @@ impl Frame<'_> {
         })();
         let mut out = self.data.buffer();
         let dst = out.values();
-        match results {
-            Ok(batch) => {
-                for (&r, v) in rows.iter().zip(batch) {
-                    match v {
-                        Ok(value) => dst.push(value.into()),
-                        Err(err) => {
-                            if let Some(events) = obs.as_deref_mut() {
-                                events[r].details=Some(serde_json::json!({"log":[{"lines":[serde_json::json!(&err).to_string()],"msSinceRun":0}]}).into());
-                            }
-                            self.fail(r, node.error(err));
-                            dst.push(Cell::Missing)
-                        }
-                    }
+        let results = results.unwrap_or_else(|e| {
+            *cx.realm = None;
+            vec![Err(e); rows.len()]
+        });
+        for (&r, result) in rows.iter().zip(results) {
+            let err = match result {
+                Ok(value) => {
+                    dst.push(value.into());
+                    continue;
                 }
+                Err(err) => err,
+            };
+            if let Some(events) = obs.as_deref_mut() {
+                let log = Log {
+                    lines: vec![serde_json::json!(&err).to_string()],
+                    ms_since_run: 0,
+                };
+                events[r].details = Some(FunctionV2Trace { log: vec![log] }.to_variable());
             }
-            Err(e) => {
-                *cx.realm = None;
-                for &r in rows {
-                    self.fail(r, node.error(e.clone()));
-                    dst.push(Cell::Missing)
-                }
-            }
+            self.fail(r, node.error(err));
+            dst.push(Cell::Missing)
         }
         self.scatter(node.value, rows, out);
         Some(exceptions)

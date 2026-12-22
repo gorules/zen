@@ -67,14 +67,6 @@ impl<'a> Frame<'a> {
                     d.validation_fallbacks += 1;
                     d.records += 1
                 }
-                d.runtimes += usize::from(
-                    matches!(
-                        &node.model.kind,
-                        Kind::FunctionNode {
-                            content: crate::model::FunctionNodeContent::Version2(_)
-                        }
-                    ) && !extensions.function_runtime.initialized(),
-                )
             });
             let ctx = NodeContextBase {
                 id: node.model.id.clone(),
@@ -98,6 +90,8 @@ impl<'a> Frame<'a> {
                     content: crate::model::FunctionNodeContent::Version2(content),
                 } => {
                     let mut loaded = false;
+                    let created = !ctx.extensions.function_runtime.initialized();
+                    cx.observe(|d| d.runtimes += usize::from(created));
                     let result = crate::nodes::function::v2::FunctionV2NodeHandler
                         .execute(
                             crate::nodes::NodeContext::from_base(ctx, content.clone()),

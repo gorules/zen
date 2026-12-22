@@ -16,6 +16,8 @@ struct Property {
 }
 enum Check {
     Present,
+    Record,
+    List(usize),
     Number,
     Integer,
     Text,
@@ -24,6 +26,16 @@ enum Check {
 }
 impl Validation {
     pub(super) fn link(schema: &Value, slots: &mut Slots, root: Slot) -> Option<Self> {
+        let mut fields = Vec::new();
+        Self::object(schema, slots, root, &mut fields)?;
+        Some(Self(fields))
+    }
+    fn object(
+        schema: &Value,
+        slots: &mut Slots,
+        root: Slot,
+        fields: &mut Vec<Property>,
+    ) -> Option<()> {
         let obj = schema.as_object()?;
         if obj.get("type")?.as_str()? != "object"
             || obj.keys().any(|k| {
@@ -42,10 +54,20 @@ impl Validation {
         {
             return None;
         }
-        let mut fields = Vec::new();
         if let Some(props) = obj.get("properties") {
             for (k, spec) in props.as_object()? {
                 let map = spec.as_object()?;
+                let field = slots.field(root, k);
+                let kind = spec.get("type").and_then(Value::as_str);
+                if kind == Some("object") {
+                    fields.push(Property {
+                        field,
+                        required: false,
+                        check: Check::Record,
+                    });
+                    Self::object(spec, slots, field, fields)?;
+                    continue;
+                }
                 if map.keys().any(|k| {
                     !matches!(
                         k.as_str(),
@@ -58,6 +80,7 @@ impl Validation {
                             | "minLength"
                             | "maxLength"
                             | "pattern"
+                            | "minItems"
                             | "enum"
                             | "const"
                             | "description"
@@ -67,15 +90,19 @@ impl Validation {
                 }) {
                     return None;
                 }
-                let check = match (map.len(), spec.get("type").and_then(Value::as_str)) {
+                let check = match (map.len(), kind) {
                     (1, Some("integer")) => Check::Integer,
                     (1, Some("number")) => Check::Number,
                     (1, Some("boolean")) => Check::Bool,
                     (1, Some("string")) => Check::Text,
+                    (1, Some("array")) => Check::List(0),
+                    (2, Some("array")) if map.contains_key("minItems") => {
+                        Check::List(spec["minItems"].as_u64()?.try_into().ok()?)
+                    }
                     _ => Check::Scalar(ValidatorCache::compile(spec).ok()?),
                 };
                 fields.push(Property {
-                    field: slots.field(root, k),
+                    field,
                     required: false,
                     check,
                 });
@@ -95,7 +122,7 @@ impl Validation {
                 }
             }
         }
-        Some(Self(fields))
+        Some(())
     }
 
     pub(in crate::compiled) fn exceptions(
@@ -106,13 +133,14 @@ impl Validation {
         rows: &[usize],
     ) -> Vec<usize> {
         let native = data.input(root);
-        let dense = native.is_some_and(Column::flat_record);
+        let plain = native.is_some_and(Column::plain);
+        let dense = plain && matches!(native, Some(Column::Struct(_)));
         let mut rejected = Vec::new();
         // A successful input must also require no conversion of dynamic dates.
         if !dense && (input || !data.record_scope(root)) {
             for (i, &r) in rows.iter().enumerate() {
-                let v = data.at(root, r);
-                if !v.is_record() || input && !matches!(v, Cell::Json(_)) {
+                let v = data.observe(root, r);
+                if !v.is_record() || input && !plain && !matches!(v, Cell::Json(_)) {
                     rejected.resize(rows.len(), false);
                     rejected[i] = true;
                 }
@@ -137,12 +165,14 @@ impl Validation {
                 if rejected.get(i) == Some(&true) {
                     continue;
                 }
-                let v = data.at(p.field, r);
+                let v = data.observe(p.field, r);
                 let valid = if matches!(v, Cell::Missing) {
                     !p.required
                 } else {
                     match &p.check {
                         Check::Present => true,
+                        Check::Record => v.is_record(),
+                        Check::List(min) => v.list_len().is_some_and(|n| n >= *min),
                         Check::Number => v.number().is_some(),
                         Check::Integer => v.number().is_some_and(|x| x.is_integer()),
                         Check::Bool => matches!(v, Cell::Bool(_)),

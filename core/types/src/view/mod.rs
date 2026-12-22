@@ -304,6 +304,26 @@ impl<'a> Column<'a> {
         }
         matches!(self,Self::Struct(c) if c.fields.iter().all(|(_,v)| scalar(*v)))
     }
+    pub fn plain(self) -> bool {
+        match self {
+            Self::Struct(c) => c.fields.iter().all(|(_, v)| v.plain()),
+            Self::List(_, v)
+            | Self::Dictionary(_, v)
+            | Self::Nullable(v, _)
+            | Self::Present(v, _) => v.plain(),
+            Self::Any(values) => values.iter().all(Self::settled),
+            Self::Utf8(..) | Self::Json(_) => true,
+            _ => self.primitive(),
+        }
+    }
+    fn settled(v: &Variable) -> bool {
+        match v {
+            Variable::Array(a) => a.borrow().iter().all(Self::settled),
+            Variable::Object(o) => o.borrow().values().all(Self::settled),
+            Variable::Dynamic(_) => false,
+            _ => true,
+        }
+    }
     pub fn len(self) -> usize {
         match self {
             Self::Computed(data, _) => data.len(),

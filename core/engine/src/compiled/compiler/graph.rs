@@ -1,5 +1,7 @@
 use super::*;
-use crate::nodes::{custom::DynamicCustomNode, http_handler::DynamicHttpHandler};
+use crate::nodes::{
+    custom::DynamicCustomNode, function::v2::shared::Sharing, http_handler::DynamicHttpHandler,
+};
 use crate::Decision;
 
 impl Program {
@@ -630,6 +632,7 @@ impl Compiler {
                         let compiled = self.script(&node.id, &content.source);
                         script.handler = compiled.handler.clone();
                         script.bytecode = compiled.code.clone();
+                        script.sharing = Sharing::new(compiled.stateless);
                         let handler = script.handler.as_ref();
                         self.shared_state |= handler.is_none();
                         self.isolate |= received && handler.is_none_or(|s| s.fields.len() > 1);

@@ -1,13 +1,18 @@
 use super::*;
 use crate::nodes::function::v2::strip::TypeStripper;
+use rquickjs::context::intrinsic;
+use std::sync::atomic::{AtomicU32, Ordering};
 use swc_common::{input::StringInput, source_map::SmallPos, BytePos};
 use swc_ecma_ast as ast;
 use swc_ecma_parser::{lexer::Lexer, Parser, Syntax};
+
+static MODULES: AtomicU32 = AtomicU32::new(0);
 
 pub(super) struct Script {
     pub source: Name,
     pub code: Option<Arc<Bytecode>>,
     pub handler: Option<Handler>,
+    pub stateless: Option<u32>,
 }
 #[derive(Clone)]
 pub(in crate::compiled) struct Handler {
@@ -25,23 +30,33 @@ impl Compiler {
                     let rt = rquickjs::Runtime::new().ok()?;
                     let loader = crate::nodes::function::v2::module::ModuleLoader::new();
                     rt.set_loader(loader.clone(), loader);
-                    self.js_compiler =
-                        rquickjs::Context::custom::<rquickjs::context::intrinsic::Eval>(&rt).ok();
+                    self.js_compiler = rquickjs::Context::custom::<(
+                        intrinsic::Eval,
+                        intrinsic::RegExpCompiler,
+                    )>(&rt)
+                    .ok();
                 }
                 Bytecode::compile(self.js_compiler.as_ref()?, id, &source)
             })();
-            let handler = code.as_ref().and_then(|_| Handler::admit(&source, next));
+            let module = code.as_ref().and_then(|_| Self::parse(&source));
+            let export = module
+                .as_ref()
+                .and_then(|module| match module.body.as_slice() {
+                    [ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(e))] => Some(&e.decl),
+                    _ => None,
+                });
             Script {
+                stateless: export
+                    .filter(|decl| Self::stateless(decl, &source))
+                    .map(|_| MODULES.fetch_add(1, Ordering::Relaxed)),
+                handler: export.and_then(|decl| Handler::admit(decl, next)),
                 source,
-                handler,
                 code,
             }
         })
     }
-}
-impl Handler {
-    fn admit(source: &str, index: usize) -> Option<Self> {
-        use ast::*;
+
+    fn parse(source: &str) -> Option<ast::Module> {
         let lexer = Lexer::new(
             Syntax::Es(Default::default()),
             Default::default(),
@@ -50,14 +65,26 @@ impl Handler {
         );
         let mut parser = Parser::new_from(lexer);
         let module = parser.parse_module().ok()?;
-        if !parser.take_errors().is_empty() {
-            return None;
-        }
-        let [ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export))] = module.body.as_slice()
-        else {
-            return None;
-        };
+        parser.take_errors().is_empty().then_some(module)
+    }
 
+    fn stateless(decl: &ast::Decl, source: &str) -> bool {
+        use ast::*;
+        match decl {
+            Decl::Fn(_) => source.matches("handler").count() == 1 && !source.contains("\\u"),
+            Decl::Var(v) if v.kind == VarDeclKind::Const => {
+                let [var] = v.decls.as_slice() else {
+                    return false;
+                };
+                matches!(var.init.as_deref(), Some(Expr::Arrow(_) | Expr::Fn(_)))
+            }
+            _ => false,
+        }
+    }
+}
+impl Handler {
+    fn admit(decl: &ast::Decl, index: usize) -> Option<Self> {
+        use ast::*;
         let mut handler = Self {
             name: format!("lane{index}"),
             fields: vec![],
@@ -68,7 +95,7 @@ impl Handler {
             locals: vec![],
             fields: &mut handler.fields,
         };
-        let ok = match &export.decl {
+        let ok = match decl {
             Decl::Fn(f) if f.ident.sym == "handler" && !f.function.is_generator => {
                 let [p] = f.function.params.as_slice() else {
                     return None;

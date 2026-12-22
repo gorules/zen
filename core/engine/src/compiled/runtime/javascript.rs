@@ -116,6 +116,8 @@ impl Realm {
 }
 
 impl Frame<'_> {
+    const FEW: usize = 32;
+
     fn scalar(cell: &Cell) -> bool {
         matches!(
             cell,
@@ -141,6 +143,10 @@ impl Frame<'_> {
             .function_timeout_millis
             .load(std::sync::atomic::Ordering::Relaxed);
         if timeout < 100 {
+            return None;
+        }
+        let few = cx.realm.is_none() && cx.request.is_none() && rows.len() <= Self::FEW;
+        if few && script.sharing.ready() {
             return None;
         }
         let mut inputs = Vec::with_capacity(rows.len() * handler.inputs.len());

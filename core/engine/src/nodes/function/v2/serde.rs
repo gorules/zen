@@ -1,7 +1,7 @@
 use crate::decision_graph::cleaner::ZEN_RESERVED_PROPERTIES;
 use crate::nodes::function::v2::error::ResultExt;
 use nohash_hasher::BuildNoHashHasher;
-use rquickjs::{Ctx, FromJs, IntoJs, Type, Value as QValue};
+use rquickjs::{Ctx, FromJs, Function, IntoJs, JsLifetime, Type, Value as QValue};
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 use serde_json::json;
@@ -117,8 +117,31 @@ impl<'js> IntoJs<'js> for JsValueWithNodes {
         }
 
         let obj = base_js.into_object().or_throw(ctx)?;
-        let nodes_proxy: QValue<'js> = ctx.eval(
-            r#"
+        let nodes_proxy = NodesProxy::get(ctx)?.call::<_, QValue>(())?;
+
+        obj.set("$nodes", nodes_proxy)?;
+        Ok(obj.into_value())
+    }
+}
+
+#[derive(JsLifetime)]
+pub(super) struct NodesProxy<'js>(Function<'js>);
+
+impl<'js> NodesProxy<'js> {
+    fn get(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
+        if let Some(factory) = ctx.userdata::<Self>() {
+            return Ok(factory.0.clone());
+        }
+        Self::set(ctx, ctx.eval(NODES_PROXY)?)
+    }
+
+    pub fn set(ctx: &Ctx<'js>, factory: Function<'js>) -> rquickjs::Result<Function<'js>> {
+        let _ = ctx.store_userdata(Self(factory.clone()));
+        Ok(factory)
+    }
+}
+
+pub(super) const NODES_PROXY: &str = r#"
             (() => {
               const _data = { loaded: false, inner: null };
               const data = () => {
@@ -136,14 +159,8 @@ impl<'js> IntoJs<'js> for JsValueWithNodes {
                 ownKeys: () => Object.keys(data()),
                 getOwnPropertyDescriptor: (target, prop) => Object.getOwnPropertyDescriptor(data(), prop),
               });
-            })();
-        "#,
-        )?;
-
-        obj.set("$nodes", nodes_proxy)?;
-        Ok(obj.into_value())
-    }
-}
+            })
+        "#;
 
 pub(crate) struct JsConverter<'r, 'js> {
     ctx: &'r Ctx<'js>,

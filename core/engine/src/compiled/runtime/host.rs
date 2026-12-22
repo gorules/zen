@@ -1,8 +1,11 @@
 use super::*;
 use crate::decision_graph::graph::handle_node;
 use crate::nodes::{
-    custom::CustomNodeHandler, function::FunctionNodeHandler, input::InputNodeHandler,
-    output::OutputNodeHandler, NodeContextBase, NodeContextConfig,
+    custom::CustomNodeHandler,
+    function::{v2::FunctionV2NodeHandler, FunctionNodeHandler},
+    input::InputNodeHandler,
+    output::OutputNodeHandler,
+    NodeContext, NodeContextBase, NodeContextConfig,
 };
 use std::cell::RefCell;
 
@@ -89,18 +92,25 @@ impl<'a> Frame<'a> {
                 Kind::FunctionNode {
                     content: crate::model::FunctionNodeContent::Version2(content),
                 } => {
-                    let mut loaded = false;
-                    let created = !ctx.extensions.function_runtime.initialized();
-                    cx.observe(|d| d.runtimes += usize::from(created));
-                    let result = crate::nodes::function::v2::FunctionV2NodeHandler
-                        .execute(
-                            crate::nodes::NodeContext::from_base(ctx, content.clone()),
-                            script.and_then(|s| s.bytecode.as_deref()),
-                            &mut loaded,
-                        )
-                        .await;
-                    cx.observe(|d| d.bytecode_loads += usize::from(loaded));
-                    result
+                    let ctx = NodeContext::from_base(ctx, content.clone());
+                    let code = script.and_then(|s| s.bytecode.as_deref());
+                    let shared = match script.zip(code) {
+                        Some((script, code)) if cx.request.is_none() => {
+                            script.sharing.attempt(&ctx, code).await
+                        }
+                        _ => None,
+                    };
+                    if let Some(response) = shared {
+                        ctx.trace(|t| t.log = response.logs);
+                        ctx.success(response.data)
+                    } else {
+                        let mut loaded = false;
+                        let created = !ctx.extensions.function_runtime.initialized();
+                        cx.observe(|d| d.runtimes += usize::from(created));
+                        let result = FunctionV2NodeHandler.execute(ctx, code, &mut loaded).await;
+                        cx.observe(|d| d.bytecode_loads += usize::from(loaded));
+                        result
+                    }
                 }
                 Kind::FunctionNode { content } => {
                     handle_node(ctx, content.clone(), FunctionNodeHandler).await

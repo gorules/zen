@@ -19,6 +19,7 @@ pub(crate) mod function;
 pub(crate) mod listener;
 pub(crate) mod module;
 pub(crate) mod serde;
+pub(crate) mod shared;
 pub(crate) mod strip;
 
 #[derive(Debug, Clone)]

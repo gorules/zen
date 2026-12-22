@@ -1,8 +1,11 @@
 use super::*;
 use crate::model::TransformAttributes;
 use crate::nodes::{
-    custom::DynamicCustomNode, function::v2::function::Function, http_handler::DynamicHttpHandler,
-    validator_cache::ValidatorCache, NodeHandlerExtensions,
+    custom::DynamicCustomNode,
+    function::v2::{function::Function, shared::Sharing},
+    http_handler::DynamicHttpHandler,
+    validator_cache::ValidatorCache,
+    NodeHandlerExtensions,
 };
 use crate::policy::{evaluator::EvalArtifact, BlockRef};
 
@@ -153,6 +156,7 @@ pub(super) struct Schema {
 pub(super) struct Script {
     pub handler: Option<compiler::Handler>,
     pub bytecode: Option<Arc<Bytecode>>,
+    pub sharing: Sharing,
 }
 pub(super) enum Child {
     Linked(Box<Graph>),

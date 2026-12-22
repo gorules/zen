@@ -8,7 +8,7 @@ use crate::nodes::function::v2::module::console::{Console, Log};
 use crate::nodes::function::v2::module::ModuleLoader;
 use crate::nodes::function::v2::serde::{JsValue, JsValueWithNodes};
 use rquickjs::promise::MaybePromise;
-use rquickjs::{async_with, AsyncContext, AsyncRuntime, CatchResultExt, Ctx, Module};
+use rquickjs::{async_with, AsyncContext, AsyncRuntime, CatchResultExt, Ctx, Module, Object};
 use serde::{Deserialize, Serialize};
 use zen_expression::variable::{ToVariable, Variable};
 
@@ -115,24 +115,38 @@ impl Function {
         Ok(code.is_some())
     }
 
+    pub(super) async fn reset(&self, ctx: &Ctx<'_>) -> FunctionResult {
+        self.dispatch_event_inner(ctx, RuntimeEvent::SoftReset)
+            .await
+    }
+
+    pub(super) async fn invoke<'js>(
+        ctx: &Ctx<'js>,
+        handler: rquickjs::Function<'js>,
+        data: JsValueWithNodes,
+    ) -> FunctionResult<HandlerResponse> {
+        let handler_promise: MaybePromise = handler.call((data, 5)).catch(ctx)?;
+        let handler_result = handler_promise.into_future::<JsValue>().await.catch(ctx)?;
+
+        let console = Console::from_context(ctx).or_throw(ctx)?;
+        let logs = console.logs.into_inner();
+
+        Ok(HandlerResponse {
+            data: handler_result.0,
+            logs,
+        })
+    }
+
     pub(crate) async fn call_handler(
         &self,
         name: &str,
         data: JsValueWithNodes,
     ) -> FunctionResult<HandlerResponse> {
         let k: FunctionResult<HandlerResponse> = async_with!(&self.ctx => |ctx| {
-            self.dispatch_event_inner(&ctx, RuntimeEvent::SoftReset).await?;
+            self.reset(&ctx).await?;
 
-            let m: rquickjs::Object = Module::import(&ctx, name).catch(&ctx)?.into_future().await.catch(&ctx)?;
-            let handler: rquickjs::Function = m.get("handler").catch(&ctx)?;
-
-            let handler_promise: MaybePromise = handler.call((data, 5)).catch(&ctx)?;
-            let handler_result = handler_promise.into_future::<JsValue>().await.catch(&ctx)?;
-
-            let console = Console::from_context(&ctx).or_throw(&ctx)?;
-            let logs = console.logs.into_inner();
-
-            Ok(HandlerResponse { data: handler_result.0, logs })
+            let m: Object = Module::import(&ctx, name).catch(&ctx)?.into_future().await.catch(&ctx)?;
+            Self::invoke(&ctx, m.get("handler").catch(&ctx)?, data).await
         })
         .await;
 

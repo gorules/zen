@@ -11,7 +11,7 @@ pub(super) use schema::Validation;
 use super::*;
 use crate::model::*;
 use ahash::HashMap;
-pub(super) use dispatch::Dispatch;
+pub(super) use dispatch::{Address, Classes, Dispatch, Source};
 
 #[derive(Copy, Clone, Eq, PartialEq, Hash)]
 enum Form {

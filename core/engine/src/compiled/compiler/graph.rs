@@ -564,6 +564,7 @@ impl Compiler {
                                 id: field.id.clone(),
                                 target: self.target(value, &path.into()),
                                 collect: collect && mode == Mode::First,
+                                exclusive: false,
                             })
                         })
                         .collect();

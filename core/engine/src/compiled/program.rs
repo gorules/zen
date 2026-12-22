@@ -105,6 +105,12 @@ impl Expr {
     pub fn ordered(&self) -> bool {
         self.ordered
     }
+    pub fn literal<'c>(
+        &self,
+        code: &'c [Result<lane::Program, IsolateError>],
+    ) -> Option<&'c lane::Literal> {
+        code[self.id.0].as_ref().ok()?.facts.literal.as_ref()
+    }
 }
 
 #[derive(Clone)]
@@ -186,16 +192,21 @@ pub(super) struct Input {
     pub source: Option<Expr>,
     pub slot: Slot,
 }
+impl Input {
+    pub fn traced(&self) -> Option<&Expr> {
+        (self.source.as_ref()).filter(|e| trace::Model::computed(&e.source))
+    }
+}
 pub(super) struct Field {
     pub id: Name,
     pub target: Target,
     pub collect: bool,
+    pub exclusive: bool,
 }
 #[derive(Default)]
 pub(super) struct Case {
     pub duplicates: usize,
     pub shares: Option<usize>,
-    pub keyed: bool,
     pub tests: Vec<Option<Expr>>,
     pub values: Vec<Option<Expr>>,
     pub needs: Vec<Vec<Read>>,

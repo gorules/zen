@@ -766,8 +766,27 @@ fn facts_follow_the_syntax() {
     let n = |n: i64| Decimal::from(n);
     assert_eq!(of("('a')").literal, Some(Literal::Text("a".into())));
     assert!(of("-5").literal.is_none() && of("(x)").projection.is_some());
-    assert_eq!(of("5 == x").equality.unwrap().1, Literal::Number(n(5)));
-    for (source, range) in [
+    let tests = |source: &str| -> Option<Vec<Test>> {
+        let tests = of(source).tests?;
+        Some(tests.into_iter().map(|(_, test)| test).collect())
+    };
+    let equal = |n: i64| Test::Equal(Literal::Number(n.into()));
+    let range = |source: &str| match tests(source)?.as_slice() {
+        [Test::Range(range)] => Some(*range),
+        _ => None,
+    };
+    assert_eq!(tests("5 == x"), Some(vec![equal(5)]));
+    assert_eq!(
+        tests("x == 5 or x == 6"),
+        Some(vec![Test::Any(vec![equal(5), equal(6)])])
+    );
+    assert_eq!(
+        tests("x == 5 and y != 6"),
+        Some(vec![equal(5), Test::Not(Box::new(equal(6)))])
+    );
+    assert_eq!(tests("x == 5 or y == 6"), None);
+    assert_eq!(tests("x and y == 6"), None);
+    for (source, expected) in [
         ("x > -5", Some((Excluded(n(-5)), Unbounded))),
         ("5 >= x", Some((Unbounded, Included(n(5))))),
         ("x >= 1 and x < 3", Some((Included(n(1)), Excluded(n(3))))),
@@ -777,11 +796,12 @@ fn facts_follow_the_syntax() {
         ("x > --5", None),
         ("x > y", None),
     ] {
-        assert_eq!(of(source).range.map(|r| r.1), range, "{source}");
+        assert_eq!(range(source), expected, "{source}");
     }
     assert!(of("x * 3").integer.is_some() && of("x * 3000000000").integer.is_none());
     assert!(of("rand(5)").unconditional && !of("rand(-1)").unconditional);
     assert!(of("sum(map(x, #.a))").reduction && !of("map(x, #)").reduction);
     let unary = Program::unary("> 5").unwrap().facts;
-    assert_eq!(unary.range.unwrap().1, (Excluded(n(5)), Unbounded));
+    let range = Test::Range((Excluded(n(5)), Unbounded));
+    assert_eq!(unary.tests.unwrap()[0].1, range);
 }

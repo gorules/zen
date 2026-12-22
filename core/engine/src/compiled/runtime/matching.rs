@@ -162,7 +162,8 @@ impl<'a> Frame<'a> {
         site: Site,
         cx: &mut Context,
         lists: &mut Collections<'a>,
-        groups: Option<std::collections::BTreeMap<usize, Vec<usize>>>,
+        groups: Option<Vec<dispatch::Candidates>>,
+        ready: &mut [Vec<bool>],
     ) {
         let n = self.data.len();
         let predicate = match site {
@@ -172,31 +173,17 @@ impl<'a> Frame<'a> {
         let graph_table = matches!(s.mode, Mode::First | Mode::Collect);
         let mut pending = Vec::new();
         let mut subsets: Vec<Vec<usize>> = Vec::new();
-        let mut ready = vec![vec![false; n]; s.inputs.len()];
         let extras = groups.is_none() && cx.options.trace && matches!(site, Site::Policy(_));
         let mut test_rows = Vec::new();
         let mut skip = 0;
         let mut matched = vec![false; n];
         let mut cache = vec![vec![None::<bool>; n]; s.predicates];
         let indexed = groups.is_some();
-        let mut batches = groups.map(|g| g.into_iter());
-        let mut next = 0;
-        loop {
-            let batch;
-            let (i, rows) = if let Some(groups) = &mut batches {
-                let Some((i, group)) = groups.next() else {
-                    break;
-                };
-                batch = group;
-                (i, batch.as_slice())
-            } else {
-                if next == s.cases.len() {
-                    break;
-                }
-                next += 1;
-                (next - 1, rows)
+        for (i, case) in s.cases.iter().enumerate() {
+            let (rows, tested) = match &groups {
+                Some(groups) => (groups[i].rows.as_slice(), groups[i].open.as_slice()),
+                None => (rows, rows),
             };
-            let case = &s.cases[i];
             if i < skip {
                 continue;
             }
@@ -212,9 +199,6 @@ impl<'a> Frame<'a> {
                 break;
             }
             for (j, test) in case.tests.iter().enumerate() {
-                if indexed && j == 0 && case.keyed {
-                    continue;
-                }
                 let Some(test) = test else { continue };
                 test_rows.clear();
                 let observe = extras
@@ -224,7 +208,8 @@ impl<'a> Frame<'a> {
                         .and_then(|f| f.source.as_ref())
                         .is_none_or(|e| !e.ordered());
                 test_rows.extend(
-                    rows.iter()
+                    tested
+                        .iter()
                         .copied()
                         .filter(|&r| self.live(r) && (matched[r] || observe)),
                 );
@@ -428,17 +413,25 @@ impl<'a> Frame<'a> {
         rows: &[usize],
         site: Site,
         picks: &mut [Pick],
-        mut obs: Option<&mut [Observation]>,
+        obs: Option<&mut [Observation]>,
         cx: &mut Context,
     ) {
-        if s.dispatch.as_ref().is_some_and(|p| p.direct.is_some()) {
-            self.direct_output(s, rows, picks, site, obs, cx);
-            return;
+        let mut writes: Vec<Vec<(usize, usize, Variable)>> = vec![];
+        if obs.is_some() {
+            writes.resize_with(self.data.len(), Vec::new)
         }
+        let constant = |i: usize, j: usize| {
+            let value = s.cases[i].values[j].as_ref();
+            s.outputs[j].exclusive && value.is_some_and(|e| e.literal(cx.code).is_some())
+        };
+        let written = |r: usize, j: usize| {
+            let mut cells = picks[r].cells.iter().copied();
+            cells.find(|&(i, c)| c == j && s.cases[i].values[c].is_some())
+        };
         let mut collected = Collections::default();
         let mut groups = std::collections::BTreeMap::<(usize, usize), Vec<usize>>::new();
         for &r in rows {
-            for &(i, j) in &picks[r].cells {
+            for &(i, j) in picks[r].cells.iter().filter(|&&(i, j)| !constant(i, j)) {
                 groups
                     .entry((s.cases[i].shares.unwrap_or(i), j))
                     .or_default()
@@ -460,11 +453,9 @@ impl<'a> Frame<'a> {
                 collected.field(j).collect(&active, &out);
                 self.data.recycle(out)
             } else {
-                if let Some(events) = obs.as_deref_mut() {
+                if obs.is_some() {
                     for (k, &r) in active.iter().enumerate() {
-                        events[r]
-                            .writes
-                            .push((field.target.path.clone(), out.at(k).materialize()))
+                        writes[r].push((i, j, out.at(k).materialize()))
                     }
                 }
                 self.scatter(field.target.slot, &active, out)
@@ -474,12 +465,7 @@ impl<'a> Frame<'a> {
         for (j, field) in s.outputs.iter().enumerate() {
             active.clear();
             active.extend(rows.iter().copied().filter(|&r| {
-                self.live(r)
-                    && (field.collect
-                        || !picks[r]
-                            .cells
-                            .iter()
-                            .any(|&(i, c)| c == j && s.cases[i].values[c].is_some()))
+                self.live(r) && (field.collect || written(r, j).is_none_or(|(i, j)| constant(i, j)))
             }));
             if active.is_empty() {
                 continue;
@@ -487,16 +473,20 @@ impl<'a> Frame<'a> {
             if field.collect {
                 std::mem::take(collected.field(j)).publish(self, field.target.slot, &active, false)
             } else {
-                self.write(field.target.slot, &active, |_, _| Cell::Null)
+                self.constants(s, field, &active, |r| written(r, j), Some(Cell::Null), cx)
             }
-            if let Some(events) = obs.as_deref_mut() {
+            if obs.is_some() {
                 for &r in &active {
-                    events[r].writes.push((
-                        field.target.path.clone(),
-                        self.data.at(field.target.slot, r).materialize(),
-                    ))
+                    let case = written(r, j).filter(|_| !field.collect);
+                    let value = self.data.at(field.target.slot, r).materialize();
+                    writes[r].push((case.map_or(usize::MAX, |(i, _)| i), j, value))
                 }
             }
+        }
+        for (event, mut writes) in obs.into_iter().flatten().zip(writes) {
+            writes.sort_by_key(|&(i, j, _)| (i, j));
+            let named = |(_, j, v): (usize, usize, Variable)| (s.outputs[j].target.path.clone(), v);
+            event.writes.extend(writes.into_iter().map(named))
         }
     }
 }

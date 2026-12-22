@@ -7,7 +7,7 @@ use crate::lexer::{ArithmeticOperator as A, Bracket, Lexer, LogicalOperator as L
 use crate::parser::{Node, Parser};
 use crate::{ExpressionKind, IsolateError, Variable};
 use bumpalo::Bump;
-pub use facts::Facts;
+pub use facts::{Facts, Test};
 use rust_decimal::{prelude::ToPrimitive, Decimal};
 use std::ops::Bound;
 pub type DecimalRange = (Bound<Decimal>, Bound<Decimal>);
@@ -57,6 +57,22 @@ impl Literal {
             Self::Bool(b) => Cell::Bool(*b),
             Self::Number(n) => Cell::Number(*n),
             Self::Text(s) => Cell::String(s.as_str().into()),
+        }
+    }
+    pub fn matches(&self, v: &Cell) -> bool {
+        match self {
+            Self::Null => v.is_null(),
+            Self::Bool(b) => matches!(v, Cell::Bool(x) if x == b),
+            Self::Number(n) => matches!(v, Cell::Number(x) if x == n),
+            Self::Text(s) => v.text() == Some(s.as_str()),
+        }
+    }
+}
+impl<'a> From<&'a Literal> for Cell<'a> {
+    fn from(v: &'a Literal) -> Self {
+        match v {
+            Literal::Text(s) => Cell::Text(s),
+            v => v.cell(),
         }
     }
 }

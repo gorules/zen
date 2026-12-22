@@ -6,18 +6,70 @@ use crate::lexer::{
 use crate::parser::Node;
 use rust_decimal::{prelude::ToPrimitive, Decimal};
 use std::ops::Bound::{Excluded, Included, Unbounded};
-use zen_types::view::Slot;
+use std::ops::RangeBounds;
+use zen_types::variable::Variable;
+use zen_types::view::{Slot, ValueRef};
 
 #[derive(Default)]
 pub struct Facts {
     pub literal: Option<Literal>,
     pub projection: Option<Slot>,
-    pub equality: Option<(Slot, Literal)>,
-    pub range: Option<(Slot, DecimalRange)>,
+    pub tests: Option<Vec<(Slot, Test)>>,
     pub integer: Option<Slot>,
     pub unconditional: bool,
     pub fresh: bool,
     pub reduction: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Test {
+    Equal(Literal),
+    Range(DecimalRange),
+    OneOf(Vec<Literal>),
+    Any(Vec<Test>),
+    Not(Box<Test>),
+}
+impl Test {
+    pub fn check(&self, v: &ValueRef) -> Option<bool> {
+        if matches!(v, ValueRef::Owned(Variable::Dynamic(_))) {
+            return None;
+        }
+        Some(match self {
+            Self::Equal(literal) => literal.matches(v),
+            Self::Range(range) => range.contains(&v.number()?),
+            Self::OneOf(_) if v.is_record() || v.list_len().is_some() => return None,
+            Self::OneOf(items) => items.iter().any(|item| item.matches(v)),
+            Self::Any(tests) => {
+                for test in tests {
+                    if test.check(v)? {
+                        return Some(true);
+                    }
+                }
+                false
+            }
+            Self::Not(test) => !test.check(v)?,
+        })
+    }
+    pub fn constants<'v>(&'v self, visit: &mut dyn FnMut(ValueRef<'v>)) {
+        match self {
+            Self::Equal(v) => visit(v.into()),
+            Self::OneOf(items) => items.iter().for_each(|v| visit(v.into())),
+            Self::Any(tests) => tests.iter().for_each(|test| test.constants(visit)),
+            Self::Not(test) => test.constants(visit),
+            Self::Range((lo, hi)) => [lo, hi].into_iter().for_each(|bound| {
+                if let Included(n) | Excluded(n) = bound {
+                    visit(ValueRef::Number(*n))
+                }
+            }),
+        }
+    }
+    pub fn listed(&self) -> bool {
+        match self {
+            Self::Equal(_) | Self::OneOf(_) => true,
+            Self::Any(tests) => tests.iter().all(Self::listed),
+            Self::Range(_) | Self::Not(_) => false,
+        }
+    }
 }
 
 impl<'a> Compiler<'a> {
@@ -28,7 +80,7 @@ impl<'a> Compiler<'a> {
             unconditional: literal.is_some() || Self::bounded_draw(root),
             literal,
             projection: self.field(root).filter(|_| !unary),
-            range: self.range(root),
+            tests: self.tests(root, unary),
             fresh: Self::fresh(root),
             reduction: !self.ordered && self.reduces(body),
             ..Default::default()
@@ -44,17 +96,13 @@ impl<'a> Compiler<'a> {
                 (None, Some(s)) => Some(s).zip(Self::literal(left)),
                 _ => None,
             };
-            match (operator, pair) {
-                (Operator::Comparison(C::Equal), pair) => facts.equality = pair,
-                (Operator::Arithmetic(op), Some((s, Literal::Number(n)))) if n.is_integer() => {
-                    let fits = match op {
-                        A::Add | A::Subtract => n.to_i64().is_some(),
-                        A::Multiply => n.to_i32().is_some(),
-                        _ => false,
-                    };
-                    facts.integer = fits.then_some(s)
-                }
-                _ => {}
+            if let (Operator::Arithmetic(op), Some((s, Literal::Number(n)))) = (operator, pair) {
+                let fits = match op {
+                    A::Add | A::Subtract => n.to_i64().is_some(),
+                    A::Multiply => n.to_i32().is_some(),
+                    _ => false,
+                };
+                facts.integer = (n.is_integer() && fits).then_some(s)
             }
         }
         facts
@@ -96,6 +144,9 @@ impl<'a> Compiler<'a> {
             _ => None,
         }
     }
+    fn constant(n: &'a Node<'a>) -> Option<Literal> {
+        Self::literal(n).or_else(|| Self::number(n).map(Literal::Number))
+    }
     fn bounded_draw(root: &'a Node<'a>) -> bool {
         let Node::FunctionCall {
             kind: FunctionKind::Internal(F::Rand),
@@ -105,6 +156,74 @@ impl<'a> Compiler<'a> {
             return false;
         };
         matches!(Self::literal(max), Some(Literal::Number(n)) if n.round().to_i64().is_some_and(|max| max >= 0))
+    }
+    fn tests(&mut self, n: &'a Node<'a>, unary: bool) -> Option<Vec<(Slot, Test)>> {
+        let n = Self::inner(n);
+        if let Node::Binary {
+            left,
+            operator: Operator::Logical(L::And),
+            right,
+        } = n
+        {
+            if let Some((s, range)) = self.range(n) {
+                return Some(vec![(s, Test::Range(range))]);
+            }
+            let mut tests = self.tests(left, true)?;
+            tests.extend(self.tests(right, true)?);
+            return Some(tests);
+        }
+        if !unary && matches!(n, Node::Member { .. } | Node::Identifier(_)) {
+            return Some(vec![(self.field(n)?, Test::Equal(Literal::Bool(true)))]);
+        }
+        self.test(n).map(|test| vec![test])
+    }
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
+    fn test(&mut self, n: &'a Node<'a>) -> Option<(Slot, Test)> {
+        let n = Self::inner(n);
+        let Node::Binary {
+            left,
+            operator,
+            right,
+        } = n
+        else {
+            return None;
+        };
+        let negate = |test| Test::Not(Box::new(test));
+        match operator {
+            Operator::Logical(L::Or) => {
+                let (a, left) = self.test(left)?;
+                let (b, right) = self.test(right)?;
+                let mut tests = match left {
+                    Test::Any(tests) => tests,
+                    test => vec![test],
+                };
+                tests.push(right);
+                (a == b).then_some((a, Test::Any(tests)))
+            }
+            Operator::Comparison(op @ (C::Equal | C::NotEqual)) => {
+                let (s, v) = match (self.field(left), self.field(right)) {
+                    (Some(s), None) => (s, Self::constant(right)?),
+                    (None, Some(s)) => (s, Self::constant(left)?),
+                    _ => return None,
+                };
+                let test = Test::Equal(v);
+                Some((s, if *op == C::Equal { test } else { negate(test) }))
+            }
+            Operator::Comparison(op @ (C::In | C::NotIn))
+                if matches!(Self::inner(right), Node::Array(_)) =>
+            {
+                let Node::Array(items) = Self::inner(right) else {
+                    return None;
+                };
+                let items: Option<_> = items.iter().map(|n| Self::constant(n)).collect();
+                let test = Test::OneOf(items?);
+                Some((
+                    self.field(left)?,
+                    if *op == C::In { test } else { negate(test) },
+                ))
+            }
+            _ => self.range(n).map(|(s, range)| (s, Test::Range(range))),
+        }
     }
     fn range(&mut self, n: &'a Node<'a>) -> Option<(Slot, DecimalRange)> {
         let Node::Binary {
@@ -173,7 +292,6 @@ impl<'a> Compiler<'a> {
             C::LessThanOrEqual => (Unbounded, Included(n)),
             C::GreaterThan => (Excluded(n), Unbounded),
             C::GreaterThanOrEqual => (Included(n), Unbounded),
-            C::Equal => (Included(n), Included(n)),
             _ => return None,
         };
         Some((s, bounds))

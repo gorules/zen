@@ -198,6 +198,7 @@ impl Program {
                             id: m.key.clone(),
                             target: compiler.target(scope.input, &m.key),
                             collect: false,
+                            exclusive: false,
                         }],
                         mode: Mode::Match,
                         cases,
@@ -213,6 +214,7 @@ impl Program {
                             id: c.id.clone(),
                             target: compiler.target(scope.input, &c.field),
                             collect: c.collect,
+                            exclusive: false,
                         })
                         .collect();
                     let mut switch =

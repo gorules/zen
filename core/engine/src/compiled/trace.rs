@@ -69,7 +69,7 @@ impl std::ops::Deref for Model {
     }
 }
 impl Model {
-    fn computed(field: &str) -> bool {
+    pub(super) fn computed(field: &str) -> bool {
         field.starts_with('$') || field.contains('(')
     }
     fn labels(&self) -> &Labels {

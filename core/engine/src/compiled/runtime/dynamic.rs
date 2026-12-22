@@ -109,7 +109,12 @@ impl Frame<'_> {
                     m.into_graph_arc()
                         .ok_or_else(|| format!("sub-decision '{key}' is a policy, expected graph"))
                 });
-            let same = matches!((&current,&result),(Some(child),Ok(source)) if Arc::ptr_eq(&child.source,source));
+            let same = match (&current, &result) {
+                (Some(child), Ok(source)) if Arc::ptr_eq(&child.source, source) => {
+                    child.pure || child.plan.links.current(loader).await
+                }
+                _ => false,
+            };
             if !same {
                 if let Some(child) = &current {
                     self.invoke(node, child, &pending, depth, obs.as_deref_mut(), cx)
@@ -144,9 +149,6 @@ impl Frame<'_> {
                 pending.clear();
                 if !self.live(r) {
                     skip = end
-                }
-                if !child.pure {
-                    current = None
                 }
             }
         }

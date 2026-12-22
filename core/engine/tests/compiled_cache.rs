@@ -1,13 +1,13 @@
 use serde_json::{json, Value};
 use std::sync::{
-    atomic::{AtomicI64, Ordering},
-    Arc,
+    atomic::{AtomicI64, AtomicUsize, Ordering},
+    Arc, Mutex,
 };
 use zen_engine::{
-    compiled::{Program, Version},
-    loader::{ClosureLoader, MemoryLoader},
+    compiled::{Column, Columns, Program, Version},
+    loader::{ClosureLoader, DecisionLoader, LoaderResponse, MemoryLoader},
     model::DecisionContent,
-    DecisionEngine, Variable,
+    Decision, DecisionEngine, EvaluationOptions, Variable,
 };
 
 fn graph(kind: &str, content: Value) -> DecisionContent {
@@ -146,4 +146,80 @@ fn threads_share_prepared_programs() {
             });
         }
     })
+}
+
+/// Children are only known at run time, but link their own children early.
+#[derive(Debug)]
+struct Late {
+    log: Mutex<Vec<String>>,
+    rows: AtomicUsize,
+    children: [Arc<DecisionContent>; 2],
+    leaves: [Arc<DecisionContent>; 2],
+}
+impl DecisionLoader for Late {
+    fn load<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = LoaderResponse> + 'a + Send>> {
+        self.log.lock().unwrap().push(key.into());
+        let row = self.rows.fetch_add(1, Ordering::Relaxed);
+        let child = self.children[usize::from(row >= 4)].clone();
+        Box::pin(async move { Ok(child) })
+    }
+    fn load_sync(&self, key: &str) -> Option<LoaderResponse> {
+        if key != "leaf" {
+            return None;
+        }
+        self.log.lock().unwrap().push(key.into());
+        let row = self.rows.load(Ordering::Relaxed) - 1;
+        Some(Ok(self.leaves[usize::from(row >= 2)].clone()))
+    }
+}
+
+#[tokio::test]
+async fn an_effectful_child_is_kept_until_it_or_its_links_change() {
+    let child = |script: &str| {
+        Arc::new(
+            serde_json::from_value::<DecisionContent>(json!({
+                "nodes":[
+                    {"id":"i","name":"i","type":"inputNode"},
+                    {"id":"f","name":"f","type":"functionNode","content":{"source":script}},
+                    {"id":"d","name":"d","type":"decisionNode","content":{"key":"leaf"}}
+                ],
+                "edges":[{"id":"a","sourceId":"i","targetId":"f"},{"id":"b","sourceId":"f","targetId":"d"}]
+            }))
+            .unwrap(),
+        )
+    };
+    let state = "globalThis.n = (globalThis.n ?? 0) + 1;";
+    let loader = Arc::new(Late {
+        log: Default::default(),
+        rows: Default::default(),
+        children: [1, 100].map(|scale| {
+            child(&format!(
+                "export const handler = i => {{ {state} return {{price: i.price * {scale} + globalThis.n - 1}} }}"
+            ))
+        }),
+        leaves: ["price+1", "price+2"].map(|e| Arc::new(expression(e))),
+    });
+    let DecisionContent::Graph(root) = call("late") else {
+        unreachable!()
+    };
+    let plan = Decision::from(root)
+        .with_loader(loader.clone())
+        .prepare()
+        .await
+        .unwrap();
+    let data = Columns::new(6).with("price", Column::I64(&[1, 2, 3, 4, 5, 6]));
+    let mut run = plan.session();
+    run.enable_diagnostics(true);
+    run.run(&data, EvaluationOptions::default()).await;
+    for (i, expected) in [2, 3, 5, 6, 502, 602].into_iter().enumerate() {
+        assert_eq!(json!(run.result(i).unwrap())["cost"], expected, "{i}");
+    }
+    assert_eq!(run.diagnostics().unwrap().child_preparations, 3);
+    let log = std::mem::take(&mut *loader.log.lock().unwrap());
+    let calls: Vec<_> = log.iter().filter(|k| *k == "late").collect();
+    assert_eq!(calls.len(), 6);
+    assert_eq!(log.len(), 6 + 6 + 1);
 }

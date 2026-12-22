@@ -11,8 +11,11 @@ use rquickjs::{
     async_with, CatchResultExt, Ctx, Error, Function as JsFunction, JsLifetime, Object,
 };
 use std::cell::Cell;
+use std::future::{poll_fn, Future};
+use std::pin::pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 use zen_types::decision::FunctionContent;
 
@@ -30,6 +33,7 @@ pub(crate) struct Sharing {
 
 impl Sharing {
     const DOUBT: usize = 16;
+    const REST: usize = 1024;
 
     pub fn new(stateless: Option<u32>) -> Self {
         Self {
@@ -48,6 +52,9 @@ impl Sharing {
     pub async fn attempt(&self, ctx: &Context, code: &Bytecode) -> Option<HandlerResponse> {
         let doubt = self.doubt.load(Ordering::Relaxed);
         if doubt >= Self::DOUBT {
+            let rested = doubt >= Self::REST;
+            let next = if rested { Self::DOUBT - 1 } else { doubt + 1 };
+            self.doubt.store(next, Ordering::Relaxed);
             return None;
         }
         let realm = SharedRealm::take(ctx).await?;
@@ -132,7 +139,7 @@ impl SharedRealm {
                 watch.refused.set(watch.running.get());
                 watch.running.get()
             });
-            let nodes = format!("((Object) => {NODES_PROXY})({{ keys: Object.keys, getOwnPropertyDescriptor: Object.getOwnPropertyDescriptor }})");
+            let nodes = format!("((Object, Proxy) => {NODES_PROXY})({{ keys: Object.keys, getOwnPropertyDescriptor: Object.getOwnPropertyDescriptor }}, Proxy)");
             NodesProxy::set(&ctx, ctx.eval(nodes).catch(&ctx)?)?;
             let seal: JsFunction = ctx.eval(include_str!("../../../../js/seal.js")).catch(&ctx)?;
             let _ = ctx.store_userdata(Handlers(seal.call((refuse,)).catch(&ctx)?));
@@ -149,25 +156,30 @@ impl SharedRealm {
         stateless: Option<u32>,
     ) -> Option<HandlerResponse> {
         let function = self.function.as_ref()?;
-        FunctionV2NodeHandler
-            .attach_globals(function, ctx)
-            .await
-            .ok()?;
         let limit = Self::BUDGET.min(Duration::from_millis(ctx.config.function_timeout_millis));
         let start = Instant::now();
         function
             .runtime()
             .set_interrupt_handler(Some(Box::new(move || start.elapsed() > limit)))
             .await;
+        FunctionV2NodeHandler
+            .attach_globals(function, ctx)
+            .await
+            .ok()?;
         let this = &self;
-        let response: FunctionResult<_> = async_with!(function.context() => |js| {
-            function.reset(&js).await?;
-            this.watch.running.set(true);
-            let handler = this.handler(&js, code, stateless)?;
-            let data = JsValueWithNodes(JsValue(ctx.input.clone()));
-            Function::invoke(&js, handler, data).await
-        })
-        .await;
+        let response: Poll<FunctionResult<_>> = {
+            let mut call = pin!(async_with!(function.context() => |js| {
+                function.reset(&js).await?;
+                this.watch.running.set(true);
+                let handler = this.handler(&js, code, stateless)?;
+                let data = JsValueWithNodes(JsValue(ctx.input.clone()));
+                Function::invoke(&js, handler, data).await
+            }));
+            poll_fn(|cx| Poll::Ready(call.as_mut().poll(cx))).await
+        };
+        let Poll::Ready(response) = response else {
+            return None;
+        };
         self.watch.running.set(false);
         let refused = self.watch.refused.take() || start.elapsed() > limit;
         if function.runtime().is_job_pending().await {

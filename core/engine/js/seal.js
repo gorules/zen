@@ -8,6 +8,7 @@
     eval,
     ...kinds.map((kind) => kind.constructor),
     Reflect,
+    Proxy,
     Object.isExtensible,
     Object.isFrozen,
     Object.isSealed,

@@ -76,7 +76,8 @@ impl Compiler {
                 let [var] = v.decls.as_slice() else {
                     return false;
                 };
-                matches!(var.init.as_deref(), Some(Expr::Arrow(_) | Expr::Fn(_)))
+                matches!(var.name, Pat::Ident(_))
+                    && matches!(var.init.as_deref(), Some(Expr::Arrow(_) | Expr::Fn(_)))
             }
             _ => false,
         }

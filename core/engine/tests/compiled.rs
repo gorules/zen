@@ -2493,3 +2493,156 @@ async fn closures_read_fields_a_loop_only_passed_through() {
     )
     .await;
 }
+
+fn step(id: &str, fields: &[(&str, &str)]) -> Value {
+    let list: Vec<_> = (fields.iter())
+        .map(|(key, value)| json!({"id":format!("{id}{key}"),"key":key,"value":value}))
+        .collect();
+    json!({"id":id,"name":id,"type":"expressionNode","content":{"passThrough":true,"expressions":list}})
+}
+fn call(id: &str, key: &str, attrs: Value) -> Value {
+    let mut content = json!({"key":key,"passThrough":true});
+    (content.as_object_mut().unwrap()).extend(attrs.as_object().unwrap().clone());
+    json!({"id":id,"name":id,"type":"decisionNode","content":content})
+}
+#[tokio::test]
+async fn routes_of_different_length_join_by_field() {
+    for policy in ["first", "collect"] {
+        let route = json!({"id":"s","name":"s","type":"switchNode","content":{"hitPolicy":policy,"statements":[{"id":"one","condition":"n > 2"},{"id":"two","condition":"n < 5"},{"id":"three","condition":"n == 4"}]}});
+        let d = chain(
+            vec![
+                input_node(),
+                route,
+                step("a", &[("fee", "n"), ("r.a", "gone"), ("gone", "null")]),
+                step("b", &[("r.b", "n / (n - 1)"), ("kept", "null")]),
+                step("c", &[("fee", "r.b"), ("r.c", "gone ?? kept")]),
+                step("end", &[("all", "[r, fee, gone, kept]")]),
+                output_node(),
+            ],
+            &[
+                ("i", "s", None),
+                ("s", "a", Some("one")),
+                ("s", "b", Some("two")),
+                ("b", "c", None),
+                ("s", "end", Some("three")),
+                ("a", "end", None),
+                ("c", "end", None),
+                ("end", "o", None),
+            ],
+        );
+        let rows = [
+            json!({"n":4,"gone":{"x":1},"r":{"a":{"y":2.0},"z":null}}),
+            json!({"n":4,"gone":{"x":1},"r":{"a":{"y":2.0}},"other":null}),
+            json!({"n":4,"kept":3.0,"r":null}),
+            json!({"n":3,"gone":[1],"r":5}),
+            json!({"n":1,"gone":true}),
+            json!({"n":9,"r":{"a":{"y":2}}}),
+            json!({"n":"bad"}),
+            json!({}),
+        ];
+        agrees_with_v1(&d, &rows).await;
+        agrees_with_v1(&d, &rows[..1]).await;
+    }
+}
+#[tokio::test]
+async fn calls_pass_their_results_on_by_field() {
+    let loader = Arc::new(MemoryLoader::default());
+    let model = |nodes: Vec<Value>, edges: &[(&str, &str, Option<&str>)]| {
+        let edges: Vec<_> = (edges.iter().enumerate())
+            .map(|(i, e)| json!({"id":i.to_string(),"sourceId":e.0,"targetId":e.1,"sourceHandle":e.2}))
+            .collect();
+        serde_json::from_value::<GraphContent>(json!({"nodes":nodes,"edges":edges})).unwrap()
+    };
+    let line = [("i", "t", None), ("t", "o", None)];
+    let table = json!({"id":"t","name":"t","type":"decisionTableNode","content":{"hitPolicy":"first","inputs":[{"id":"x","name":"x","field":"x"}],"outputs":[{"id":"p","name":"p","field":"rate"},{"id":"q","name":"q","field":"info.tag"}],"rules":[{"_id":"1","x":"> 5","p":"x * 2","q":"'big'"},{"_id":"2","x":"[1..5]","p":"null","q":""}]}});
+    let mut plain = step("t", &[("rate", "x / 2"), ("info", "note"), ("x", "null")]);
+    plain["content"]["passThrough"] = json!(false);
+    let enrich = step("t", &[("rate", "x + 1")]);
+    loader.add(
+        "table",
+        model(vec![input_node(), table, output_node()], &line),
+    );
+    loader.add(
+        "plain",
+        model(vec![input_node(), plain, output_node()], &line),
+    );
+    loader.add(
+        "enrich",
+        model(vec![input_node(), enrich, output_node()], &line),
+    );
+    let engine = DecisionEngine::default().with_loader(loader.clone());
+    let row = |x: Value, note: Value| json!({"x":x,"note":note,"info":{"old":1},"xs":[{"x":x,"note":note,"info":{"tag":false}},{"x":3,"rate":"prior"}]});
+    let rows = [
+        row(json!(7), json!({"tag":1})),
+        row(json!(2), json!(null)),
+        row(json!(0), json!("t")),
+        row(json!(6.0), json!([1])),
+        json!({"x":1,"xs":[]}),
+        json!({"x":8,"xs":[{"x":9},{"x":null}]}),
+        json!({"x":8,"xs":[{"x":"bad"}]}),
+        json!({"x":8,"xs":null}),
+    ];
+    let route = json!({"id":"s","name":"s","type":"switchNode","content":{"hitPolicy":"first","statements":[{"id":"yes","condition":"x > 1"},{"id":"no","condition":""}]}});
+    for key in ["table", "plain", "enrich"] {
+        for attrs in [
+            json!({}),
+            json!({"outputPath":"info"}),
+            json!({"passThrough":false}),
+            json!({"passThrough":false,"outputPath":"a.b"}),
+            json!({"executionMode":"loop","inputField":"xs","outputPath":"xs"}),
+            json!({"executionMode":"loop","inputField":"xs","outputPath":"done","passThrough":false}),
+        ] {
+            let nodes = vec![
+                input_node(),
+                route.clone(),
+                call("c", key, attrs),
+                step("n", &[("rate", "x")]),
+                step("end", &[("seen", "[rate, info, x, xs]")]),
+                output_node(),
+            ];
+            let edges = [
+                ("i", "s", None),
+                ("s", "c", Some("yes")),
+                ("s", "n", Some("no")),
+                ("c", "end", None),
+                ("n", "end", None),
+                ("end", "o", None),
+            ];
+            loader.add("main", model(nodes, &edges));
+            let d = engine.get_decision("main").await.unwrap().unwrap();
+            agrees_with_v1(&d, &rows).await;
+            agrees_with_v1(&d, &rows[..1]).await;
+        }
+    }
+}
+#[tokio::test]
+async fn nested_schemas_are_checked_on_columns() {
+    let model = schema_graph(
+        json!({"type":"object","required":["owner"],"properties":{
+            "price":{"type":"number"},
+            "owner":{"type":"object","required":["age","id"],"properties":{"age":{"type":"integer","minimum":18}}},
+            "tags":{"type":"array","minItems":1},
+            "notes":{"type":"array"}}}),
+        json!({"type":"object"}),
+    );
+    let d = Decision::from(model);
+    let good = json!({"price":1,"owner":{"age":20,"id":null},"tags":[1],"notes":[]});
+    let mut rows = vec![good.clone(), good];
+    let plan = d.prepare().await.unwrap();
+    let values: Vec<zen_engine::Variable> = rows.iter().map(Into::into).collect();
+    let mut run = plan.session();
+    run.enable_diagnostics(true);
+    run.run(Column::Any(&values), Default::default()).await;
+    assert_eq!(run.diagnostics().unwrap().validation_fallbacks, 0);
+    rows.extend([
+        json!({"price":1,"owner":{"age":17,"id":1}}),
+        json!({"price":1,"owner":{"age":20}}),
+        json!({"price":1,"owner":null}),
+        json!({"price":1,"owner":[]}),
+        json!({"price":1,"owner":{"age":20,"id":1},"tags":[]}),
+        json!({"price":1,"owner":{"age":20,"id":1},"notes":{}}),
+        json!({"price":1,"owner":{"age":20,"id":1},"notes":null}),
+        json!({"price":1}),
+    ]);
+    agrees_with_v1(&d, &rows).await;
+}

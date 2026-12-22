@@ -592,23 +592,14 @@ impl<'a> Frame<'a> {
         let mut offsets = Vec::with_capacity(rows.len() + 1);
         offsets.push(0);
         let mut parents = Vec::new();
-        let direct = self
-            .data
-            .input(node.arg)
-            .and_then(Column::items)
-            .filter(|(o, _)| o.len() == rows.len() + 1 && rows.len() == self.data.len());
         let mut frame = self.take_child();
-        let mut items = frame.data.buffer();
-        let values = items.values();
+        let mut items = None;
         let full = rows.len() == self.data.len();
-        let previous = self
-            .data
-            .list(node.arg)
-            .filter(|(_, _, s)| full && *s == item);
-        let grouped = self
-            .data
-            .grouped(node.arg)
-            .filter(|(o, _)| full && o.len() == rows.len() + 1);
+        let dense = |o: &[usize]| full && o.len() == rows.len() + 1;
+        let input = self.data.input(node.arg).and_then(Column::items);
+        let direct = input.filter(|v| dense(v.0));
+        let previous = self.data.list(node.arg).filter(|v| full && v.2 == item);
+        let grouped = self.data.grouped(node.arg).filter(|v| dense(v.0));
         let chained = previous.is_some();
         let shared = grouped.map(|(_, items)| items.clone());
         if let Some(o) = previous
@@ -618,6 +609,7 @@ impl<'a> Frame<'a> {
         {
             offsets.extend_from_slice(&o[1..]);
         } else {
+            let values = items.insert(frame.data.buffer()).values();
             for &r in rows {
                 let list = self.data.at(node.arg, r);
                 if let Some(len) = list.list_len() {
@@ -636,15 +628,12 @@ impl<'a> Frame<'a> {
         let len = offsets[rows.len()];
         frame.start_child(len, cx);
         if chained {
-            frame.data.recycle(items);
             self.data.exchange_list(node.arg, &mut frame.data);
         } else if let Some(child) = shared {
-            frame.data.bind_shared(item, child);
-            frame.data.recycle(items);
+            frame.data.bind_shared(item, child)
         } else if let Some((_, c)) = direct {
-            frame.data.bind(item, *c);
-            frame.data.recycle(items)
-        } else {
+            frame.data.bind(item, *c)
+        } else if let Some(items) = items {
             frame.publish(item, items)
         }
         let mut details = events

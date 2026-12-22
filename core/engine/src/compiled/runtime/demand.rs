@@ -527,13 +527,13 @@ impl<'a> Frame<'a> {
         let mut offsets = vec![0];
         let mut absent = vec![];
         let mut frame = self.take_child();
-        let mut items = frame.data.buffer();
         let direct = match self.data.input(m.source).and_then(Column::items) {
             Some((o, c)) if matches!(c, Column::Struct(_)) && o.len() == n + 1 => {
                 offsets = o.to_vec();
-                Some(*c)
+                Ok(*c)
             }
             _ => {
+                let mut items = frame.data.buffer();
                 let dst = items.values();
                 for r in 0..n {
                     let v = self.data.at(m.source, r);
@@ -553,16 +553,14 @@ impl<'a> Frame<'a> {
                     }
                     offsets.push(dst.len())
                 }
-                None
+                Err(items)
             }
         };
         let len = offsets[n];
         frame.start_child(len, cx);
-        if let Some(c) = direct {
-            frame.data.bind(m.entity, c);
-            frame.data.recycle(items)
-        } else {
-            frame.publish(m.entity, items)
+        match direct {
+            Ok(column) => frame.data.bind(m.entity, column),
+            Err(items) => frame.publish(m.entity, items),
         }
         let mut parents = Vec::with_capacity(len);
         for (r, &end) in offsets[1..].iter().enumerate() {

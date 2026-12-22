@@ -92,9 +92,6 @@ impl Compiler {
     /// forms. Leave later tests and non-equality alternatives in source order.
     pub(super) fn optimize(&self, op: &mut Op) {
         let Op::Switch(s) = op else { return };
-        if s.mode != Mode::Collect {
-            s.share()
-        }
         if s.cases.is_empty() || s.reference.is_some() {
             return;
         }

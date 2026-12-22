@@ -195,16 +195,7 @@ impl<'p, 'a> Bound<'p, 'a> {
             Source::Linked(storage, map, Selection::All) => storage.grouped(map[s]),
             Source::Items(items) if s == self.root => items.grouped(),
             Source::Input(v) if matches!(v.selection(), Selection::All) => {
-                match self.columns.get(s.index())?.as_ref()? {
-                    Column::Groups(o, c)
-                        if o.first() == Some(&0)
-                            && o.last() == Some(&c.len())
-                            && o.windows(2).all(|pair| pair[0] <= pair[1]) =>
-                    {
-                        Some((o, c))
-                    }
-                    _ => None,
-                }
+                self.columns.get(s.index()).copied().flatten()?.groups()
             }
             _ => None,
         }

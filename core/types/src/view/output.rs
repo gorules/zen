@@ -322,33 +322,6 @@ impl<'a> Output<'a> {
         self.reset(Kind::Values);
         &mut self.values
     }
-    pub fn integer_buffer(&mut self) -> Option<&mut [i64]> {
-        (self.exceptions.is_empty() && matches!(self.kind, Kind::I64)).then_some(&mut self.ints)
-    }
-    /// Widen the current buffer for heterogeneous updates.
-    pub fn cells(&mut self) -> &mut [ValueRef<'a>] {
-        if !matches!(self.kind, Kind::Values) {
-            if self.exceptions.is_empty() {
-                for i in 0..self.len() {
-                    self.values.push(self.at(i))
-                }
-            } else {
-                self.values = (0..self.len()).map(|i| self.at(i)).collect();
-                self.exceptions.clear();
-            }
-            self.kind = Kind::Values;
-            self.lists = None;
-        }
-        &mut self.values
-    }
-    /// Keep the logical row positions when a consumer rejects some results.
-    pub fn mask(&mut self, valid: impl Fn(usize) -> bool) {
-        for i in 0..self.len() {
-            if !valid(i) {
-                self.replace(i, ValueRef::Missing)
-            }
-        }
-    }
     pub fn clear(&mut self) {
         self.values();
     }
@@ -380,17 +353,38 @@ impl<'v> Domain<'v> {
         if let Some(v) = self.absence(row) {
             return v;
         }
-        let range = self.offsets[row]..self.offsets[row + 1];
         Variable::from_array(
-            range
+            self.range(row)
                 .map(|i| self.data.read(item, i, detach).materialize())
                 .collect(),
         )
         .into()
     }
+    fn range(&self, row: usize) -> std::ops::Range<usize> {
+        self.offsets[row]..self.offsets[row + 1]
+    }
     fn absence(&self, row: usize) -> Option<ValueRef<'v>> {
         let k = self.exceptions.binary_search_by_key(&row, |v| v.0).ok()?;
         Some(self.exceptions[k].1.clone())
+    }
+}
+
+enum Found<'s, 'a> {
+    Cell(ValueRef<'a>),
+    Node(&'s Storage<'a>, Slot, usize),
+}
+impl<'s, 'a> Found<'s, 'a> {
+    fn borrow(self) -> ValueRef<'s> {
+        match self {
+            Self::Cell(v) => v,
+            Self::Node(data, s, row) => ValueRef::Computed(data, s, row),
+        }
+    }
+    fn own(self) -> ValueRef<'a> {
+        match self {
+            Self::Cell(v) => v,
+            Self::Node(data, s, row) => data.at(s, row),
+        }
     }
 }
 
@@ -446,12 +440,6 @@ impl<'a> Storage<'a> {
             used: 0,
         }
     }
-    /// Reset a reusable frame and return calculated buffers to its scratch pool.
-    pub fn reset(&mut self, rows: usize, pool: &mut Vec<Output<'a>>) {
-        self.clear(rows);
-        pool.append(&mut self.buffers);
-    }
-
     pub fn clear(&mut self, rows: usize) {
         self.rows = rows;
         for slot in self.written.drain(..) {
@@ -507,9 +495,10 @@ impl<'a> Storage<'a> {
             self.recycle(out)
         }
     }
+    /// Publish atomically after execution, even when the destination is an operand.
     pub fn set(&mut self, slot: Slot, out: Output<'a>) {
-        let old = self.publish(slot, out);
-        if !old.is_empty() {
+        assert_eq!(self.rows, out.len());
+        if let Binding::Calculated(old) = self.replace(slot, Binding::Calculated(out)) {
             self.recycle(old)
         }
     }
@@ -630,7 +619,7 @@ impl<'a> Storage<'a> {
                     initialized += 1;
                     out.at(initialized - 1)
                 } else {
-                    self.base(slot, r)
+                    self.beneath::<true>(slot, r).own()
                 }
             });
             self.bindings[index] = Binding::Calculated(initial);
@@ -850,12 +839,7 @@ impl<'a> Storage<'a> {
         item: Slot,
     ) {
         assert!(std::ptr::eq(self.layout, child.layout));
-        assert!(
-            offsets.len() == self.rows + 1
-                && offsets.first() == Some(&0)
-                && offsets.last() == Some(&child.len())
-                && offsets.windows(2).all(|w| w[0] <= w[1])
-        );
+        assert!(offsets.len() == self.rows + 1 && super::contiguous(&offsets, child.len()));
         let id = self.domain(self.layout);
         let domain = &mut self.domains[id];
         domain.offsets = offsets;
@@ -904,16 +888,10 @@ impl<'a> Storage<'a> {
             return true;
         }
         if let Some(Column::Struct(c)) = self.input(s) {
-            return c.fields.iter().all(|(_, v)| {
-                matches!(
-                    v,
-                    Column::I64(_)
-                        | Column::Bool(_)
-                        | Column::Decimal(_)
-                        | Column::Text(_)
-                        | Column::Struct(_)
-                )
-            });
+            return c
+                .fields
+                .iter()
+                .all(|(_, v)| v.primitive() || matches!(v, Column::Struct(_)));
         }
         matches!(self.bindings[s.index()], Binding::Unbound)
             && self.patched[s.index()]
@@ -1066,7 +1044,7 @@ impl<'a> Storage<'a> {
             if ancestor.is_some_and(|a| a != s) {
                 return false;
             }
-            return match self.base(s, row) {
+            return match self.beneath::<true>(s, row).own() {
                 ValueRef::Owned(Variable::Object(o)) => o
                     .borrow()
                     .values()
@@ -1090,22 +1068,14 @@ impl<'a> Storage<'a> {
             Binding::Forward(source) => Some(source),
             Binding::Unbound if !matches!(self.layout[s].step, Step::Scope) => {
                 let path = &self.layout[s];
+                let source = self.forwarded(path.parent)?;
                 if matches!(self.bindings[path.parent.index()], Binding::Forward(_)) {
                     self.inherited[s.index()]
                 } else {
-                    self.layout
-                        .get(self.forwarded(path.parent)?, path.step.clone())
+                    self.layout.get(source, path.step.clone())
                 }
             }
             _ => None,
-        }
-    }
-    /// Publish atomically after execution, even when the destination is an operand.
-    pub fn publish(&mut self, slot: Slot, out: Output<'a>) -> Output<'a> {
-        assert_eq!(self.rows, out.len());
-        match self.replace(slot, Binding::Calculated(out)) {
-            Binding::Calculated(old) => old,
-            _ => Output::new(),
         }
     }
     fn replace(&mut self, slot: Slot, next: Binding<'a>) -> Binding<'a> {
@@ -1155,16 +1125,7 @@ impl<'a> Storage<'a> {
         match &self.bindings[s.index()] {
             Binding::Calculated(o) => o.grouped(),
             Binding::Shared(o) => o.grouped(),
-            _ => match self.input(s)? {
-                Column::Groups(o, c)
-                    if o.first() == Some(&0)
-                        && o.last() == Some(&c.len())
-                        && o.windows(2).all(|r| r[0] <= r[1]) =>
-                {
-                    Some((o, c))
-                }
-                _ => None,
-            },
+            _ => self.input(s)?.groups(),
         }
     }
     pub fn bind_shared(&mut self, s: Slot, items: Rc<Output<'a>>) {
@@ -1187,62 +1148,101 @@ impl<'a> Storage<'a> {
                 .map_or_else(|| self.input(s), |source| self.column(source)),
         }
     }
-    fn base(&self, s: Slot, row: usize) -> ValueRef<'a> {
-        if self.active[s.index()].get(row) == Some(&false) {
-            return match &self.layout[s].step {
-                Step::Scope => ValueRef::Missing,
-                step => self.base(self.layout[s].parent, row).project(step),
+    fn active(&self, s: Slot, row: usize) -> bool {
+        self.active[s.index()].get(row) != Some(&false)
+    }
+    fn forward_of(&self, s: Slot, row: usize) -> Option<Slot> {
+        match self.bindings[s.index()] {
+            Binding::Forward(source) if self.active(s, row) => Some(source),
+            _ => None,
+        }
+    }
+    fn root(&self, mut s: Slot, row: usize) -> Slot {
+        while let Some(source) = self.forward_of(s, row) {
+            s = source
+        }
+        s
+    }
+    fn items_of(
+        &self,
+        s: Slot,
+        row: usize,
+    ) -> Option<(&Storage<'a>, Slot, std::ops::Range<usize>)> {
+        let Binding::List(id, item) = self.bindings[s.index()] else {
+            return None;
+        };
+        let domain = &self.domains[id];
+        (self.active(s, row) && domain.absence(row).is_none())
+            .then(|| (&*domain.data, item, domain.range(row)))
+    }
+    fn find<const OWNED: bool>(&self, s: Slot, row: usize) -> Found<'_, 'a> {
+        if OWNED && (self.patched[s.index()] || self.retained[s.index()].is_some()) {
+            return Found::Node(self, s, row);
+        }
+        let s = if OWNED { s } else { self.origin(s) };
+        if !self.patched[s.index()] {
+            return self.beneath::<OWNED>(s, row);
+        }
+        match self.beneath::<OWNED>(self.root(s, row), row) {
+            Found::Cell(v)
+                if match &v {
+                    ValueRef::Missing => !self.present(s, row),
+                    v => !v.is_record() && v.list_len().is_none(),
+                } =>
+            {
+                Found::Cell(v)
+            }
+            _ => Found::Node(self, s, row),
+        }
+    }
+    fn beneath<const OWNED: bool>(&self, s: Slot, row: usize) -> Found<'_, 'a> {
+        let binding = &self.bindings[s.index()];
+        if matches!(binding, Binding::Unbound) || !self.active(s, row) {
+            let path = &self.layout[s];
+            if matches!(path.step, Step::Scope) {
+                return Found::Cell(ValueRef::Missing);
+            }
+            if matches!(binding, Binding::Unbound)
+                && self.forward_of(path.parent, row).is_some()
+                && let Some(source) = self.inherited[s.index()]
+            {
+                return self.find::<OWNED>(source, row);
+            }
+            return self.inherit::<OWNED>(path.parent, row, &path.step);
+        }
+        Found::Cell(match binding {
+            Binding::Input(view) => view.at(row),
+            Binding::Parent(column, parents) => column.at(parents[row]),
+            Binding::Calculated(out) => out.at(row),
+            Binding::Shared(out) => out.at(row),
+            Binding::Forward(source) => return self.find::<OWNED>(*source, row),
+            Binding::List(id, item) => match self.domains[*id].absence(row) {
+                Some(v) => v,
+                None if OWNED => self.domains[*id].owned(*item, row, false),
+                None => return Found::Node(self, s, row),
+            },
+            Binding::Unbound => unreachable!(),
+        })
+    }
+    fn inherit<const OWNED: bool>(&self, mut s: Slot, row: usize, step: &Step) -> Found<'_, 'a> {
+        while let Some(source) = self.forward_of(s, row) {
+            if let Some(field) = self.layout.get(source, step.clone())
+                && (self.patched[field.index()]
+                    || !matches!(self.bindings[field.index()], Binding::Unbound))
+            {
+                return self.find::<OWNED>(field, row);
+            }
+            s = source;
+        }
+        if let Some((items, item, range)) = self.items_of(s, row) {
+            return match step {
+                Step::Index(i) if *i < range.len() => items.find::<OWNED>(item, range.start + i),
+                _ => Found::Cell(ValueRef::Missing),
             };
         }
-        match &self.bindings[s.index()] {
-            Binding::List(id, slot) => self.domains[*id].owned(*slot, row, false),
-            Binding::Parent(column, parents) => column.at(parents[row]),
-            Binding::Input(c) => c.at(row),
-            Binding::Forward(source) => self.at(*source, row),
-            Binding::Calculated(o) => o.at(row),
-            Binding::Shared(o) => o.at(row),
-            Binding::Unbound => {
-                let path = &self.layout[s];
-                if matches!(path.step, Step::Scope) {
-                    return ValueRef::Missing;
-                }
-                // An unmentioned key is inherited from the same base.
-                // Project through intervening overlays without assembling
-                // every older record just to read a single leaf.
-                let mut parent = path.parent;
-                if matches!(self.bindings[parent.index()], Binding::Forward(_))
-                    && let Some(src) = self.inherited[s.index()]
-                {
-                    return self.at(src, row);
-                }
-                while let Binding::Forward(source) = self.bindings[parent.index()] {
-                    if !self.active[parent.index()].is_empty() {
-                        break;
-                    }
-                    if let Some(field) = self.layout.get(source, path.step.clone()) {
-                        if self.patched[field.index()]
-                            || !matches!(self.bindings[field.index()], Binding::Unbound)
-                        {
-                            return self.at(field, row);
-                        }
-                    }
-                    parent = source;
-                }
-                if let Step::Index(i) = path.step
-                    && let Some((id, item)) = self.list_binding(parent)
-                {
-                    let d = &self.domains[id];
-                    if let Some(v) = d.absence(row) {
-                        return v.element(i);
-                    }
-                    return if i < d.offsets[row + 1] - d.offsets[row] {
-                        d.data.at(item, d.offsets[row] + i)
-                    } else {
-                        ValueRef::Missing
-                    };
-                }
-                self.base(parent, row).project(&path.step)
-            }
+        match self.beneath::<OWNED>(s, row) {
+            Found::Node(data, s, row) if !OWNED => data.project(s, row, step),
+            found => Found::Cell(found.own().project(step)),
         }
     }
     /// Borrow a version without converting records or lists to owned objects.
@@ -1254,147 +1254,71 @@ impl<'a> Storage<'a> {
         if row >= self.rows {
             return ValueRef::Missing;
         }
-        let s = self.origin(s);
-        if !self.patched[s.index()] {
-            if let Some((id, _)) = self.list_binding(s) {
-                return self.domains[id]
-                    .absence(row)
-                    .unwrap_or(ValueRef::Computed(self, s, row));
+        match self.find::<false>(s, row) {
+            Found::Node(..) if self.retained[s.index()].is_some() => {
+                ValueRef::Computed(self, s, row)
             }
-            if matches!(self.bindings[s.index()], Binding::Unbound)
-                && !matches!(self.layout[s].step, Step::Scope)
-            {
-                return self.inherit(s, row);
-            }
-            if let Binding::Forward(src) = self.bindings[s.index()]
-                && self.active[s.index()].is_empty()
-            {
-                return self.observe(src, row);
-            }
-            return self.base(s, row);
-        }
-        let mut root = s;
-        while let Binding::Forward(source) = self.bindings[root.index()] {
-            root = source
-        }
-        let base = match self.bindings[root.index()] {
-            Binding::List(..) => return ValueRef::Computed(self, s, row),
-            Binding::Unbound => self.inherit(root, row),
-            _ => self.base(root, row),
-        };
-        match base {
-            ValueRef::Missing if !self.present(s, row) => ValueRef::Missing,
-            ValueRef::Missing => ValueRef::Computed(self, s, row),
-            v if v.is_record() || v.list_len().is_some() => ValueRef::Computed(self, s, row),
-            other => other,
+            found => found.borrow(),
         }
     }
     fn present(&self, mut s: Slot, row: usize) -> bool {
         loop {
             if self.children[s.index()].iter().any(|&child| {
-                if self.active[child.index()].get(row) == Some(&false)
-                    && !self.patched[child.index()]
-                {
-                    return false;
-                }
-                match &self.bindings[child.index()] {
-                    Binding::Unbound => self.present(child, row),
-                    Binding::Calculated(out) => {
-                        !matches!(out.at(row), ValueRef::Missing) || self.present(child, row)
-                    }
-                    _ => !matches!(self.observe(child, row), ValueRef::Missing),
+                if matches!(self.bindings[child.index()], Binding::Unbound) {
+                    self.present(child, row)
+                } else {
+                    !matches!(
+                        self.find::<false>(child, row),
+                        Found::Cell(ValueRef::Missing)
+                    )
                 }
             }) {
                 return true;
             }
-            let Binding::Forward(src) = self.bindings[s.index()] else {
+            let Some(source) = self.forward_of(s, row) else {
                 return false;
             };
-            s = src
-        }
-    }
-    fn inherit(&self, s: Slot, row: usize) -> ValueRef<'_> {
-        let p = &self.layout[s];
-        if matches!(p.step, Step::Scope) {
-            return ValueRef::Missing;
-        }
-        match self.bindings[p.parent.index()] {
-            Binding::Forward(src) => self.project(src, row, p.step.clone()),
-            Binding::List(..) => self.project_base(p.parent, row, &p.step),
-            Binding::Unbound => self.inherit(p.parent, row).project(&p.step),
-            _ => self.base(p.parent, row).project(&p.step),
-        }
-    }
-    pub(super) fn length(&self, mut s: Slot, row: usize) -> Option<usize> {
-        while let Binding::Forward(source) = self.bindings[s.index()] {
             s = source
         }
-        match self.bindings[s.index()] {
-            Binding::List(id, _) => {
-                let d = &self.domains[id];
-                if let Some(v) = d.absence(row) {
-                    return v.list_len();
-                }
-                Some(d.offsets[row + 1] - d.offsets[row])
-            }
-            Binding::Unbound => self.inherit(s, row).list_len(),
-            _ => self.base(s, row).list_len(),
+    }
+    pub(super) fn length(&self, s: Slot, row: usize) -> Option<usize> {
+        let root = self.root(s, row);
+        match self.items_of(root, row) {
+            Some((_, _, range)) => Some(range.len()),
+            None => self.beneath::<false>(root, row).borrow().list_len(),
         }
     }
-    pub(super) fn project(&self, mut s: Slot, row: usize, step: Step) -> ValueRef<'_> {
-        loop {
-            if let Some(field) = self.layout.get(s, step.clone()) {
-                return self.observe(field, row);
-            }
-            let Binding::Forward(src) = self.bindings[s.index()] else {
-                break;
-            };
-            s = src
+    fn project(&self, s: Slot, row: usize, step: &Step) -> Found<'_, 'a> {
+        match self.layout.get(s, step.clone()) {
+            Some(field) => self.find::<false>(field, row),
+            None => self.inherit::<false>(s, row, step),
         }
-        self.project_base(s, row, &step)
     }
-    fn project_base(&self, s: Slot, row: usize, step: &Step) -> ValueRef<'_> {
-        match self.bindings[s.index()] {
-            Binding::List(id, item) => {
-                let d = &self.domains[id];
-                if let Some(v) = d.absence(row) {
-                    return v.project(step);
-                }
-                if let Step::Index(i) = *step
-                    && i < d.offsets[row + 1] - d.offsets[row]
-                {
-                    d.data.observe(item, d.offsets[row] + i)
-                } else {
-                    ValueRef::Missing
-                }
-            }
-            Binding::Unbound => self.inherit(s, row).project(step),
-            _ => self.base(s, row).project(step),
-        }
+    pub(super) fn field(&self, s: Slot, row: usize, step: &Step) -> ValueRef<'_> {
+        self.project(s, row, step).borrow()
     }
     pub(super) fn keys(&self, s: Slot, row: usize, visit: &mut dyn FnMut(&str)) {
         let mut layers = smallvec::SmallVec::<[Slot; 8]>::new();
         let mut root = s;
-        while let Binding::Forward(src) = self.bindings[root.index()] {
-            layers.push(root);
-            root = src
+        layers.push(root);
+        while let Some(source) = self.forward_of(root, row) {
+            root = source;
+            layers.push(root)
         }
-        if matches!(self.bindings[root.index()], Binding::List(..)) {
+        if self.items_of(root, row).is_some() {
             return;
         }
-        layers.push(root);
-        let mut seen = ahash::HashSet::default();
-        let base = if matches!(self.bindings[root.index()], Binding::Unbound) {
-            self.inherit(root, row)
-        } else {
-            self.base(root, row)
+        let present = |key: &super::Key| {
+            !matches!(
+                self.project(s, row, &Step::Field(key.clone())),
+                Found::Cell(ValueRef::Missing)
+            )
         };
+        let mut seen = ahash::HashSet::default();
+        let base = self.beneath::<false>(root, row).borrow();
         base.visit_keys(&mut |k| {
             let key = super::Key::from(k);
-            if !matches!(
-                self.project(s, row, Step::Field(key.clone())),
-                ValueRef::Missing
-            ) {
+            if present(&key) {
                 visit(k)
             }
             seen.insert(key);
@@ -1403,10 +1327,7 @@ impl<'a> Storage<'a> {
             for &field in &self.children[layer.index()] {
                 if let Step::Field(k) = &self.layout[field].step
                     && seen.insert(k.clone())
-                    && !matches!(
-                        self.project(s, row, Step::Field(k.clone())),
-                        ValueRef::Missing
-                    )
+                    && present(k)
                 {
                     visit(k)
                 }
@@ -1442,24 +1363,20 @@ impl<'a> Storage<'a> {
     // current storage borrow (including mutable object identity).
     fn owned(&self, s: Slot, row: usize, detach: bool) -> ValueRef<'a> {
         if !self.patched[s.index()] {
-            if detach {
-                if let Some((id, item)) = self.list_binding(s) {
-                    return self.domains[id].owned(item, row, true);
-                }
-                if let Binding::Forward(src) = self.bindings[s.index()] {
-                    return self.read(src, row, true);
-                }
-                let v = self.base(s, row);
-                return match v {
-                    ValueRef::Owned(_)
+            if detach && let Some((id, item)) = self.list_binding(s) {
+                return self.domains[id].owned(item, row, true);
+            }
+            return match self.beneath::<true>(s, row) {
+                Found::Node(data, s, row) => data.read(s, row, detach),
+                Found::Cell(
+                    v @ (ValueRef::Owned(_)
                     | ValueRef::Record(..)
                     | ValueRef::List(..)
                     | ValueRef::Items(..)
-                    | ValueRef::Computed(..) => v.materialize().deep_clone().into(),
-                    other => other,
-                };
-            }
-            return self.base(s, row);
+                    | ValueRef::Computed(..)),
+                ) if detach => v.materialize().deep_clone().into(),
+                Found::Cell(v) => v,
+            };
         }
         // Apply a chain of immutable overlays in publication order to a
         // single shallow copy. Stop at an already observed parent version.
@@ -1477,7 +1394,7 @@ impl<'a> Storage<'a> {
         }
         let value = if layers.is_empty() {
             layers.push(s);
-            self.base(s, row)
+            self.beneath::<true>(s, row).own()
         } else {
             self.read(prior, row, detach)
         };

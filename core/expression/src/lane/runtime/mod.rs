@@ -5,7 +5,7 @@ mod row;
 
 use super::compiler::{Block, Branch, Lookup, Op, Reg};
 use super::kernels::{Kernel, Result};
-use super::{Column, Mapping, Output, Program, Slot, Storage, ValueRef as Cell, View};
+use super::{Column, Mapping, Output, Program, Slot, ValueRef as Cell, View};
 use super::{EvaluationContext, RuntimeOptions, Selection};
 use crate::functions::{arguments::Arguments, internal};
 use crate::lexer::LogicalOperator as L;
@@ -115,7 +115,6 @@ pub struct Runner<'a> {
     positions: Vec<usize>,
     projected: Option<(Slot, Slot, Mapping)>,
     offsets: Vec<usize>,
-    spare: Output<'a>,
     steps: Vec<Vec<super::ExpressionStep>>,
 }
 impl<'a> Runner<'a> {
@@ -156,12 +155,6 @@ impl<'a> Runner<'a> {
         self.steps.clear();
         self.execute(b, out)
     }
-    /// Execute a unary predicate with its linked $ column. Missing context
-    /// takes precedence over faults in the body and only bool may escape.
-    pub fn run_unary(&mut self, b: &Bound<'_, 'a>, out: &mut Output<'a>) {
-        assert!(b.program.is_unary(), "expected unary program");
-        self.run(b, out)
-    }
     pub fn run_with_steps(&mut self, b: &Bound<'_, 'a>, out: &mut Output<'a>) {
         self.steps.clear();
         self.steps.resize_with(b.len(), Vec::new);
@@ -201,16 +194,9 @@ impl<'a> Runner<'a> {
                 }
             }
             if let Some(slot) = b.program.dollar {
-                let dense = matches!(
-                    b.column(slot),
-                    Some(
-                        Column::I64(_)
-                            | Column::Decimal(_)
-                            | Column::Bool(_)
-                            | Column::Text(_)
-                            | Column::Struct(_)
-                    )
-                );
+                let dense = b
+                    .column(slot)
+                    .is_some_and(|c| c.primitive() || matches!(c, Column::Struct(_)));
                 if !dense {
                     let mut missing = 0;
                     for i in 0..n {
@@ -270,13 +256,6 @@ impl<'a> Runner<'a> {
                 }
             }
         }
-    }
-    /// Publish only after all operands have been consumed, retaining prior
-    /// destination capacity for the next call.
-    pub fn run_into(&mut self, p: &Program, map: &Mapping, storage: &mut Storage<'a>, dst: Slot) {
-        let mut out = std::mem::take(&mut self.spare);
-        self.run(&p.link(map, storage), &mut out);
-        self.spare = storage.publish(dst, out);
     }
     fn observe(&mut self, b: &Bound<'_, 'a>, id: u32, value: Variable) {
         let entries = &mut self.steps[self.row.index];

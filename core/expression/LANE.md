@@ -25,9 +25,13 @@ fn example() -> Result<(), zen_expression::IsolateError> {
     data.bind(price, Column::I64(&[3, 5]));
     data.bind(qty, Column::I64(&[2, 4]));
     let mut vm = Runner::new();
-    vm.run_into(&line, &a, &mut data, total);
+    let mut out = data.buffer();
+    vm.run(&line.link(&a, &data), &mut out);
+    data.set(total, out);
     assert!((0..data.len()).all(|i| vm.error(i).is_none()));
-    vm.run_into(&quote, &b, &mut data, result);
+    let mut out = data.buffer();
+    vm.run(&quote.link(&b, &data), &mut out);
+    data.set(result, out);
     assert!((0..data.len()).all(|i| vm.error(i).is_none()));
     assert!(matches!(data.column(result), Some(Column::I64([9, 25]))));
     Ok(())
@@ -36,7 +40,7 @@ fn example() -> Result<(), zen_expression::IsolateError> {
 
 - `program.dependencies()` records source evaluation order. `reads()` and `writes()` filter this slice. Each dependency carries its lexical scope, conditionality, preceding store count and original-root flag. A version is a conservative ordering marker. A guarded store may never execute.
 - Index a mapping with a local `Slot` to obtain its enclosing address. `link_at(scope, program.slots())` rebases the outer scope. Lexical item scopes get fresh addresses. Use `field(parent, key)` for literal keys containing dots and `element(parent, index)` for array positions. Dynamic accesses retain their base and key dependencies.
-- Bind `$` for unary programs. `run_into` publishes the result after consuming all inputs, even when an address overlaps. Assignments inside an expression are local. Read `Runner::error(i)` before reusing the runner. Errors are indexed by logical row and do not automatically stop the next program.
+- Bind `$` for unary programs. `Storage::set` publishes the result after the run has consumed all inputs, even when an address overlaps. Assignments inside an expression are local. Read `Runner::error(i)` before reusing the runner. Errors are indexed by logical row and do not automatically stop the next program.
 - For ordinary inputs use `program.bind(View::from(&input))` then `runner.one(&bound)` or `runner.run(&bound, &mut output)`. Use `program.link(&mapping, &storage)` to bind caller slots without publishing. `program.evaluate(&input)` materializes one result.
 - `View::from(&output)` borrows the result. A selection addresses physical rows and preserves duplicates. Invalid indices yield missing cells. `ValueRef::materialize()` converts missing to language null. Short columns and optional ancestors use checked projection.
 

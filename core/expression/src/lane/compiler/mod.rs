@@ -209,9 +209,6 @@ impl Program {
     pub fn draws(&self) -> bool {
         self.draws
     }
-    pub fn registers(&self) -> usize {
-        self.count
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

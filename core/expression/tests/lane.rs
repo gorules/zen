@@ -30,6 +30,18 @@ fn field(p: &Program, key: &str) -> Slot {
         .0
 }
 
+fn run_into<'a>(
+    vm: &mut Runner<'a>,
+    p: &Program,
+    map: &Mapping,
+    storage: &mut Storage<'a>,
+    dst: Slot,
+) {
+    let mut out = storage.buffer();
+    vm.run(&p.link(map, storage), &mut out);
+    storage.set(dst, out);
+}
+
 #[test]
 fn independently_linked_slots() {
     let line = Program::standard("customer.price * customer.quantity").unwrap();
@@ -62,19 +74,19 @@ fn independently_linked_slots() {
     );
     data.bind(c[field(&dynamic, "useTotal")], Column::Bool(&[true, false]));
     let mut vm = Runner::new();
-    vm.run_into(&line, &a, &mut data, dst);
+    run_into(&mut vm, &line, &a, &mut data, dst);
     assert!(matches!(data.column(dst), Some(Column::I64([6, 20]))));
-    vm.run_into(&quote, &b, &mut data, final_slot);
+    run_into(&mut vm, &quote, &b, &mut data, final_slot);
     assert!(matches!(
         data.column(final_slot),
         Some(Column::I64([9, 25]))
     ));
-    vm.run_into(&dynamic, &c, &mut data, final_slot);
+    run_into(&mut vm, &dynamic, &c, &mut data, final_slot);
     assert_eq!(data.at(final_slot, 0).number(), Some(6.into()));
     assert_eq!(data.at(final_slot, 1).number(), Some(5.into()));
-    vm.run_into(&line, &d, &mut data, final_slot);
+    run_into(&mut vm, &line, &d, &mut data, final_slot);
     assert_eq!(data.at(final_slot, 0).number(), Some(200.into()));
-    vm.run_into(&quote, &b, &mut data, dst);
+    run_into(&mut vm, &quote, &b, &mut data, dst);
     assert_eq!(data.at(dst, 1).number(), Some(25.into()));
     assert_eq!(data.at(a[price], 1).number(), Some(5.into()));
 }
@@ -92,8 +104,8 @@ fn link_to_unary_and_track_guarded_writes() {
     let mut storage = Storage::new(&slots, 2);
     storage.bind(source, Column::I64(&[1, 4]));
     let mut runner = Runner::new();
-    runner.run_into(&value, &a, &mut storage, reference);
-    runner.run_into(&condition, &b, &mut storage, answer);
+    run_into(&mut runner, &value, &a, &mut storage, reference);
+    run_into(&mut runner, &condition, &b, &mut storage, answer);
     assert_eq!(storage.at(answer, 0).materialize(), Variable::Bool(false));
     assert_eq!(storage.at(answer, 1).materialize(), Variable::Bool(true));
 
@@ -680,12 +692,12 @@ fn integer_results_with_dynamic_exceptions_are_reusable() {
     let mut storage = Storage::new(&layout, values.len());
     storage.bind(x, Column::Any(&values));
     let mut r = Runner::new();
-    r.run_into(&first, &a, &mut storage, product);
+    run_into(&mut r, &first, &a, &mut storage, product);
     assert!(r.error(1).is_some());
     assert!(
         matches!(storage.column(product),Some(Column::Overlay(o)) if matches!(o.base(),Column::I64(_)))
     );
-    r.run_into(&second, &b, &mut storage, sum);
+    run_into(&mut r, &second, &b, &mut storage, sum);
     assert_eq!(storage.at(sum, 0).number(), Some(6.into()));
     assert_eq!(storage.at(sum, 4).number(), Some(Decimal::new(375, 2)));
     assert!(matches!(storage.at(sum, 1), ValueRef::Missing));

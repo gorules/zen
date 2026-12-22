@@ -53,6 +53,24 @@ impl<'a> Vector<'a> {
             Location::Buffer => self.output.at(i),
         }
     }
+    pub(super) fn lists<'s>(
+        &'s self,
+        b: &'s Bound<'_, 'a>,
+        scope: Slot,
+    ) -> Option<(&'s [usize], Bound<'s, 'a>)> {
+        let (offsets, items) = match self.location {
+            Location::Input(s) => {
+                if let Some((offsets, items)) = b.list(s) {
+                    let items = Bound::new(b.program, (*items).into(), scope, b.evaluation);
+                    return Some((offsets, items));
+                }
+                b.grouped(s)?
+            }
+            Location::Buffer => self.output.grouped()?,
+            _ => return None,
+        };
+        Some((offsets, b.items(items, scope)))
+    }
     pub(super) fn numbers<'s>(&'s self, b: &'s Bound<'_, 'a>) -> Option<Numbers<'s>> {
         match self.location {
             Location::Filtered(_) => None,

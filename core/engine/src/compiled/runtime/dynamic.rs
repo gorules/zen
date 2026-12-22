@@ -234,11 +234,7 @@ impl Frame<'_> {
             if f.errors[i].is_some() {
                 dst.push(Cell::Missing)
             } else {
-                dst.push(
-                    Variable::empty_object()
-                        .merge_clone(&f.data.at(g.result, i).materialize())
-                        .into(),
-                )
+                dst.push(f.data.merged(g.result, i, None).into())
             }
         }
         let errors = std::mem::take(&mut f.errors);

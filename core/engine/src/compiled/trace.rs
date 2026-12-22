@@ -54,11 +54,10 @@ impl NodeEvent {
             if let Some(sub) = &self.detail.sub {
                 sub.resolve(data, row)
             }
-            let input = data.at(self.slots.0, row).materialize();
             let input = if matches!(self.model.kind, Kind::InputNode { .. }) {
-                input.deep_clone()
+                data.detached(self.slots.0, row)
             } else {
-                input
+                data.at(self.slots.0, row).materialize()
             };
             NodeValues {
                 input,

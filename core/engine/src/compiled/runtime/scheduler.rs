@@ -308,8 +308,11 @@ impl<'a> Frame<'a> {
                         {
                             cx.observe(|d| d.records += active.len());
                             self.write(node.output, active, |data, r| {
-                                node.transform(data, r, data.at(node.value, r).materialize())
-                                    .into()
+                                let value = match node.op {
+                                    Op::Call(_) => data.merged(node.value, r, None),
+                                    _ => data.at(node.value, r).materialize(),
+                                };
+                                node.transform(data, r, value).into()
                             })
                         }
                     }
@@ -529,9 +532,7 @@ impl<'a> Frame<'a> {
                 }
                 if normalize && !self.data.omit_null_fields(g.result, rows) {
                     self.write(g.result, rows, |data, r| {
-                        Variable::empty_object()
-                            .merge(&data.at(g.result, r).materialize())
-                            .into()
+                        data.merged(g.result, r, None).into()
                     })
                 }
                 for &r in rows {
@@ -781,9 +782,6 @@ impl<'a> Frame<'a> {
 }
 impl Node {
     fn transform(&self, data: &Storage<'_>, r: usize, mut v: Variable) -> Variable {
-        if matches!(self.op, Op::Call(_)) && self.each.is_none() {
-            v = Variable::empty_object().merge_clone(&v)
-        }
         if let Some(path) = &self.attrs.output_path {
             let wrapper = Variable::empty_object();
             wrapper.dot_insert(path, v);

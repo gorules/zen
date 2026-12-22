@@ -42,6 +42,13 @@ impl VariableMap {
         self.len() == 0
     }
 
+    pub(crate) fn omit_nulls(&mut self) {
+        match &mut self.0 {
+            Repr::Small(entries) => entries.retain(|(_, v)| !matches!(v, Variable::Null)),
+            Repr::Large(map) => map.retain(|_, v| !matches!(v, Variable::Null)),
+        }
+    }
+
     pub fn clear(&mut self) {
         match &mut self.0 {
             Repr::Small(entries) => entries.clear(),

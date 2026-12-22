@@ -175,6 +175,10 @@ impl<'a> ValueRef<'a> {
         }
     }
     pub fn materialize(&self) -> Variable {
+        self.build(None)
+    }
+    /// Copy every nested container without the omitted keys, or share them.
+    fn build(&self, omit: Omit) -> Variable {
         match self {
             Self::Missing | Self::Null => Variable::Null,
             Self::Bool(b) => Variable::Bool(*b),
@@ -182,26 +186,49 @@ impl<'a> ValueRef<'a> {
             Self::Text(s) => Variable::String((*s).into()),
             Self::String(s) => Variable::String(s.clone()),
             Self::EmptyRecord => Variable::empty_object(),
-            Self::Computed(data, s, row) => data.at(*s, *row).materialize(),
-            Self::Json(v) => Variable::from(*v),
-            Self::Owned(v) => v.clone(),
-            Self::List(_, r) | Self::Items(_, r) => Variable::from_array(
-                (0..r.len())
-                    .map(|i| self.element(i).materialize())
+            Self::Computed(data, s, row) => data.read(*s, *row, omit).materialize(),
+            Self::Json(Value::Object(o)) if omit.is_some() => {
+                record(o.iter().map(|(k, v)| (k.as_str().into(), v.into())), omit)
+            }
+            Self::Json(v) if omit.is_none() || !v.is_array() => Variable::from(*v),
+            Self::Owned(Variable::Object(o)) if omit.is_some() => record(
+                o.borrow()
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone().into())),
+                omit,
+            ),
+            Self::Owned(v) if omit.is_none() || !v.is_array() => v.clone(),
+            Self::Record(c, row) => record(
+                c.fields.iter().map(|(k, col)| (k.clone(), col.at(*row))),
+                omit,
+            ),
+            list => Variable::from_array(
+                (0..list.list_len().unwrap_or(0))
+                    .map(|i| list.element(i).build(omit))
                     .collect(),
             ),
-            Self::Record(c, row) => {
-                let mut map = VariableMap::with_capacity(c.fields.len());
-                for (k, col) in &c.fields {
-                    let cell = col.at(*row);
-                    if !matches!(cell, Self::Missing) {
-                        map.insert(k.clone(), cell.materialize());
-                    }
-                }
-                Variable::from_object(map)
-            }
         }
     }
+    fn capture(self, omit: Omit) -> Self {
+        let nested = self.is_record() || self.list_len().is_some();
+        if omit.is_some() && nested {
+            self.build(omit).into()
+        } else {
+            self
+        }
+    }
+}
+
+type Omit<'k> = Option<&'k [&'k str]>;
+
+fn record<'a>(fields: impl Iterator<Item = (Symbol, ValueRef<'a>)>, omit: Omit) -> Variable {
+    let mut map = VariableMap::with_capacity(fields.size_hint().0);
+    for (k, v) in fields {
+        if !matches!(v, ValueRef::Missing) && !omit.is_some_and(|keys| keys.contains(&k.as_str())) {
+            map.insert(k, v.build(omit));
+        }
+    }
+    Variable::from_object(map)
 }
 
 pub fn contiguous(offsets: &[usize], len: usize) -> bool {

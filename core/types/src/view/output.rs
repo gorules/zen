@@ -1,4 +1,4 @@
-use super::{Column, Slot, Slots, Step, ValueRef, View};
+use super::{Column, Omit, Slot, Slots, Step, ValueRef, View};
 use crate::variable::Variable;
 use rust_decimal::Decimal;
 use std::cell::OnceCell;
@@ -349,13 +349,13 @@ struct Domain<'a> {
 }
 
 impl<'v> Domain<'v> {
-    fn owned(&self, item: Slot, row: usize, detach: bool) -> ValueRef<'v> {
+    fn owned(&self, item: Slot, row: usize, omit: Omit) -> ValueRef<'v> {
         if let Some(v) = self.absence(row) {
-            return v;
+            return v.capture(omit);
         }
         Variable::from_array(
             self.range(row)
-                .map(|i| self.data.read(item, i, detach).materialize())
+                .map(|i| self.data.read(item, i, omit).materialize())
                 .collect(),
         )
         .into()
@@ -790,7 +790,7 @@ impl<'a> Storage<'a> {
             // A partial replacement can coexist with an earlier list version.
             // Freeze only the selected arrays before releasing the scratch domain.
             self.write(slot, active, |data, r| {
-                data.domains[id].owned(Slot::ROOT, r, false)
+                data.domains[id].owned(Slot::ROOT, r, None)
             });
             self.used -= 1;
         }
@@ -1218,7 +1218,7 @@ impl<'a> Storage<'a> {
             Binding::Forward(source) => return self.find::<OWNED>(*source, row),
             Binding::List(id, item) => match self.domains[*id].absence(row) {
                 Some(v) => v,
-                None if OWNED => self.domains[*id].owned(*item, row, false),
+                None if OWNED => self.domains[*id].owned(*item, row, None),
                 None => return Found::Node(self, s, row),
             },
             Binding::Unbound => unreachable!(),
@@ -1334,48 +1334,62 @@ impl<'a> Storage<'a> {
             }
         }
     }
-    /// Export into a consumer that will mutate or clean its result. Copy
-    /// borrowed mutable leaves, never the fresh containers assembled here.
+    /// Export into a consumer that will mutate its result. Copy borrowed
+    /// mutable leaves, never the fresh containers assembled here.
     pub fn detached(&self, s: Slot, row: usize) -> Variable {
-        self.read(s, row, true).materialize()
+        self.read(s, row, Some(&[])).materialize()
+    }
+    /// The value merged into an empty record. Omitting keys, at any depth,
+    /// also detaches the result.
+    pub fn merged(&self, s: Slot, row: usize, omit: Omit) -> Variable {
+        match self.read(s, row, omit).materialize() {
+            Variable::Object(o) => {
+                let mut fields = match omit {
+                    Some(_) => std::mem::take(&mut *o.borrow_mut()),
+                    None => o.borrow().clone(),
+                };
+                fields.omit_nulls();
+                Variable::from_object(fields)
+            }
+            v @ Variable::Array(_) => v,
+            _ => Variable::empty_object(),
+        }
     }
     pub fn at(&self, s: Slot, row: usize) -> ValueRef<'a> {
-        self.read(s, row, false)
+        self.read(s, row, None)
     }
-    fn read(&self, s: Slot, row: usize, detach: bool) -> ValueRef<'a> {
+    pub(super) fn read(&self, s: Slot, row: usize, omit: Omit) -> ValueRef<'a> {
         if row >= self.rows {
             return ValueRef::Missing;
         }
-        if !detach && let Some(cache) = &self.retained[s.index()] {
+        if omit.is_none()
+            && let Some(cache) = &self.retained[s.index()]
+        {
             let cells = cache.get_or_init(|| (0..self.rows).map(|_| OnceCell::new()).collect());
             return cells[row]
                 .get_or_init(|| {
-                    let v = self.owned(s, row, false);
+                    let v = self.owned(s, row, None);
                     (!matches!(v, ValueRef::Missing)).then(|| v.materialize())
                 })
                 .clone()
                 .map(ValueRef::from)
                 .unwrap_or_default();
         }
-        self.owned(s, row, detach)
+        self.owned(s, row, omit)
     }
     // Compatibility boundary for consumers that keep a value beyond the
     // current storage borrow (including mutable object identity).
-    fn owned(&self, s: Slot, row: usize, detach: bool) -> ValueRef<'a> {
+    fn owned(&self, s: Slot, row: usize, omit: Omit) -> ValueRef<'a> {
+        let omitted = |key: &str| omit.is_some_and(|keys| keys.contains(&key));
         if !self.patched[s.index()] {
-            if detach && let Some((id, item)) = self.list_binding(s) {
-                return self.domains[id].owned(item, row, true);
+            if omit.is_some()
+                && let Some((id, item)) = self.list_binding(s)
+            {
+                return self.domains[id].owned(item, row, omit);
             }
             return match self.beneath::<true>(s, row) {
-                Found::Node(data, s, row) => data.read(s, row, detach),
-                Found::Cell(
-                    v @ (ValueRef::Owned(_)
-                    | ValueRef::Record(..)
-                    | ValueRef::List(..)
-                    | ValueRef::Items(..)
-                    | ValueRef::Computed(..)),
-                ) if detach => v.materialize().deep_clone().into(),
-                Found::Cell(v) => v,
+                Found::Node(data, s, row) => data.read(s, row, omit),
+                Found::Cell(v) => v.capture(omit),
             };
         }
         // Apply a chain of immutable overlays in publication order to a
@@ -1388,7 +1402,7 @@ impl<'a> Storage<'a> {
             }
             layers.push(prior);
             prior = source;
-            if !detach && self.retained[prior.index()].is_some() {
+            if omit.is_none() && self.retained[prior.index()].is_some() {
                 break;
             }
         }
@@ -1396,7 +1410,7 @@ impl<'a> Storage<'a> {
             layers.push(s);
             self.beneath::<true>(s, row).own()
         } else {
-            self.read(prior, row, detach)
+            self.read(prior, row, omit)
         };
         if !matches!(value, ValueRef::Missing) && !value.is_record() && value.list_len().is_none() {
             return value;
@@ -1408,7 +1422,7 @@ impl<'a> Storage<'a> {
         if absent && prior == s {
             let mut leaf = s;
             while let [child] = self.children[leaf.index()].as_slice() {
-                if !matches!(self.layout[*child].step, Step::Field(_))
+                if !matches!(&self.layout[*child].step, Step::Field(k) if !omitted(k))
                     || !self.active[child.index()].is_empty()
                 {
                     break;
@@ -1421,7 +1435,7 @@ impl<'a> Storage<'a> {
                 }
             }
             if leaf != s {
-                let mut result = self.read(leaf, row, detach);
+                let mut result = self.read(leaf, row, omit);
                 if matches!(result, ValueRef::Missing) {
                     return result;
                 }
@@ -1442,8 +1456,8 @@ impl<'a> Storage<'a> {
             ValueRef::EmptyRecord => Variable::from_object(
                 crate::variable::VariableMap::with_capacity(self.children[s.index()].len()),
             ),
-            _ if detach && prior != s => value.materialize(),
-            _ if detach => value.materialize().deep_clone(),
+            _ if omit.is_some() && prior != s => value.materialize(),
+            _ if omit.is_some() => value.build(omit),
             _ => value.materialize().depth_clone(1),
         };
         for &child in layers
@@ -1458,10 +1472,10 @@ impl<'a> Storage<'a> {
             match &path.step {
                 Step::Scope => continue,
                 Step::Field(key) => {
-                    let v = self.read(child, row, detach);
-                    if parent.is_array() {
+                    if parent.is_array() || parent.is_object() && omitted(key) {
                         continue;
                     }
+                    let v = self.read(child, row, omit);
                     if !parent.is_object() {
                         if matches!(v, ValueRef::Missing) {
                             continue;
@@ -1471,7 +1485,7 @@ impl<'a> Storage<'a> {
                         ))
                     }
                     let obj = parent.as_object().unwrap();
-                    if matches!(v, ValueRef::Missing) {
+                    if omitted(key) || matches!(v, ValueRef::Missing) {
                         obj.borrow_mut().remove_str(key);
                     } else {
                         obj.borrow_mut().insert_str(key, v.materialize());
@@ -1481,7 +1495,7 @@ impl<'a> Storage<'a> {
                     if let Some(array) = parent.as_array()
                         && let Some(cell) = array.borrow_mut().get_mut(*i)
                     {
-                        *cell = self.read(child, row, detach).materialize();
+                        *cell = self.read(child, row, omit).materialize();
                     }
                 }
             }

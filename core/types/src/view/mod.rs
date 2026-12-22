@@ -1,0 +1,360 @@
+//! Borrowed records and columns. Missing is distinct from a present null until
+//! the consuming language requests a materialized value.
+mod output;
+mod slots;
+pub use output::{Output, Storage};
+pub use slots::{Mapping, Path, Slot, Slots, Step};
+
+use crate::symbol::Symbol;
+use crate::variable::{Variable, VariableMap};
+use rust_decimal::Decimal;
+use serde_json::Value;
+use std::ops::Range;
+
+#[derive(Clone, Debug, Default)]
+pub enum ValueRef<'a> {
+    #[default]
+    Missing,
+    Null,
+    Bool(bool),
+    Number(Decimal),
+    Text(&'a str),
+    Json(&'a Value),
+    Record(&'a Columns<'a>, usize),
+    List(&'a Column<'a>, Range<usize>),
+    /// Rc-backed objects and arrays retain identity across field reads.
+    Owned(Variable),
+}
+
+impl From<Variable> for ValueRef<'_> {
+    fn from(v: Variable) -> Self {
+        match v {
+            Variable::Null => Self::Null,
+            Variable::Bool(b) => Self::Bool(b),
+            Variable::Number(n) => Self::Number(n),
+            other => Self::Owned(other),
+        }
+    }
+}
+impl<'a> From<&'a Value> for ValueRef<'a> {
+    fn from(v: &'a Value) -> Self {
+        match v {
+            Value::String(s) => Self::Text(s),
+            Value::Array(_) | Value::Object(_) => Self::Json(v),
+            _ => Variable::from(v).into(),
+        }
+    }
+}
+
+impl<'a> ValueRef<'a> {
+    pub fn is_null(&self) -> bool {
+        matches!(self, Self::Null | Self::Missing)
+    }
+    pub fn is_record(&self) -> bool {
+        matches!(
+            self,
+            Self::Record(..) | Self::Json(Value::Object(_)) | Self::Owned(Variable::Object(_))
+        )
+    }
+    pub fn text(&self) -> Option<&str> {
+        match self {
+            Self::Text(s) => Some(s),
+            Self::Owned(Variable::String(s)) => Some(s),
+            _ => None,
+        }
+    }
+    pub fn number(&self) -> Option<Decimal> {
+        match self {
+            Self::Number(n) => Some(*n),
+            _ => None,
+        }
+    }
+    pub fn list_len(&self) -> Option<usize> {
+        match self {
+            Self::List(_, range) => Some(range.len()),
+            Self::Json(Value::Array(a)) => Some(a.len()),
+            Self::Owned(Variable::Array(a)) => Some(a.borrow().len()),
+            _ => None,
+        }
+    }
+    pub fn field(&self, key: &str) -> Self {
+        match self {
+            Self::Record(c, row) => c.get(key).map(|v| v.at(*row)),
+            Self::Json(v) => v.get(key).map(Self::from),
+            Self::Owned(Variable::Object(o)) => o.borrow().get_str(key).cloned().map(Self::from),
+            _ => None,
+        }
+        .unwrap_or_default()
+    }
+    pub fn element(&self, i: usize) -> Self {
+        match self {
+            Self::List(c, r) if i < r.len() => Some(c.at(r.start + i)),
+            Self::Json(Value::Array(a)) => a.get(i).map(Self::from),
+            Self::Owned(Variable::Array(a)) => a.borrow().get(i).cloned().map(Self::from),
+            Self::Text(t) => i
+                .checked_add(1)
+                .and_then(|end| t.get(i..end))
+                .map(Self::Text),
+            Self::Owned(v) => v
+                .as_str()
+                .and_then(|s| s.get(i..i.checked_add(1)?))
+                .map(|s| Self::Owned(Variable::String(s.into()))),
+            _ => None,
+        }
+        .unwrap_or_default()
+    }
+    pub fn project(&self, step: &Step) -> Self {
+        match step {
+            Step::Field(k) => self.field(k),
+            Step::Index(i) => self.element(*i),
+            Step::Scope => Self::Missing,
+        }
+    }
+    /// Compare backing storage, not structural equality. Only borrowed
+    /// containers need identity tracking when converting into Rc-backed values.
+    pub fn same_source(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Json(a), Self::Json(b)) => std::ptr::eq(*a, *b),
+            (Self::Record(a, i), Self::Record(b, j)) => i == j && std::ptr::eq(*a, *b),
+            (Self::List(a, r), Self::List(b, t)) => r == t && std::ptr::eq(*a, *b),
+            _ => false,
+        }
+    }
+    pub fn materialize(&self) -> Variable {
+        match self {
+            Self::Missing | Self::Null => Variable::Null,
+            Self::Bool(b) => Variable::Bool(*b),
+            Self::Number(n) => Variable::Number(*n),
+            Self::Text(s) => Variable::String((*s).into()),
+            Self::Json(v) => Variable::from(*v),
+            Self::Owned(v) => v.clone(),
+            Self::List(c, r) => {
+                Variable::from_array(r.clone().map(|i| c.at(i).materialize()).collect())
+            }
+            Self::Record(c, row) => {
+                let mut map = VariableMap::with_capacity(c.fields.len());
+                for (k, col) in &c.fields {
+                    let cell = col.at(*row);
+                    if !matches!(cell, Self::Missing) {
+                        map.insert(k.clone(), cell.materialize());
+                    }
+                }
+                Variable::from_object(map)
+            }
+        }
+    }
+}
+
+/// Offsets are absolute indices in the corresponding child or byte buffer.
+/// Malformed, truncated or out-of-range cells read as missing.
+#[derive(Clone, Copy, Debug)]
+pub enum Column<'a> {
+    I64(&'a [i64]),
+    Decimal(&'a [Decimal]),
+    Bool(&'a [bool]),
+    Text(&'a [&'a str]),
+    Utf8(&'a [usize], &'a [u8]),
+    Any(&'a [Variable]),
+    Json(&'a [Value]),
+    Refs(&'a [ValueRef<'a>]),
+    Struct(&'a Columns<'a>),
+    List(&'a [usize], &'a Column<'a>),
+    Nullable(&'a Column<'a>, &'a [bool]),
+    Present(&'a Column<'a>, &'a [bool]),
+}
+impl<'a> Column<'a> {
+    pub fn len(self) -> usize {
+        match self {
+            Self::I64(v) => v.len(),
+            Self::Decimal(v) => v.len(),
+            Self::Bool(v) => v.len(),
+            Self::Text(v) => v.len(),
+            Self::Any(v) => v.len(),
+            Self::Json(v) => v.len(),
+            Self::Refs(v) => v.len(),
+            Self::Struct(c) => c.len(),
+            Self::List(o, _) | Self::Utf8(o, _) => o.len().saturating_sub(1),
+            Self::Nullable(v, _) | Self::Present(v, _) => v.len(),
+        }
+    }
+    pub fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+    pub fn at(self, i: usize) -> ValueRef<'a> {
+        if i >= self.len() {
+            return ValueRef::Missing;
+        }
+        match self {
+            Self::I64(v) => ValueRef::Number(v[i].into()),
+            Self::Decimal(v) => ValueRef::Number(v[i]),
+            Self::Bool(v) => ValueRef::Bool(v[i]),
+            Self::Text(v) => ValueRef::Text(v[i]),
+            Self::Any(v) => v[i].clone().into(),
+            Self::Json(v) => (&v[i]).into(),
+            Self::Refs(v) => v[i].clone(),
+            Self::Struct(c) => ValueRef::Record(c, i),
+            Self::List(o, child) if o[i] <= o[i + 1] && o[i + 1] <= child.len() => {
+                ValueRef::List(child, o[i]..o[i + 1])
+            }
+            Self::List(..) => ValueRef::Missing,
+            Self::Utf8(o, data) => data
+                .get(o[i]..o[i + 1])
+                .and_then(|s| std::str::from_utf8(s).ok())
+                .map(ValueRef::Text)
+                .unwrap_or_default(),
+            Self::Nullable(v, valid) => match valid.get(i) {
+                Some(true) => v.at(i),
+                Some(false) => ValueRef::Null,
+                None => ValueRef::Missing,
+            },
+            Self::Present(v, present) => {
+                if present.get(i) == Some(&true) {
+                    v.at(i)
+                } else {
+                    ValueRef::Missing
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Columns<'a> {
+    len: usize,
+    fields: Vec<(Symbol, Column<'a>)>,
+}
+impl<'a> Columns<'a> {
+    pub fn new(len: usize) -> Self {
+        Self {
+            len,
+            fields: Vec::new(),
+        }
+    }
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    pub fn with(mut self, key: &str, column: Column<'a>) -> Self {
+        if let Some((_, c)) = self.fields.iter_mut().find(|(k, _)| k.as_str() == key) {
+            *c = column;
+        } else {
+            self.fields.push((key.into(), column))
+        }
+        self
+    }
+    pub fn get(&self, key: &str) -> Option<Column<'a>> {
+        self.fields
+            .iter()
+            .find(|(k, _)| k.as_str() == key)
+            .map(|(_, c)| *c)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub enum Selection<'a> {
+    #[default]
+    All,
+    Indices(&'a [usize]),
+}
+#[derive(Clone, Copy, Debug)]
+pub struct View<'a> {
+    column: Column<'a>,
+    selection: Selection<'a>,
+}
+impl<'a> View<'a> {
+    /// Indices always address the original input. Out-of-range rows are missing.
+    pub fn select(self, indices: &'a [usize]) -> Self {
+        Self {
+            selection: Selection::Indices(indices),
+            ..self
+        }
+    }
+    pub fn selection(self) -> Selection<'a> {
+        self.selection
+    }
+    pub fn len(self) -> usize {
+        match self.selection {
+            Selection::All => self.column.len(),
+            Selection::Indices(v) => v.len(),
+        }
+    }
+    pub fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+    pub fn physical(self, row: usize) -> Option<usize> {
+        let i = match self.selection {
+            Selection::All => row,
+            Selection::Indices(v) => *v.get(row)?,
+        };
+        (i < self.column.len()).then_some(i)
+    }
+    /// Returns None for a non-record scalar. The cached position is
+    /// validated on every row and may be reused with reordered records.
+    #[inline]
+    pub fn field(self, row: usize, key: &str, position: &mut usize) -> Option<ValueRef<'a>> {
+        let Some(i) = self.physical(row) else {
+            return Some(ValueRef::Missing);
+        };
+        match self.column {
+            Column::Any(values) => match &values[i] {
+                Variable::Object(o) => Some(
+                    o.borrow()
+                        .get_positioned(key, position)
+                        .cloned()
+                        .map(ValueRef::from)
+                        .unwrap_or_default(),
+                ),
+                Variable::Null => Some(ValueRef::Missing),
+                _ => None,
+            },
+            other => {
+                let v = other.at(i);
+                (v.is_record() || v.is_null()).then(|| v.field(key))
+            }
+        }
+    }
+    pub fn at(self, row: usize) -> ValueRef<'a> {
+        self.physical(row)
+            .map(|i| self.column.at(i))
+            .unwrap_or_default()
+    }
+    pub fn column(self) -> Column<'a> {
+        self.column
+    }
+}
+impl<'a> From<Column<'a>> for View<'a> {
+    fn from(column: Column<'a>) -> Self {
+        Self {
+            column,
+            selection: Selection::All,
+        }
+    }
+}
+impl<'a> From<&'a Columns<'a>> for View<'a> {
+    fn from(c: &'a Columns<'a>) -> Self {
+        Column::Struct(c).into()
+    }
+}
+macro_rules! views {
+    ($t:ty,$column:ident) => {
+        impl<'a> From<&'a $t> for View<'a> {
+            fn from(v: &'a $t) -> Self {
+                Self::from(std::slice::from_ref(v))
+            }
+        }
+        impl<'a> From<&'a [$t]> for View<'a> {
+            fn from(v: &'a [$t]) -> Self {
+                Column::$column(v).into()
+            }
+        }
+        impl<'a> From<&'a Vec<$t>> for View<'a> {
+            fn from(v: &'a Vec<$t>) -> Self {
+                v.as_slice().into()
+            }
+        }
+    };
+}
+views!(Value, Json);
+views!(Variable, Any);

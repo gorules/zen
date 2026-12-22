@@ -672,14 +672,39 @@ pub(crate) mod imp {
         )))
     }
 
-    pub fn sum(args: Arguments) -> anyhow::Result<V> {
-        let a = __internal_number_array(&args, 0)?;
-        let sum = a
-            .iter()
-            .try_fold(Decimal::ZERO, |acc, v| acc.checked_add(*v))
-            .context("Number overflow")?;
+    /// Keep validating after overflow. Invalid elements take precedence.
+    #[derive(Default)]
+    pub(crate) struct NumberSum {
+        value: Decimal,
+        error: Option<&'static str>,
+    }
 
-        Ok(V::Number(Decimal::from(sum)))
+    impl NumberSum {
+        pub fn add(&mut self, number: Option<Decimal>) {
+            match number {
+                None => self.error = Some("Expected a number array"),
+                Some(n) if self.error.is_none() => match self.value.checked_add(n) {
+                    Some(v) => self.value = v,
+                    None => self.error = Some("Number overflow"),
+                },
+                _ => {}
+            }
+        }
+
+        pub fn finish(self) -> Result<Decimal, &'static str> {
+            match self.error {
+                Some(message) => Err(message),
+                None => Ok(self.value),
+            }
+        }
+    }
+
+    pub fn sum(args: Arguments) -> anyhow::Result<V> {
+        let mut sum = NumberSum::default();
+        for item in args.array(0)?.borrow().iter() {
+            sum.add(item.as_number());
+        }
+        Ok(V::Number(sum.finish().map_err(|message| anyhow!(message))?))
     }
 
     pub fn median(args: Arguments) -> anyhow::Result<V> {

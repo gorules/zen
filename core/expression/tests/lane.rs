@@ -1,0 +1,344 @@
+use rust_decimal::Decimal;
+use serde_json::{json, Value};
+use zen_expression::lane::*;
+use zen_expression::{compile_expression, compile_unary_expression, Variable};
+
+fn check(source: &str, env: Value) {
+    let expected = compile_expression(source)
+        .unwrap()
+        .evaluate(Variable::from(&env));
+    let program = Program::standard(source).unwrap();
+    let var = Variable::from(&env);
+    for view in [View::from(&env), View::from(&var)] {
+        let actual = program.evaluate(view);
+        assert_eq!(
+            actual.map(|v| v.to_value()).map_err(|e| e.to_string()),
+            expected
+                .as_ref()
+                .map(Variable::to_value)
+                .map_err(|e| e.to_string()),
+            "{source}"
+        );
+    }
+}
+
+fn field(p: &Program, key: &str) -> Slot {
+    p.slots()
+        .iter()
+        .find(|(_, path)| matches!(&path.step,Step::Field(k) if k==key))
+        .unwrap()
+        .0
+}
+
+#[test]
+fn independently_linked_slots() {
+    let line = Program::standard("customer.price * customer.quantity").unwrap();
+    let quote = Program::standard("customer.total + customer.price").unwrap();
+    let dynamic = Program::standard("useTotal ? customer[key] : customer.price").unwrap();
+    let mut layout = Slots::new();
+    let dst = layout.intern("customer.total");
+    let a = layout.link(line.slots());
+    let b = layout.link(quote.slots());
+    let c = layout.link(dynamic.slots());
+    let scope = layout.scope();
+    let d = layout.link_at(scope, line.slots());
+    let price = field(&line, "price");
+    assert_ne!(price, field(&quote, "price"));
+    assert_eq!(a[price], b[field(&quote, "price")]);
+    assert_ne!(a[price], d[price]);
+    assert_eq!(dst, b[field(&quote, "total")]);
+    assert!(dynamic
+        .reads()
+        .any(|dep| dep.conditional && matches!(dep.access, Access::Dynamic { base: Some(_) })));
+    let final_slot = layout.intern("result");
+    let mut data = Storage::new(&layout, 2);
+    data.bind(a[price], Column::I64(&[3, 5]));
+    data.bind(a[field(&line, "quantity")], Column::I64(&[2, 4]));
+    data.bind(d[price], Column::I64(&[100, 200]));
+    data.bind(d[field(&line, "quantity")], Column::I64(&[2, 3]));
+    data.bind(
+        c[field(&dynamic, "key")],
+        Column::Text(&["total", "quantity"]),
+    );
+    data.bind(c[field(&dynamic, "useTotal")], Column::Bool(&[true, false]));
+    let mut vm = Runner::new();
+    vm.run_into(&line, &a, &mut data, dst);
+    assert!(matches!(data.column(dst), Some(Column::I64([6, 20]))));
+    vm.run_into(&quote, &b, &mut data, final_slot);
+    assert!(matches!(
+        data.column(final_slot),
+        Some(Column::I64([9, 25]))
+    ));
+    vm.run_into(&dynamic, &c, &mut data, final_slot);
+    assert_eq!(data.at(final_slot, 0).number(), Some(6.into()));
+    assert_eq!(data.at(final_slot, 1).number(), Some(5.into()));
+    vm.run_into(&line, &d, &mut data, final_slot);
+    assert_eq!(data.at(final_slot, 0).number(), Some(200.into()));
+    vm.run_into(&quote, &b, &mut data, dst);
+    assert_eq!(data.at(dst, 1).number(), Some(25.into()));
+    assert_eq!(data.at(a[price], 1).number(), Some(5.into()));
+}
+
+#[test]
+fn link_to_unary_and_track_guarded_writes() {
+    let value = Program::standard("x + 3").unwrap();
+    let condition = Program::unary("> 5").unwrap();
+    let mut slots = Slots::new();
+    let source = slots.intern("x");
+    let reference = slots.intern("$");
+    let answer = slots.intern("matched");
+    let a = slots.link(value.slots());
+    let b = slots.link(condition.slots());
+    let mut storage = Storage::new(&slots, 2);
+    storage.bind(source, Column::I64(&[1, 4]));
+    let mut runner = Runner::new();
+    runner.run_into(&value, &a, &mut storage, reference);
+    runner.run_into(&condition, &b, &mut storage, answer);
+    assert_eq!(storage.at(answer, 0).materialize(), Variable::Bool(false));
+    assert_eq!(storage.at(answer, 1).materialize(), Variable::Bool(true));
+
+    let src = "r = map([1,2] as x, map([10,20] as z, (y = x * z; y))); r";
+    let p = Program::standard(src).unwrap();
+    assert!(p.writes().any(|d| d.conditional && d.scope != Slot::ROOT));
+    check(src, json!({}));
+}
+
+#[test]
+fn rebind_without_specialized_programs() {
+    let p = Program::standard("a * b + 1").unwrap();
+    let oracle = compile_expression("a * b + 1").unwrap();
+    let dec = [Decimal::new(25, 1), Decimal::new(45, 1)];
+    let mixed = [Variable::from(json!(7)), Variable::from(json!("x"))];
+    let make = |x| Columns::new(2).with("a", x).with("b", Column::I64(&[4, 7]));
+    let ints = make(Column::I64(&[2, i64::MAX]));
+    let decimals = make(Column::Decimal(&dec));
+    let dynamic = make(Column::Any(&mixed));
+    let mut vm = Runner::new();
+    let mut out = Output::new();
+    for cols in [&ints, &decimals, &dynamic, &ints] {
+        let bound = p.bind(cols);
+        assert!(std::ptr::eq(bound.program(), &p));
+        vm.run(&bound, &mut out);
+        for i in 0..2 {
+            let expected = oracle
+                .evaluate(View::from(cols).at(i).materialize())
+                .map_err(|e| e.to_string());
+            let got = vm
+                .error(i)
+                .map_or_else(|| Ok(out.at(i).materialize()), |e| Err(e.to_string()));
+            assert_eq!(got, expected);
+        }
+    }
+    assert_eq!(View::from(&out).at(0).number(), Some(9.into()));
+}
+
+#[test]
+fn assignments_aliases_and_paths() {
+    for source in [
+        "a = obj; a.x = 2; [obj.x, a.x, obj]",
+        "a = obj; b = a; a.x = 4; [b.x, a, obj.x]",
+        "a = 1; a.b = 2",
+        "a.b = 1; a.b.c = 2; a",
+        "obj.x = 7; obj.y = obj.x + 1; [obj, $root.obj.x]",
+        "x = 1; x = x + 1; [x, $root.x]",
+        "customer[0].x + customer[i].x",
+        "customer[i][key]",
+        "customer[9].x",
+        "customer[-1]",
+        "false and (1 + null)",
+        "true ? 2 : len(null)",
+        "map(customer as c, map(c.lines as line, line + c.x))",
+        "sum(map(customer, #.x * 2))",
+    ] {
+        check(
+            source,
+            json!({"x":55,"obj":{"x":1,"z":5},"i":1,"key":"x","customer":[{"x":3,"lines":[1,2]},{"x":8,"lines":[3]}]}),
+        );
+    }
+    let p = Program::standard("a = x; a = a + 1; a").unwrap();
+    let writes: Vec<_> = p.writes().collect();
+    assert_eq!(writes.len(), 2);
+    assert_eq!(writes[0].access, writes[1].access);
+    assert!(writes[1].version > writes[0].version);
+}
+
+#[test]
+fn segmented_loops_and_selection() {
+    let price = Column::I64(&[2, 5, 6, 4]);
+    let items = Columns::new(4)
+        .with(
+            "price",
+            Column::Nullable(&price, &[true, true, false, true]),
+        )
+        .with("quantity", Column::I64(&[1, 3, 0, 2]));
+    let child = Column::Struct(&items);
+    let columns = Columns::new(4).with("orders", Column::List(&[0, 2, 2, 3, 4], &child));
+    for source in [
+        "sum(map(orders, #.price * #.quantity))",
+        "sum(map(orders, (#.price ?? 1) * #.quantity))",
+        "map(orders, #.price)",
+        "some(orders, #.quantity > 0)",
+        "orders[0].price",
+    ] {
+        let p = Program::standard(source).unwrap();
+        let oracle = compile_expression(source).unwrap();
+        let mut vm = Runner::new();
+        let mut out = Output::new();
+        for view in [
+            View::from(&columns),
+            View::from(&columns).select(&[3, 2, 0, 3, 1]),
+            View::from(&columns).select(&[]),
+        ] {
+            vm.run(&p.bind(view), &mut out);
+            assert_eq!(out.len(), view.len());
+            for i in 0..view.len() {
+                let v = oracle
+                    .evaluate(view.at(i).materialize())
+                    .map_err(|e| e.to_string());
+                let got = vm
+                    .error(i)
+                    .map_or_else(|| Ok(out.at(i).materialize()), |e| Err(e.to_string()));
+                assert_eq!(got, v, "{source} at {i}");
+            }
+        }
+    }
+}
+
+#[test]
+fn materialized_aliases_are_local_to_the_request() {
+    let input = json!({"obj":{"value":1}});
+    let p = Program::standard("[obj, obj]").unwrap();
+    let pair = p.evaluate(&input).unwrap().as_array().unwrap();
+    pair.borrow()[0].dot_insert("value", Variable::Number(8.into()));
+    assert_eq!(pair.borrow()[1].to_value(), json!({"value":8}));
+    assert_eq!(
+        p.evaluate(&input).unwrap().to_value(),
+        json!([{"value":1},{"value":1}])
+    );
+}
+
+#[test]
+fn guarded_positions_keep_row_and_root_semantics() {
+    check("$root[1]", json!([1, 2]));
+    let a = Variable::empty_object();
+    a.dot_insert("a", Variable::Number(3.into()));
+    a.dot_insert("b", Variable::Number(4.into()));
+    let b = Variable::empty_object();
+    b.dot_insert("b", Variable::Number(5.into()));
+    b.dot_insert("a", Variable::Number(6.into()));
+    let rows = vec![
+        a,
+        b,
+        Variable::from(json!({"b":1})),
+        Variable::from(json!(9)),
+    ];
+    let p = Program::standard("a + b").unwrap();
+    let mut out = Output::new();
+    let mut vm = Runner::new();
+    vm.run(&p.bind(&rows), &mut out);
+    assert_eq!(out.at(0).number(), Some(7.into()));
+    assert_eq!(out.at(1).number(), Some(11.into()));
+    assert!(vm.error(2).unwrap().to_string().contains("Add"));
+    assert!(vm.error(3).unwrap().to_string().contains("FetchEnv"));
+}
+
+#[test]
+fn masked_arms_and_errors() {
+    let c = Columns::new(4)
+        .with("a", Column::I64(&[0, 1, 0, 3]))
+        .with("b", Column::I64(&[3, 4, 7, 8]));
+    for src in [
+        "a > 0 ? b * a : 0",
+        "a > 0 ? b / a : 'empty'",
+        "a == 0 ? b : len(null)",
+        "a > 0 ? (a == 1 ? b : 3) : 0",
+        "a == 0 ? (b * b) : (a + 3)",
+    ] {
+        let mut r = Runner::new();
+        let p = Program::standard(src).unwrap();
+        let mut out = Output::new();
+        r.run(&p.bind(&c), &mut out);
+        let v1 = compile_expression(src).unwrap();
+        for i in 0..4 {
+            let got = r
+                .error(i)
+                .map_or_else(|| Ok(out.at(i).materialize()), |e| Err(e.to_string()));
+            assert_eq!(
+                got,
+                v1.evaluate(View::from(&c).at(i).materialize())
+                    .map_err(|e| e.to_string()),
+                "{src} {i}"
+            );
+        }
+    }
+}
+
+#[test]
+fn ordered_draws_and_repeated_rows() {
+    let source = "x ? rand(1000) + rand(100) : rand(10)";
+    let rows = vec![json!({"x":true}), json!({"x":false})];
+    let view = View::from(&rows).select(&[1, 0, 1, 0, 0]);
+    let v1 = compile_expression(source).unwrap();
+    let lane = Program::standard(source).unwrap();
+    fastrand::seed(71);
+    let want: Vec<_> = (0..view.len())
+        .map(|i| v1.evaluate(view.at(i).materialize()).unwrap())
+        .collect();
+    fastrand::seed(71);
+    let mut out = Output::new();
+    Runner::new().run(&lane.bind(view), &mut out);
+    assert_eq!(
+        want,
+        (0..out.len())
+            .map(|i| out.at(i).materialize())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn csv_oracle() {
+    let mut count = 0;
+    for (unary, csv) in [
+        (false, include_str!("data/standard.csv")),
+        (false, include_str!("data/date.csv")),
+        (true, include_str!("data/unary.csv")),
+    ] {
+        let mut reader = csv::ReaderBuilder::new()
+            .flexible(true)
+            .delimiter(b';')
+            .comment(Some(b'#'))
+            .from_reader(csv.as_bytes());
+        for record in reader.records() {
+            let r = record.unwrap();
+            let source = r[0].trim();
+            let input = r.get(1).unwrap_or_default().trim();
+            let v = if input.is_empty() {
+                Variable::Null
+            } else {
+                Variable::from(serde_json5::from_str::<Value>(input).unwrap())
+            };
+            fastrand::seed(42);
+            let expected = if unary {
+                compile_unary_expression(source)
+                    .and_then(|e| e.evaluate(v.deep_clone()))
+                    .map(Variable::Bool)
+            } else {
+                compile_expression(source).and_then(|e| e.evaluate(v.deep_clone()))
+            };
+            fastrand::seed(42);
+            let actual = if unary {
+                Program::unary(source)
+            } else {
+                Program::standard(source)
+            }
+            .and_then(|p| p.evaluate(&v));
+            assert_eq!(
+                actual.map(|v| v.to_value()).map_err(|e| e.to_string()),
+                expected.map(|v| v.to_value()).map_err(|e| e.to_string()),
+                "{source}"
+            );
+            count += 1;
+        }
+    }
+    println!("{count} expression CSV cases");
+}

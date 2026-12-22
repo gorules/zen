@@ -64,3 +64,7 @@ name = "unary"
 [[bench]]
 harness = false
 name = "isolate"
+
+[[bench]]
+harness = false
+name = "slots"

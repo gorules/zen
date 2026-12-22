@@ -71,6 +71,25 @@ impl VariableMap {
         }
     }
 
+    /// A position from a previous row is only a hint. Neither the shape
+    /// nor the value type is guaranteed to match.
+    #[inline]
+    pub(crate) fn get_positioned(&self, key: &str, position: &mut usize) -> Option<&Variable> {
+        match &self.0 {
+            Repr::Small(entries) => {
+                if let Some((k, v)) = entries.get(*position)
+                    && k.as_str() == key
+                {
+                    return Some(v);
+                }
+                let i = entries.iter().position(|(k, _)| k.as_str() == key)?;
+                *position = i;
+                Some(&entries[i].1)
+            }
+            Repr::Large(map) => map.get(key),
+        }
+    }
+
     pub fn get_mut(&mut self, key: &Symbol) -> Option<&mut Variable> {
         match &mut self.0 {
             Repr::Small(entries) => entries

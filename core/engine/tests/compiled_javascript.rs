@@ -46,6 +46,19 @@ impl Rows {
         (results.collect(), run.diagnostics().unwrap().runtimes)
     }
 
+    fn alone(&self, row: &Value) -> Value {
+        let run = || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(self.run(std::slice::from_ref(row)))
+        };
+        let (mut results, runtimes) = std::thread::scope(|scope| scope.spawn(run).join().unwrap());
+        assert_eq!(runtimes, 1);
+        results.remove(0)
+    }
+
     async fn warm() {
         let rows = Self::new(
             "export const handler = async () => { return [].length; };",
@@ -65,8 +78,8 @@ impl Rows {
         let this = Self::new(source, rows);
         let (batch, runtimes) = this.run(&this.rows).await;
         for (row, got) in this.rows.iter().zip(&batch) {
-            let (alone, _) = this.run(std::slice::from_ref(row)).await;
-            assert_eq!(got, &alone[0], "{source}\n{row}");
+            let alone = this.alone(row);
+            assert_eq!(got, &alone, "{source}\n{row}");
         }
         (batch, runtimes)
     }
@@ -78,6 +91,7 @@ async fn rows_share_a_realm_but_no_state() {
         "let n = 0; export const handler = async () => { n++; return { n }; };",
         "export const handler = async () => { return { m: import.meta.url === undefined, k: Object.keys(import.meta) }; };",
         "export const handler = async (input) => { [].length; return { importKwh: input.k }; };",
+        "export const { handler = (() => { let n = 0; return () => ({ n: ++n }); })() } = () => {};",
         "const seen = {}; export const handler = async (input) => { const was = seen.k; seen.k = input.k; return { was }; };",
         "export const handler = async (input) => { console.log('k', input.k, [1]); return { ...input, k: [input.k].map((k) => k + 1) }; };",
         "export const handler = async (input) => { await null; return { all: Object.keys(input), v: input.$nodes.i.k, has: 'x' in input.$nodes, keys: Object.keys(input.$nodes) }; };",
@@ -147,6 +161,10 @@ async fn rows_which_could_notice_a_shared_realm_run_alone() {
         "undefinedName;",
         "null.x;",
         "r = typeof new WeakRef({}).deref();",
+        "Object.freeze(new Proxy(Math, { defineProperty: () => true }));",
+        "Object.preventExtensions(new Proxy(Math, { preventExtensions: () => true }));",
+        "await null; for (let i = 0; i < 1e6; i++) r = i;",
+        "await console.sleep(1);",
         "for (const _ of { [Symbol.iterator]: () => ({ next: () => ({ done: false }), return() { Math.n = 1; return {}; } }) }) throw 1;",
     ] {
         let rows = (0..5).map(|k| json!({"k": k})).collect();
@@ -228,4 +246,16 @@ async fn hidden_prototypes_do_not_leak() {
             assert_eq!(runtimes, refused, "{source}");
         }
     }
+}
+
+#[tokio::test]
+async fn slow_rows_do_not_end_sharing() {
+    let source = "export const handler = async (input) => { await null; let n = 0; for (let i = 0; i < input.k; i++) n = i; return { n }; };";
+    let rows = (0..2_000).map(|r| json!({"k": if r < 8 { 1_000_000 } else { 1 }}));
+    let rows = Rows::new(source, rows.collect());
+    Rows::warm().await;
+    let (batch, runtimes) = rows.run(&rows.rows).await;
+    assert!(runtimes < 1_500, "{runtimes}");
+    assert_eq!(batch[7], json!([{"Ok": {"n": 999_999}}, null]));
+    assert_eq!(batch[1_999], json!([{"Ok": {"n": 0}}, null]));
 }

@@ -7,13 +7,14 @@ use super::compiler::{Block, Branch, Lookup, Op, Reg};
 use super::kernels::{Kernel, Result};
 use super::{Column, Mapping, Output, Program, Slot, ValueRef as Cell, View};
 use super::{EvaluationContext, RuntimeOptions, Selection};
-use crate::functions::{arguments::Arguments, internal};
+use crate::lane::builtins::{Arg, Input, Items, Scratch};
 use crate::lexer::LogicalOperator as L;
 use crate::variable::VariableMap;
 use crate::{IsolateError, Variable};
 pub use bind::{Bound, Projection, Records};
-use columns::Vector;
+pub(super) use columns::Vector;
 use row::Row;
+use smallvec::SmallVec;
 
 /// Zero denotes a live row. Allocate the index only on the first fault.
 /// Identical type errors in one instruction can share one diagnostic.
@@ -115,6 +116,7 @@ pub struct Runner<'a> {
     positions: Vec<usize>,
     projected: Option<(Slot, Slot, Mapping)>,
     offsets: Vec<usize>,
+    scratch: Scratch,
     steps: Vec<Vec<super::ExpressionStep>>,
 }
 impl<'a> Runner<'a> {
@@ -322,16 +324,8 @@ impl<'a> Runner<'a> {
             Op::Binary(op, a, c) => Kernel::binary(*op, get(*a), get(*c))?,
             Op::Interval(l, r, a, c) => Kernel::interval(*l, *r, get(*a), get(*c))?,
             Op::LastIndex(a) => {
-                let value = get(*a);
-                let len = if let Some(n) = value.list_len().or_else(|| value.text().map(str::len)) {
-                    n.into()
-                } else {
-                    internal::imp::len(Arguments::new(&[value.materialize()]))
-                        .map_err(|e| Kernel::error("Len", e.to_string()))?
-                        .as_number()
-                        .unwrap()
-                };
-                Cell::Number(len - rust_decimal::Decimal::ONE)
+                let len = Items::len(&Arg::Fixed(get(*a)));
+                Cell::Number((len.map_err(|e| Kernel::error("Len", e))? - 1).into())
             }
             Op::Slice(a, f, t) => Kernel::slice(get(*a), get(*f), get(*t))?,
             Op::Array(args) => {
@@ -355,10 +349,15 @@ impl<'a> Runner<'a> {
                 }
                 Variable::String(s.into()).into()
             }
-            Op::Call(call, args) => {
-                call.invoke(args, get, b.evaluation.or(self.implicit.as_ref()))?
+            Op::Call(call, args) | Op::Fold(call, args) => {
+                let inputs: SmallVec<[Input; 4]> =
+                    args.iter().map(|r| Input::Fixed(get(*r))).collect();
+                let env = call.env(b.evaluation.or(self.implicit.as_ref()), &self.scratch);
+                match op {
+                    Op::Fold(..) => call.row(&[Input::Spread(&inputs)], &env)?,
+                    _ => call.row(&inputs, &env)?,
+                }
             }
-            Op::Fold(call, args) => call.fold(args.len(), |i| get(args[i]).clone())?,
             Op::Within(a, test, op) => Kernel::within(*op, get(*a), test)?,
             Op::Branch(test, branch) => {
                 let v = get(*test);

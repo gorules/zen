@@ -1,4 +1,5 @@
 use super::*;
+use crate::lane::builtins::Rows;
 use crate::lane::compiler::Lookup;
 use crate::lane::{Mapping, Reader, Selection, Step, Storage};
 use std::cell::OnceCell;
@@ -366,6 +367,14 @@ impl<'p, 'a> Bound<'p, 'a> {
                     || v.len() > 1 && matches!(v.column(), Column::Any(_) | Column::Json(_))
             }
             Source::Linked(..) | Source::Items(_) => true,
+        }
+    }
+}
+impl Rows for Bound<'_, '_> {
+    fn cell(&self, s: Slot, row: usize) -> Cell<'_> {
+        match self.records {
+            Some(_) => self.direct(s, row),
+            None => self.observe(s, row),
         }
     }
 }

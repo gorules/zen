@@ -1,14 +1,19 @@
 use super::*;
 use crate::functions::ClosureFunction as Loop;
+use crate::lane::builtins::{Input, Lane};
 use crate::lane::kernels::Numbers;
 use crate::lexer::{ComparisonOperator as C, Operator};
+use crate::vm::VmDate;
 use rust_decimal::prelude::ToPrimitive;
+use smallvec::SmallVec;
+use std::rc::Rc;
 
 #[derive(Default, Copy, Clone)]
 pub(super) enum Location {
     Input(Slot),
     Filtered(Slot),
     Constant,
+    Dates,
     #[default]
     Buffer,
 }
@@ -20,11 +25,12 @@ pub(super) struct SelectionBuffer<'a> {
     pub cached: std::cell::OnceCell<Output<'a>>,
 }
 #[derive(Default)]
-pub(super) struct Vector<'a> {
-    pub location: Location,
+pub(in crate::lane) struct Vector<'a> {
+    pub(super) location: Location,
     pub output: Output<'a>,
     literal: Cell<'a>,
-    pub selection: Option<Box<SelectionBuffer<'a>>>,
+    dates: Vec<VmDate>,
+    pub(super) selection: Option<Box<SelectionBuffer<'a>>>,
 }
 impl<'a> SelectionBuffer<'a> {
     // A filter that escapes its source frame gathers the selected child
@@ -51,7 +57,30 @@ impl<'a> Vector<'a> {
             }
             Location::Input(s) => b.direct(s, i),
             Location::Constant => self.literal.clone(),
+            Location::Dates => Variable::Dynamic(Rc::new(self.dates[i].clone())).into(),
             Location::Buffer => self.output.at(i),
+        }
+    }
+    pub(in crate::lane) fn fix(&mut self, value: Cell<'a>) {
+        self.location = Location::Constant;
+        self.literal = value;
+    }
+    pub(in crate::lane) fn hold(&mut self, dates: impl Iterator<Item = VmDate>) {
+        self.location = Location::Dates;
+        self.dates.clear();
+        self.dates.extend(dates);
+    }
+    fn input<'s>(&'s self, b: &'s Bound<'_, 'a>) -> Input<'s> {
+        match self.location {
+            Location::Constant => Input::Fixed(&self.literal),
+            Location::Dates => Input::Dates(&self.dates),
+            Location::Buffer => Input::Column(self.output.column()),
+            Location::Input(s) => b.column(s).map_or(Input::Rows(b, s), Input::Column),
+            Location::Filtered(s) => {
+                let (_, data, item, _, _, _) = b.stored_rows(s).expect("filtered domain");
+                let picked = self.selection.as_ref().expect("filtered domain");
+                Input::Picked(data, item, &picked.offsets, &picked.rows)
+            }
         }
     }
     pub(super) fn lists<'s>(
@@ -73,7 +102,7 @@ impl<'a> Vector<'a> {
     }
     pub(super) fn numbers<'s>(&'s self, b: &'s Bound<'_, 'a>) -> Option<Numbers<'s>> {
         match self.location {
-            Location::Filtered(_) => None,
+            Location::Filtered(_) | Location::Dates => None,
             Location::Input(s) => Numbers::column(b.column(s)?),
             Location::Constant => self.literal.number().map(Numbers::literal),
             Location::Buffer => Numbers::column(self.output.column()),
@@ -134,6 +163,9 @@ impl<'a> Runner<'a> {
                 }
             }
             Location::Constant => out.values().resize(b.len(), v.literal.clone()),
+            Location::Dates => out
+                .values()
+                .extend(v.dates.drain(..).map(|date| date.cell())),
         }
     }
     // The enclosing selection and the binding's physical selection are
@@ -391,70 +423,25 @@ impl<'a> Runner<'a> {
                     self.reduce(b, it, d, domain);
                     continue;
                 }
-                Op::Call(call, args) if call.aggregate() => {
-                    let (out, src) = self.vectors.split_at_mut(d + 1);
-                    let input = &src[args[0].index() - d - 1];
-                    out[d].output.collect_numeric(n, |i| {
-                        if !domain.active(i) || self.faults.failed(i) {
-                            return Cell::Missing;
-                        }
-                        let result = if let Location::Filtered(s) = input.location {
-                            let (_, data, item, _, _, _) = b.stored_rows(s).unwrap();
-                            let picked = input.selection.as_ref().unwrap();
-                            let rows = &picked.rows[picked.offsets[i]..picked.offsets[i + 1]];
-                            call.fold(rows.len(), |j| data.observe(item, rows[j]))
-                        } else {
-                            let v = match input.location {
-                                Location::Input(s) => b.observe(s, i),
-                                _ => input.at(b, i),
-                            };
-                            if let Some(n) = v.list_len() {
-                                call.fold(n, |j| v.element(j))
-                            } else {
-                                let cell = input.at(b, i);
-                                return call
-                                    .invoke(
-                                        args,
-                                        |_| &cell,
-                                        b.evaluation.or(self.implicit.as_ref()),
-                                    )
-                                    .unwrap_or_else(|e| {
-                                        self.faults.set(i, e);
-                                        Cell::Missing
-                                    });
-                            }
+                Op::Call(call, args) | Op::Fold(call, args)
+                    if b.records.is_none() || !call.keys() && !call.is_type() =>
+                {
+                    let mut out = std::mem::take(&mut self.vectors[d]);
+                    {
+                        let inputs: SmallVec<[Input; 4]> = args
+                            .iter()
+                            .map(|r| self.vectors[r.index()].input(b))
+                            .collect();
+                        let spread = [Input::Spread(&inputs)];
+                        let inputs = match &inst.op {
+                            Op::Fold(..) => &spread[..],
+                            _ => &inputs[..],
                         };
-                        result.unwrap_or_else(|e| {
-                            self.faults.set(i, e);
-                            Cell::Missing
-                        })
-                    });
-                    continue;
-                }
-                Op::Call(call, args) if call.length() => {
-                    let (out, src) = self.vectors.split_at_mut(d + 1);
-                    let v = &src[args[0].index() - d - 1];
-                    let lengths = match v.location {
-                        Location::Filtered(_) => {
-                            Some(v.selection.as_ref().unwrap().offsets.as_slice())
-                        }
-                        Location::Input(s) => b.dense_offsets(s),
-                        _ => None,
-                    };
-                    if let Some(offsets) = lengths {
-                        out[d].output.integers().extend((0..n).map(|i| {
-                            if !domain.active(i) || self.faults.failed(i) {
-                                return 0;
-                            }
-                            let r = if matches!(v.location, Location::Filtered(_)) {
-                                i
-                            } else {
-                                b.physical(i)
-                            };
-                            (offsets[r + 1] - offsets[r]) as i64
-                        }));
-                        continue;
+                        let env = call.env(b.evaluation.or(self.implicit.as_ref()), &self.scratch);
+                        call.batch(inputs, &env, domain, &mut self.faults, &mut out);
                     }
+                    self.vectors[d] = out;
+                    continue;
                 }
                 _ => {}
             }
@@ -500,19 +487,6 @@ impl<'a> Runner<'a> {
             } else {
                 None
             };
-            let constant = |r: &Reg| matches!(self.vectors[r.index()].location, Location::Constant);
-            if matches!(&inst.op, Op::Call(_, args) if args.iter().all(constant)) {
-                inst.op
-                    .operands(|r| self.cells[r.index()] = self.vectors[r.index()].literal.clone());
-                if let Ok(value) = self.scalar(b, &inst.op) {
-                    if !value.is_record() && value.list_len().is_none() {
-                        self.vectors[d].output = output;
-                        self.vectors[d].location = Location::Constant;
-                        self.vectors[d].literal = value;
-                        continue;
-                    }
-                }
-            }
             output.collect_typed(n, |i| {
                 if !domain.active(i) || self.faults.failed(i) {
                     return Cell::Missing;

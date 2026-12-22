@@ -166,6 +166,21 @@ impl<'a> Output<'a> {
             get,
         );
     }
+    #[inline]
+    pub fn collect_booleans(
+        &mut self,
+        n: usize,
+        get: impl FnMut(usize) -> Result<bool, ValueRef<'a>>,
+    ) {
+        self.booleans().resize(n, false);
+        Self::fill(
+            &mut self.bools,
+            &mut self.values,
+            &mut self.exceptions,
+            0,
+            get,
+        );
+    }
     #[inline(always)]
     fn fill<T: Default>(
         dst: &mut [T],

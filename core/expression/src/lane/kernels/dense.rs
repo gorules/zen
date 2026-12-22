@@ -195,10 +195,7 @@ impl<'a> Numbers<'a> {
                         if !domain.active(i) || faults.failed(i) {
                             return Ok(Decimal::ZERO);
                         }
-                        match Self::fallback(kind, a, b, i, faults, &mut unsupported) {
-                            Cell::Number(n) => Ok(n),
-                            other => Err(other),
-                        }
+                        Self::guarded(kind, a, b, i, faults, &mut unsupported)
                     })
                 }
             }
@@ -206,29 +203,27 @@ impl<'a> Numbers<'a> {
         }
         true
     }
-    fn fallback<'v>(
+    #[inline]
+    fn guarded<'v>(
         kind: A,
         a: Self,
         b: Self,
         i: usize,
         faults: &mut Faults,
         unsupported: &mut usize,
-    ) -> Cell<'v> {
+    ) -> Result<Decimal, Cell<'v>> {
         if let (Some(x), Some(y)) = (a.decimal(i), b.decimal(i)) {
-            return Kernel::math(kind, x, y).unwrap_or_else(|e| {
-                faults.set(i, e);
-                Cell::Missing
-            });
+            return Kernel::decimal(kind, x, y).ok_or_else(|| Self::exception(kind, i, faults));
         }
         if kind == A::Add {
             if let Some(value) = Kernel::concat(&a.cell(i), &b.cell(i)) {
-                return value;
+                return Err(value);
             }
         }
         faults.share(i, unsupported, || {
             Kernel::unsupported(Kernel::name(kind)).into()
         });
-        Cell::Missing
+        Err(Cell::Missing)
     }
     #[cold]
     fn exception<'v>(kind: A, i: usize, faults: &mut Faults) -> Cell<'v> {
@@ -251,11 +246,11 @@ impl<'a> Numbers<'a> {
     fn dense_decimal(kind: A, a: Self, b: Self, n: usize, out: &mut Output, faults: &mut Faults) {
         macro_rules! fill {
             ($op:expr) => {
-                out.collect_decimals(n, |i| {
-                    let x = a.number(i);
-                    let y = b.number(i);
-                    Kernel::decimal($op, x, y).ok_or_else(|| Self::exception($op, i, faults))
-                })
+                out.collect_checked_decimals(
+                    n,
+                    |i| Kernel::decimal($op, a.number(i), b.number(i)),
+                    |i| Self::exception($op, i, faults),
+                )
             };
         }
         match kind {
@@ -271,11 +266,16 @@ impl<'a> Numbers<'a> {
     fn integers(kind: A, a: Self, b: Self, domain: Domain, out: &mut Output, faults: &mut Faults) {
         let n = domain.len;
         let mut unsupported = 0;
+        let mut fallback =
+            |i, faults: &mut Faults| match Self::guarded(kind, a, b, i, faults, &mut unsupported) {
+                Ok(n) => Cell::Number(n),
+                Err(other) => other,
+            };
         if let (Some(x), Some(y)) = (a.physical(), b.physical()) {
             let overflow = Self::dense_integer(kind, x, y, out.integer_slice(n));
             let mut repair = |i| {
                 if domain.active(i) && !faults.failed(i) {
-                    let value = Self::fallback(kind, a, b, i, faults, &mut unsupported);
+                    let value = fallback(i, faults);
                     if !faults.failed(i) {
                         out.replace(i, value)
                     }
@@ -307,7 +307,7 @@ impl<'a> Numbers<'a> {
                         return Ok(v);
                     }
                 }
-                let result = Self::fallback(kind, a, b, i, faults, &mut unsupported);
+                let result = fallback(i, faults);
                 if faults.failed(i) {
                     Ok(0)
                 } else {

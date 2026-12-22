@@ -58,7 +58,7 @@ The baseline is the verified snapshot that became `fab877f5`. The targeted lockf
 
 - A uses the checkpoint with rust_decimal 1.42.0.
 - B uses identical checkpoint source with rust_decimal 1.43.0.
-- C uses this revision with rust_decimal 1.43.0.
+- C uses `d60c0563` with rust_decimal 1.43.0.
 
 The execution order was A, B, C, C, B, A. Each process takes the median of five samples of at least 12 ms after warmup. Figures average the two process medians per build. Small differences are sensitive to run variation. In the tables, each pair shows **A → C**. Triples show **A → B → C**, so the dependency-only comparison is A to B and the Lane comparison at the same crate version is B to C. Earlier measurements against `afcdfe00` and `753a5609` are in `git show fab877f5:core/expression/LANE.md`.
 
@@ -137,7 +137,7 @@ The program is already compiled. Each call binds the view, creates a runner and 
 | guard | 258.22 → 259.51 | 11.04 → 10.04 | 3.65 → 2.58 | 3.23 → 2.08 |
 | shape | 153.10 → 147.03 | 16.91 → 16.81 | 12.25 → 12.05 | 12.09 → 11.91 |
 
-One-use decimal execution regressed sharply in both C runs. At 512 rows A, B and C took 5.38, 5.39 and 35.57 ns/row. At 8,192 they took 4.95, 5.01 and 35.39 ns/row. The dependency-only build did not reproduce the slowdown. The cause remains unresolved. Retaining the runner and output avoided it in the warm measurements.
+One-use decimal execution regressed sharply in both C runs. At 512 rows A, B and C took 5.38, 5.39 and 35.57 ns/row. At 8,192 they took 4.95, 5.01 and 35.39 ns/row. The dependency-only build did not reproduce the slowdown. The follow-up below isolates a stack placement effect in these timings.
 
 ### Allocation, code generation and size
 
@@ -147,9 +147,21 @@ A second run counted fresh calls with the same 512-row inputs. Decimal execution
 
 The linked arm64 executable retains vectorized integer add/subtract and the vector overflow reduction. Checked i64 multiplication remains scalar. Production Rust lines excluding blanks and comment-only lines grew from 2,317 to 2,409 in `core/expression/src/lane` and 851 to 857 in `core/types/src/view`, a net increase of 98 lines. Counts exclude tests and benchmarks.
 
+### Decimal output follow-up
+
+The large timing difference at `d60c0563` depends on stack placement. On the same M4 executable, changing only an unused launch argument moved 8,192-row execution from 4.72 warm and 35.22 fresh to 35.00 warm and 4.89 fresh ns/row. A third placement gave 4.72 and 4.96. Disassembly and measured stack offsets matched 16-byte decimal temporaries crossing a 16 KiB page boundary. The checkpoint with rust_decimal 1.42.0 was also sensitive to placement.
+
+`Output::collect_checked_decimals` now writes checked numbers into the retained buffer and constructs a cell only on failure. Guarded decimal rows return numbers directly to the collector. Integer repairs convert widened numbers into overlay cells. The existing checked operators still determine precision, rounding and overflow.
+
+A focused LTO probe evaluated `price * quantity + 1` over 512 rows with varying scale-two prices. It used a prebound input, measured both reused and new runner/output pairs, and varied launch argument length to cover all 1,024 stack offsets aligned to 16 bytes. Median ns/row across offsets changed from 4.92 to 3.81 with reuse and 5.44 to 4.05 with fresh storage. The slowest observed position took 32.68 ns/row before and 20.36 after with reuse. One placement remains sensitive in checked addition. In 17 repeated measurements at each affected offset, the original worst position went from 35.06 to 3.81 ns/row warm. The remaining slow position went from 4.79 to 18.76. Multiplication alone stayed fast there.
+
+Both updated `slots` runs passed all row checks. At 8,192 rows the decimal column took 3.73–3.78 ns/row warm and 3.76 with a new binding, runner and output. One baseline run was slow across unrelated workloads too, so the focused probes provide the comparison.
+
+In a separate alternating 512-row record probe, the mixed batch median fell from 54.92 to 50.18 ns/row. Flat records rose from 33.37 to 35.19 and guarded records moved from 51.52 to 51.09 ns/row. Warm decimal execution still allocated nothing. Fresh decimal execution still allocated four times for 17,184 bytes per 512 rows. The change adds 16 production lines excluding comments and blank lines.
+
 ## Validation
 
-- `cargo test --locked -p zen-expression -p zen-types` passed 148 tests and doctests. The 16-test Lane integration suite includes 865 existing CSV comparisons, signed widening and tail lengths through 513, layered validity, mixed addition, decimal rendering, linked dynamic results, repeated mask changes, ordered draws and segmented fault checks. It also passed with `--no-default-features --features regex-lite,arbitrary_precision`.
+- `cargo test --locked -p zen-expression -p zen-types` passed 149 tests and doctests. The 17-test Lane integration suite includes 865 existing CSV comparisons, signed widening and tail lengths through 513, layered validity, mixed addition, decimal rendering, reuse after nulls and arithmetic faults, linked dynamic results, repeated mask changes, ordered draws and segmented fault checks. It also passed with `--no-default-features --features regex-lite,arbitrary_precision`.
 - A separate differential harness read 28,828 expression cases from `753a5609` with UTC and a fixed clock. It compared exact values, dynamic renderings and error strings to this checkout's V1. There were 28,769 exact matches, including the first logical result of selected batches for compilable programs. 27,780 compatible cases also matched the first column result. Dedicated tests and the benchmark verify other rows and repeated selections.
 - On 29 large-map cases, two V1 runs also disagreed on iteration order. Lane returned the same multiset. V1 panicked during evaluation or rendering on 30 cases. Lane shared 23 panics involving invalid date formatting, extreme time zones, empty medians and negative random bounds. Seven empty-template cases completed in Lane. Panic counts are debug-profile observations.
 - Clippy across all targets needs `-A clippy::approx_constant` for three pre-existing literals in `tests/isolate.rs`. Clippy reported existing warnings outside the changed files. No engine tests or engine workloads are included.

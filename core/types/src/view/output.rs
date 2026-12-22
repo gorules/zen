@@ -78,6 +78,24 @@ impl<'a> Output<'a> {
             get,
         );
     }
+    /// Keep checked arithmetic on the typed buffer. Only a failed check
+    /// needs to construct a cell or record a diagnostic.
+    #[inline]
+    pub fn collect_checked_decimals(
+        &mut self,
+        n: usize,
+        mut get: impl FnMut(usize) -> Option<Decimal>,
+        mut exception: impl FnMut(usize) -> ValueRef<'a>,
+    ) {
+        self.reset(Kind::Decimal);
+        self.decimals.clear();
+        self.decimals.extend((0..n).map(|i| {
+            get(i).unwrap_or_else(|| {
+                Self::override_cell(&mut self.values, &mut self.exceptions, i, exception(i));
+                Decimal::ZERO
+            })
+        }));
+    }
     /// Fill a known decimal destination. Only exceptional rows need cells.
     #[inline]
     pub fn collect_decimals(

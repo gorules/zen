@@ -514,6 +514,49 @@ fn decimal_and_dynamic_inputs_preserve_rendering() {
 }
 
 #[test]
+fn decimal_outputs_reset_nulls_and_faults_between_runs() {
+    let x = [
+        Decimal::MAX,
+        Decimal::new(-125, 2),
+        Decimal::ONE,
+        Decimal::ZERO,
+    ];
+    let y = [2, 0, 3, 0];
+    let price = Column::Decimal(&x);
+    let dense = Columns::new(4).with("x", price).with("y", Column::I64(&y));
+    let guarded = Columns::new(4)
+        .with("x", Column::Nullable(&price, &[true, true, true, false]))
+        .with("y", Column::I64(&y));
+    let mut runner = Runner::new();
+    let mut out = Output::new();
+    for src in [
+        "x / y",
+        "x % y",
+        "x * y",
+        "x * y + 1",
+        "x - 1",
+        "x / y",
+        "x * 1",
+    ] {
+        let p = Program::standard(src).unwrap();
+        for cols in [&guarded, &dense] {
+            let expected = verify_rows(src, cols.into());
+            runner.run(&p.bind(cols), &mut out);
+            assert!(matches!(out.base(), Column::Decimal(_)));
+            for i in 0..x.len() {
+                let want = expected.at(i);
+                assert_eq!(runner.error(i).is_some(), matches!(want, ValueRef::Missing));
+                assert_eq!(out.at(i).materialize(), want.materialize());
+            }
+            if src == "x / y" {
+                assert!(matches!(out.at(1), ValueRef::Null));
+            }
+        }
+    }
+    assert!(matches!(out.column(), Column::Decimal(_)));
+}
+
+#[test]
 fn integer_results_with_dynamic_exceptions_are_reusable() {
     let values: Vec<_> = [
         json!(2),

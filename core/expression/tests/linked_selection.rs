@@ -51,7 +51,7 @@ fn selected_parent_and_child_preserve_versions_and_linear_work() {
 
 #[test]
 fn composed_selection_and_dictionary_predicates() {
-    let dict = Column::Utf8(&[0, 2, 4, 5], b"okno\xff");
+    let dict = Column::Utf8(&[0, 2, 4, 5], "oknoé");
     let c = Columns::new(6).with("state", Column::Dictionary(&[1, 1, 0, 2, 99, 0], &dict));
     let mut scratch = Vec::new();
     Selection::Indices(&[5, 3, 4, 1, 2]).compose(&[4, 0, 2, 3, 1, 4], &mut scratch);

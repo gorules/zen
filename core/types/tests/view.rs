@@ -3,7 +3,7 @@ use zen_types::view::*;
 
 #[test]
 fn validity_and_offsets_survive_selection() {
-    let data = Column::Utf8(&[0, 2, 3, 4], "éab".as_bytes());
+    let data = Column::Utf8(&[0, 2, 3, 4], "éab");
     let nullable = Column::Nullable(&data, &[true, false, true]);
     let present = Column::Present(&nullable, &[true, true, false]);
     let v = View::from(present).select(&[2, 1, 0, 0, 9]);

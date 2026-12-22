@@ -310,7 +310,7 @@ pub enum Column<'a> {
     Decimal(&'a [Decimal]),
     Bool(&'a [bool]),
     Text(&'a [&'a str]),
-    Utf8(&'a [usize], &'a [u8]),
+    Utf8(&'a [usize], &'a str),
     Any(&'a [Variable]),
     Json(&'a [Value]),
     Refs(&'a [ValueRef<'a>]),
@@ -435,7 +435,6 @@ impl<'a> Column<'a> {
             Self::List(..) | Self::Groups(..) => ValueRef::Missing,
             Self::Utf8(o, data) => data
                 .get(o[i]..o[i + 1])
-                .and_then(|s| std::str::from_utf8(s).ok())
                 .map(ValueRef::Text)
                 .unwrap_or_default(),
             Self::Nullable(v, valid) => match valid.get(i) {

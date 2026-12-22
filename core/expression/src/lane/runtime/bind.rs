@@ -26,6 +26,27 @@ pub trait Records {
     fn project(&self, slot: Slot, row: usize, request: Projection<'_>) -> Option<Variable>;
 }
 
+pub(super) trait Enclosing<'a> {
+    fn direct(&self, slot: Slot, row: usize) -> Cell<'a>;
+    fn check(&self, slot: Slot, mode: Lookup, row: usize) -> Result<()>;
+}
+struct Outer<'p, 'a> {
+    rows: &'p dyn Enclosing<'a>,
+    offsets: &'p [usize],
+    parents: OnceCell<Vec<usize>>,
+}
+impl Outer<'_, '_> {
+    fn parent(&self, item: usize) -> usize {
+        self.parents.get_or_init(|| {
+            let mut parents = Vec::new();
+            for (row, &end) in self.offsets[1..].iter().enumerate() {
+                parents.resize(end, row)
+            }
+            parents
+        })[item]
+    }
+}
+
 /// Direct columns are resolved once per binding. A missing direct route means
 /// "check the parent at this row", never an inferred type or shape promise.
 pub struct Bound<'p, 'a> {
@@ -35,6 +56,7 @@ pub struct Bound<'p, 'a> {
     pub(super) records: Option<&'p dyn Records>,
     pub(super) root: Slot,
     readers: Vec<OnceCell<Reader<'p, 'a>>>,
+    outer: Option<Outer<'p, 'a>>,
 }
 
 impl Program {
@@ -80,6 +102,7 @@ impl<'p, 'a> Bound<'p, 'a> {
             root,
             evaluation,
             records: None,
+            outer: None,
             source,
             readers: vec![OnceCell::new(); program.slots().len()],
         }
@@ -90,6 +113,23 @@ impl<'p, 'a> Bound<'p, 'a> {
     }
     pub(super) fn items<'b>(&'b self, rows: &'b Output<'a>, root: Slot) -> Bound<'b, 'a> {
         Bound::over(self.program, Source::Items(rows), root, self.evaluation)
+    }
+    pub(super) fn within(mut self, rows: &'p dyn Enclosing<'a>, offsets: &'p [usize]) -> Self {
+        let parents = OnceCell::new();
+        self.outer = Some(Outer {
+            rows,
+            offsets,
+            parents,
+        });
+        self
+    }
+    fn outer(&self, mut s: Slot) -> Option<&Outer<'p, 'a>> {
+        let outer = self.outer.as_ref()?;
+        let slots = self.program.slots();
+        while !matches!(slots[s].step, Step::Scope) {
+            s = slots[s].parent
+        }
+        (s.index() < self.root.index()).then_some(outer)
     }
     pub(super) fn reader(&self, s: Slot) -> &Reader<'p, 'a> {
         self.readers[s.index()].get_or_init(|| {
@@ -208,6 +248,16 @@ impl<'p, 'a> Bound<'p, 'a> {
         (o.len() == self.len() + 1).then_some((o, c))
     }
     pub(super) fn gather(&self, s: Slot, domain: Domain, out: &mut Output<'a>) -> bool {
+        if let Some(outer) = self.outer(s) {
+            out.collect_typed(domain.len, |i| {
+                if domain.active(i) {
+                    outer.rows.direct(s, outer.parent(i))
+                } else {
+                    Cell::Missing
+                }
+            });
+            return true;
+        }
         let reader = self.reader(s);
         if self.records.is_some() || reader.stored() {
             return false;
@@ -250,6 +300,9 @@ impl<'p, 'a> Bound<'p, 'a> {
     }
     #[inline]
     pub(super) fn direct(&self, s: Slot, row: usize) -> Cell<'a> {
+        if let Some(outer) = self.outer(s) {
+            return outer.rows.direct(s, outer.parent(row));
+        }
         if self.records.is_some() {
             if let Some(v) = self.projection(s, row, Projection::Value) {
                 return v;
@@ -267,6 +320,9 @@ impl<'p, 'a> Bound<'p, 'a> {
         }
     }
     pub(super) fn check(&self, s: Slot, mode: Lookup, row: usize) -> Result<()> {
+        if let Some(outer) = self.outer(s) {
+            return outer.rows.check(s, mode, outer.parent(row));
+        }
         if mode == Lookup::Identifier && self.in_input(s) {
             let root = self.observe_root(row);
             if !root.is_record() && !root.is_null() {
@@ -276,12 +332,16 @@ impl<'p, 'a> Bound<'p, 'a> {
         Ok(())
     }
     pub(super) fn check_records(&self, s: Slot, mode: Lookup, domain: Domain, faults: &mut Faults) {
+        if mode != Lookup::Identifier {
+            return;
+        }
         let known = match self.source {
+            _ if self.outer(s).is_some() => false,
             Source::Linked(storage, map, _) => storage.record_scope(map[self.root]),
             Source::Input(v) => matches!(v.column(), Column::Struct(_)),
             Source::Items(_) => false,
         };
-        if known || mode != Lookup::Identifier {
+        if known {
             return;
         }
         for i in 0..domain.len {
@@ -307,5 +367,13 @@ impl<'p, 'a> Bound<'p, 'a> {
             }
             Source::Linked(..) | Source::Items(_) => true,
         }
+    }
+}
+impl<'a> Enclosing<'a> for Bound<'_, 'a> {
+    fn direct(&self, s: Slot, row: usize) -> Cell<'a> {
+        Bound::direct(self, s, row)
+    }
+    fn check(&self, s: Slot, mode: Lookup, row: usize) -> Result<()> {
+        Bound::check(self, s, mode, row)
     }
 }

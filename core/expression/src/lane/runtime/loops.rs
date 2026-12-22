@@ -161,8 +161,13 @@ impl<'a> Runner<'a> {
         if let Selection::Indices(rows) = chosen {
             items = items.select(rows)
         }
-        self.reduce_children(&items, it, offsets, dst, Some((s, chosen)));
-        drop(items);
+        self.reduce_children(
+            items.within(b, offsets),
+            it,
+            offsets,
+            dst,
+            Some((s, chosen)),
+        );
         self.positions = rows;
         self.offsets = selected;
         self.vectors[input].selection = picked;
@@ -211,10 +216,11 @@ impl<'a> Runner<'a> {
         let borrowed = domain.mask.is_none() && self.faults.is_empty();
         let direct = {
             let lists = borrowed.then(|| source.lists(b, it.scope)).flatten();
-            if let Some((offsets, items)) = &lists {
-                self.reduce_children(items, it, offsets, dst, None)
+            let direct = lists.is_some();
+            if let Some((offsets, items)) = lists {
+                self.reduce_children(items.within(b, offsets), it, offsets, dst, None)
             }
-            lists.is_some()
+            direct
         };
         if direct {
             self.vectors[index] = source;
@@ -243,9 +249,8 @@ impl<'a> Runner<'a> {
         }
         let rows = std::mem::take(&mut self.items);
         let offsets = std::mem::take(&mut self.offsets);
-        let items = b.items(&rows, it.scope);
-        self.reduce_children(&items, it, &offsets, dst, None);
-        drop(items);
+        let items = b.items(&rows, it.scope).within(b, &offsets);
+        self.reduce_children(items, it, &offsets, dst, None);
         self.vectors[index] = source;
         self.items = rows;
         self.offsets = offsets;
@@ -253,7 +258,7 @@ impl<'a> Runner<'a> {
 
     fn reduce_children(
         &mut self,
-        items: &Bound<'_, 'a>,
+        items: Bound<'_, 'a>,
         it: &Iteration,
         offsets: &[usize],
         dst: usize,
@@ -262,14 +267,14 @@ impl<'a> Runner<'a> {
         let mut faults = std::mem::take(&mut self.children);
         faults.clear();
         std::mem::swap(&mut faults, &mut self.faults);
-        self.columns(items, &it.body);
+        self.columns(&items, &it.body);
         std::mem::swap(&mut faults, &mut self.faults);
         let base = self.faults.errors.len();
         self.faults.errors.append(&mut faults.errors);
         if it.kind == Loop::Map && !it.sum {
             let mut output = std::mem::take(&mut self.vectors[dst].output);
             let child = output.lists(offsets);
-            self.export(items, it.body.result, child);
+            self.export(&items, it.body.result, child);
             child.resolve_missing();
             if !faults.is_empty() {
                 for (row, range) in offsets.windows(2).enumerate() {
@@ -289,13 +294,19 @@ impl<'a> Runner<'a> {
         let n = offsets.len() - 1;
         if !it.sum {
             let filter = it.kind == Loop::Filter;
+            let (context, stop) = match it.kind {
+                Loop::Some => ("JumpIfTrue", Some(true)),
+                Loop::None => ("Not", Some(true)),
+                Loop::All => ("JumpIfFalse", Some(false)),
+                _ => ("JumpIfFalse", None),
+            };
             let selection = target.selection.get_or_insert_with(Default::default);
             selection.cached.take();
             selection.rows.clear();
             selection.offsets.clear();
             selection.offsets.push(0);
             let indices = source.map_or(Selection::All, |(_, idx)| idx);
-            let mut counts = (!filter).then(|| totals.integers());
+            let mut counts = Vec::with_capacity(n);
             for row in 0..n {
                 let mut count = 0i64;
                 for i in offsets[row]..offsets[row + 1] {
@@ -303,36 +314,38 @@ impl<'a> Runner<'a> {
                         self.faults.record(row, base + faults.rows[i]);
                         break;
                     }
-                    match Kernel::boolean(&results.at(items, i), "JumpIfFalse") {
-                        Ok(true) => {
-                            count += 1;
-                            if filter {
+                    match Kernel::boolean(&results.at(&items, i), context) {
+                        Ok(v) => {
+                            count += i64::from(v == stop.unwrap_or(true));
+                            if filter && v {
                                 selection.rows.push(indices.index(i).unwrap())
                             }
+                            if stop == Some(v) {
+                                break;
+                            }
                         }
-                        Ok(false) => {}
                         Err(e) => {
                             self.faults.set(row, e);
                             break;
                         }
                     }
                 }
-                if let Some(values) = &mut counts {
-                    values.push(count)
-                } else {
-                    selection.offsets.push(selection.rows.len())
-                }
+                counts.push(count);
+                selection.offsets.push(selection.rows.len())
             }
-            if filter {
-                if let Some((s, _)) = source {
-                    target.location = columns::Location::Filtered(s)
-                } else {
-                    totals
-                        .lists(&selection.offsets)
-                        .collect_typed(selection.rows.len(), |i| {
-                            items.direct(it.scope, selection.rows[i])
-                        });
-                }
+            match (it.kind, source) {
+                (Loop::Count, _) => totals.integers().append(&mut counts),
+                (Loop::Filter, Some((s, _))) => target.location = columns::Location::Filtered(s),
+                (Loop::Filter, None) => totals
+                    .lists(&selection.offsets)
+                    .collect_typed(selection.rows.len(), |i| {
+                        items.direct(it.scope, selection.rows[i])
+                    }),
+                (kind, _) => totals.booleans().extend(counts.iter().map(|&n| match kind {
+                    Loop::Some => n > 0,
+                    Loop::One => n == 1,
+                    _ => n == 0,
+                })),
             }
             self.children = faults;
             return;
@@ -344,14 +357,14 @@ impl<'a> Runner<'a> {
                     self.faults.record(row, base + faults.rows[i]);
                     return Cell::Missing;
                 }
-                sum.add(&results.at(items, i));
+                sum.add(&results.at(&items, i));
             }
             sum.finish().unwrap_or_else(|err| {
                 self.faults.set(row, err);
                 Cell::Missing
             })
         };
-        match results.numbers(items) {
+        match results.numbers(&items) {
             Some(crate::lane::kernels::Numbers::Integers(values)) if faults.is_empty() => {
                 totals.collect_integers(n, |row| {
                     values[offsets[row]..offsets[row + 1]]

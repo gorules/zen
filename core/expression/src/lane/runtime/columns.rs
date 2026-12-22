@@ -384,10 +384,7 @@ impl<'a> Runner<'a> {
                     self.conditional(b, *r, branch, d, domain);
                     continue;
                 }
-                Op::Iterate(it)
-                    if it.independent
-                        && matches!(it.kind, Loop::Filter | Loop::Map | Loop::Count) =>
-                {
+                Op::Iterate(it) if it.independent && it.kind != Loop::FlatMap => {
                     if self.linked_items(b, it, d, domain) {
                         continue;
                     }

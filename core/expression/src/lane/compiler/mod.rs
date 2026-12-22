@@ -712,9 +712,8 @@ impl<'a> Compiler<'a> {
                 while !matches!(self.slots[s].step, Step::Scope) {
                     s = self.slots[s].parent
                 }
-                // Nested lexical scopes are allocated after this one. An
-                // outer scope is a correlation and still requires row order.
-                s.index() >= scope.index()
+                // Nested lexical scopes are allocated after this one.
+                s.index() >= scope.index() || d.version == 0
             }
             _ => false,
         });

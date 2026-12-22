@@ -294,10 +294,12 @@ fn mapped_parent_columns_keep_numeric_execution_and_selection_order() {
     let mut slots = Slots::new();
     let map = slots.link(program.slots());
     let base = slots.intern("base");
+    let list = slots.scope();
+    let item = slots.scope();
     let mut parent = Storage::new(&slots, 3);
     let input = Columns::new(2).with("base", Column::I64(&[4, 9]));
     parent.bind_view(Slot::ROOT, View::from(&input).select(&[1, 0, 1]));
-    let id = parent.adopt(vec![0, 4, 4, 4], &mut Storage::new(&slots, 4));
+    let id = parent.publish_list(list, vec![0, 4, 4, 4], &mut Storage::new(&slots, 4), item);
     parent.bind_items(id, base, base, &std::rc::Rc::from([1, 2, 0, 1]));
     let items = &*parent.items(id);
     assert!(matches!(items.column(base), Some(Column::Dictionary(ids, _)) if ids == [0, 1, 1, 0]));

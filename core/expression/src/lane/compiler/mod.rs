@@ -195,6 +195,9 @@ impl Program {
     pub fn mutates_aliases(&self) -> bool {
         self.mutable_aliases
     }
+    pub fn detach(&mut self) {
+        self.mutable_aliases = false
+    }
     /// With a live clock, reads of the current time are observable too.
     pub fn ordered(&self) -> bool {
         self.ordered || self.clock

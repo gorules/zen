@@ -109,9 +109,6 @@ impl<'a> Session<'a> {
             }));
             cx.observe(|d| d.records += n);
             f.publish(Slot::ROOT, out);
-            if matches!(self.plan.body, Body::Policy(_)) {
-                f.data.share(Slot::ROOT, true)
-            }
         } else {
             f.data.bind_view(Slot::ROOT, input)
         }

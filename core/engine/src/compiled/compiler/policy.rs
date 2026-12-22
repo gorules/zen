@@ -308,6 +308,11 @@ impl Program {
                 (count, true)
             }))
         };
+        compiler
+            .code
+            .iter_mut()
+            .flatten()
+            .for_each(lane::Program::detach);
         let body = Body::Policy(Policy {
             span,
             entry: key.into(),
@@ -328,7 +333,7 @@ impl Program {
             sites: compiler.sites,
             modules: 0,
             slots: compiler.slots,
-            isolate: compiler.isolate,
+            isolate: false,
             host: None,
             links: Default::default(),
         })

@@ -66,6 +66,16 @@ impl Policy {
             let response = engine.evaluate("main", Variable::from(row)).await;
             expected.push(response.map(|r| json!(r.result)).map_err(|e| e.to_string()))
         }
+        for results in self.results(rows).await {
+            for (i, (result, expected)) in results.iter().zip(&expected).enumerate() {
+                assert_eq!(result.as_ref().ok(), expected.as_ref().ok(), "row {i}")
+            }
+        }
+        expected
+    }
+
+    async fn results(&self, rows: &[Value]) -> Vec<Vec<Result<Value, String>>> {
+        let mut results = vec![];
         let customers: Vec<_> = rows
             .iter()
             .map(|r| Variable::from(&r["customer"]))
@@ -87,10 +97,13 @@ impl Policy {
                 };
                 let mut session = self.program.session();
                 session.run(view.clone(), options).await;
-                for (i, expected) in expected.iter().enumerate() {
-                    let result = session.result(i).map(|v| json!(v));
-                    assert_eq!(result.ok(), expected.clone().ok(), "row {i}")
-                }
+                let result = |i| {
+                    session
+                        .result(i)
+                        .map(|v| json!(v))
+                        .map_err(|e| e.to_string())
+                };
+                results.push((0..rows.len()).map(result).collect());
             }
         }
         assert_eq!(json!(variables), json!(rows));
@@ -102,7 +115,7 @@ impl Policy {
             json!(products),
             json!(rows.iter().map(|r| &r["product"]).collect::<Vec<_>>())
         );
-        expected
+        results
     }
 }
 
@@ -232,29 +245,52 @@ async fn references_reach_the_same_object_through_every_field() {
 }
 
 #[tokio::test]
-async fn writes_through_local_names_reach_the_shared_objects() {
+async fn writes_through_local_names_stay_local() {
     let policy = Policy::new(&[
         (
             "customer.kept",
             "{list: customer.companies, product: customer.main}",
         ),
-        ("company.mark", "item = company; item.seen = true; 1"),
+        (
+            "customer.seen",
+            "local = customer; local.base = 8; local.base",
+        ),
+        ("customer.whole", "local = customer; local.base = 8"),
+        (
+            "customer.first",
+            "local = customer.companies[0]; local.revenue = 7; local.revenue",
+        ),
         (
             "customer.raise",
-            "product = customer.main; product.price = 9; product.price",
+            "local = customer.main; local.price = 9; local.price",
+        ),
+        (
+            "company.mark",
+            "local = company; local.revenue = 5; local.revenue",
+        ),
+        (
+            "company.owner",
+            "local = customer; local.base = 6; local.base",
         ),
     ])
     .await;
-    let results = policy
-        .run(&[
-            json!({"customer":{"base":1,"main":"a","companies":[{"revenue":2},null]},"product":[{"id":"a","price":1}]}),
-        ])
-        .await;
-    let result = results[0].as_ref().unwrap();
-    assert_eq!(result["product"][0]["price"], 9);
-    assert_eq!(result["customer"]["kept"]["product"]["price"], 9);
-    assert_eq!(
-        result["customer"]["kept"]["list"],
-        json!([{"revenue":2,"seen":true,"mark":1},null])
-    );
+    let row = json!({"customer":{"base":2,"main":"a","companies":[{"revenue":2},{"revenue":3}]},"product":[{"id":"a","price":1}]});
+    for result in policy.results(&[row.clone(), row]).await.concat() {
+        let result = result.unwrap();
+        let customer = &result["customer"];
+        assert_eq!(customer["base"], 2);
+        assert_eq!(result["product"], json!([{"id":"a","price":1}]));
+        assert_eq!(customer["main"], result["product"][0]);
+        assert_eq!(customer["kept"]["product"], result["product"][0]);
+        assert_eq!(
+            customer["companies"],
+            json!([{"revenue":2,"mark":5,"owner":6},{"revenue":3,"mark":5,"owner":6}])
+        );
+        assert_eq!(customer["kept"]["list"], customer["companies"]);
+        assert_eq!(customer["whole"]["local"]["base"], 8);
+        assert_eq!(
+            [&customer["seen"], &customer["first"], &customer["raise"]],
+            [8, 7, 9]
+        );
+    }
 }

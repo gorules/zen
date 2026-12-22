@@ -206,12 +206,20 @@ impl<'a> Row<'a> {
             } else {
                 Variable::empty_object()
             };
-            Self::insert(&copy, &keys[..keys.len() - 1], value.materialize(), true);
+            Self::insert(
+                &copy,
+                &keys[..keys.len() - 1],
+                value.materialize(),
+                true,
+                true,
+            );
             local = copy.into();
             target = p;
         }
         if let Some(Some(obj)) = self.objects.last().cloned() {
-            Self::insert(&obj, &keys, self.capture(&value), false);
+            let assigned = |s: Slot| self.entries[s.index()].local.is_some();
+            let detach = !b.program.mutable_aliases && slots.ancestors(s).any(assigned);
+            Self::insert(&obj, &keys, self.capture(&value), detach, false);
         }
         for slot in slots.descendants(target) {
             self.entries[slot.index()] = Entry::default()
@@ -227,14 +235,20 @@ impl<'a> Row<'a> {
         }
         Ok(())
     }
-    fn insert(obj: &Variable, keys: &[&super::super::Key], value: Variable, detach: bool) {
+    fn insert(
+        obj: &Variable,
+        keys: &[&super::super::Key],
+        value: Variable,
+        detach: bool,
+        replace: bool,
+    ) {
         let mut head = obj.clone();
         for &k in keys[1..].iter().rev() {
             let Some(map) = head.as_object() else { return };
             let mut map = map.borrow_mut();
             let next = match map.get_str(k) {
-                Some(v) if !detach => v.clone(),
-                Some(v) if v.is_object() => v.depth_clone(1),
+                Some(v) if detach && v.is_object() => v.depth_clone(1),
+                Some(v) if !replace => v.clone(),
                 _ => Variable::empty_object(),
             };
             map.insert_str(k, next.clone());

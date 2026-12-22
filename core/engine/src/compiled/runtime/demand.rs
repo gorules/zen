@@ -353,25 +353,6 @@ impl<'a> Frame<'a> {
             selected.retain(|&i| self.errors[state.parents[i]].is_none())
         }
         state.frame.block(p, b, &selected, &mut picks, cx);
-        if let (true, Some(name)) = (cx.mutable, &table.owner) {
-            let data = &state.frame.data;
-            let kept = |key: &str| {
-                let field =
-                    |s: Slot| matches!(&data.layout()[s].step, Step::Field(f) if **f == *key);
-                *key == **name || m.writes.iter().any(|&item| field(item))
-            };
-            for &i in &selected {
-                let [item, entity] =
-                    [table.item, table.entity].map(|s| data.at(s, i).materialize().as_object());
-                if let (Some(item), Some(entity)) = (item, entity) {
-                    let fields = entity.borrow().clone();
-                    let mut item = item.borrow_mut();
-                    for (key, v) in fields.iter().filter(|(k, _)| !kept(k.as_str())) {
-                        item.insert(key.clone(), v.shallow_clone());
-                    }
-                }
-            }
-        }
         for &item in &m.writes {
             state.frame.write(item, &state.bare, |_, _| Cell::Missing)
         }
@@ -448,7 +429,7 @@ impl<'a> Frame<'a> {
             Some((_, column)) => frame.data.bind(table.item, *column),
             None => frame.data.set(table.item, items),
         }
-        frame.data.share(table.item, cx.mutable);
+        frame.data.share(table.item);
         let mut spans: Vec<_> = offsets.windows(2).map(|w| (w[0]..w[1], false)).collect();
         for (i, &(k, _)) in (offsets[n]..).zip(&singles) {
             let (r, v) = &mut absent[k];
@@ -459,11 +440,8 @@ impl<'a> Frame<'a> {
         for (r, (span, _)) in spans.iter().enumerate() {
             parents[span.clone()].fill(r)
         }
-        let id = self.data.adopt(offsets, &mut frame.data);
-        if !cx.mutable {
-            self.data.bind_list(table.source, id, table.item);
-            self.data.list_exceptions(table.source, absent);
-        }
+        let id = (self.data).publish_list(table.source, offsets, &mut frame.data, table.item);
+        self.data.list_exceptions(table.source, absent);
         self.members.push(Members {
             table: index,
             id,
@@ -482,32 +460,12 @@ impl<'a> Frame<'a> {
         let traced = (b.operands.iter())
             .map(|(_, slot)| slot)
             .filter(|&&s| cx.options.trace && !entity(s));
-        if cx.mutable {
-            state.bound.clear()
-        }
         for &slot in m.parents.iter().chain(traced) {
             if state.claim(layout, slot, slot, Slot::ROOT) {
                 self.data.bind_items(state.id, slot, slot, &state.parents)
             }
         }
         let items = self.data.items(state.id);
-        if let (true, Some(name)) = (cx.mutable, &table.owner) {
-            let owner = layout[table.source].parent;
-            let mut wrapped = items.buffer();
-            let own: Vec<_> = (0..items.len()).map(|i| items.at(table.item, i)).collect();
-            wrapped
-                .values()
-                .extend(own.into_iter().zip(&*state.parents).map(|(v, &r)| {
-                    if !v.is_record() || !matches!(v.field(name), Cell::Missing) {
-                        return v;
-                    }
-                    let object = v.materialize().depth_clone(1);
-                    object.dot_insert(name, self.data.at(owner, r).materialize());
-                    object.into()
-                }));
-            self.data.items(state.id).set(table.entity, wrapped);
-            return;
-        }
         items.forward(table.entity, table.item);
         for &(view, item, parent) in &m.owners {
             if !state.claim(layout, view, parent, table.entity) {

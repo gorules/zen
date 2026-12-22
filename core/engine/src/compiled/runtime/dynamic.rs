@@ -77,7 +77,6 @@ impl Frame<'_> {
         rows: &[usize],
         offsets: Option<&[usize]>,
         depth: u8,
-        mut obs: Option<&mut [Observation]>,
         cx: &mut Context<'_>,
     ) {
         let loader = &cx.host.expect("graph extensions").loader;
@@ -121,8 +120,7 @@ impl Frame<'_> {
             };
             if !same {
                 if let Some(child) = &current {
-                    self.invoke(node, child, &pending, depth, obs.as_deref_mut(), cx)
-                        .await;
+                    self.invoke(node, child, &pending, depth, cx).await;
                     pending.clear();
                 }
                 let prepared = match result {
@@ -151,8 +149,7 @@ impl Frame<'_> {
                             .at(node.each.map_or(node.arg, |e| e.item), r)
                             .is_record()))
             {
-                self.invoke(node, child, &pending, depth, obs.as_deref_mut(), cx)
-                    .await;
+                self.invoke(node, child, &pending, depth, cx).await;
                 pending.clear();
                 if !self.live(r) {
                     skip = end
@@ -160,7 +157,7 @@ impl Frame<'_> {
             }
         }
         if let Some(child) = current {
-            self.invoke(node, &child, &pending, depth, obs, cx).await
+            self.invoke(node, &child, &pending, depth, cx).await
         }
         cx.leave(opened);
     }
@@ -171,7 +168,6 @@ impl Frame<'_> {
         child: &Resolved,
         rows: &[usize],
         depth: u8,
-        mut obs: Option<&mut [Observation]>,
         cx: &mut Context<'_>,
     ) {
         if rows.is_empty() {
@@ -183,7 +179,7 @@ impl Frame<'_> {
         };
         let mut out = self.data.buffer();
         let mut f = Frame::new(&plan.slots);
-        f.reset(rows.len(), cx.options.trace, false);
+        f.reset(rows.len(), cx.options.trace);
         f.instrument(cx);
         let from = node.each.map_or(node.arg, |e| e.item);
         // Resolved plans borrow the caller's live view until this invocation
@@ -234,9 +230,11 @@ impl Frame<'_> {
         cx.leave(opened);
         let dst = out.values();
         for (i, &r) in rows.iter().enumerate() {
-            if let Some(events) = obs.as_deref_mut() {
-                f.traces[i].resolve(&f.data, i);
-                events[r].sub = Some(f.traces[i].split(0))
+            if cx.options.trace {
+                let trace = &mut self.traces[r];
+                trace.open_call(&node.model.id);
+                trace.append(std::mem::take(&mut f.traces[i]));
+                trace.close_call(&node.model.id)
             }
             if f.errors[i].is_some() {
                 dst.push(Cell::Missing)

@@ -15,7 +15,6 @@ impl<'a> Frame<'a> {
         node: &Node,
         rows: &[usize],
         depth: u8,
-        mut obs: Option<&mut [Observation]>,
         cx: &mut Context<'_>,
     ) {
         let (schema, script) = match &node.op {
@@ -35,7 +34,7 @@ impl<'a> Frame<'a> {
             }
             Some(fallback)
         } else {
-            script.and_then(|s| self.javascript(node, s, rows, obs.as_deref_mut(), cx))
+            script.and_then(|s| self.javascript(node, s, rows, cx))
         };
         let rows = exceptions.as_deref().unwrap_or(rows);
         if rows.is_empty() {
@@ -129,15 +128,13 @@ impl<'a> Frame<'a> {
             match response {
                 Ok(v) => {
                     dst.push(v.output.into());
-                    if let Some(events) = obs.as_deref_mut() {
-                        events[r].details = v.trace_data
-                    }
+                    let details = v.trace_data.filter(|_| cx.options.trace);
+                    self.notes.extend(r, details.map(Note::Details))
                 }
                 Err(e) => {
                     dst.push(Cell::Missing);
-                    if let Some(events) = obs.as_deref_mut() {
-                        events[r].details = e.trace
-                    }
+                    let details = e.trace.filter(|_| cx.options.trace);
+                    self.notes.extend(r, details.map(Note::Details));
                     self.fail(r, node.error(e.source))
                 }
             }

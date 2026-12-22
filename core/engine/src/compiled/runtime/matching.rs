@@ -412,14 +412,10 @@ impl<'a> Frame<'a> {
         s: &Switch,
         rows: &[usize],
         site: Site,
-        picks: &mut [Pick],
-        obs: Option<&mut [Observation]>,
+        picks: &[Pick],
         cx: &mut Context,
     ) {
-        let mut writes: Vec<Vec<(usize, usize, Variable)>> = vec![];
-        if obs.is_some() {
-            writes.resize_with(self.data.len(), Vec::new)
-        }
+        let noted = cx.options.trace && s.clash;
         let constant = |i: usize, j: usize| {
             let value = s.cases[i].values[j].as_ref();
             s.outputs[j].exclusive && value.is_some_and(|e| e.literal(cx.code).is_some())
@@ -453,9 +449,9 @@ impl<'a> Frame<'a> {
                 collected.field(j).collect(&active, &out);
                 self.data.recycle(out)
             } else {
-                if obs.is_some() {
+                if noted {
                     for (k, &r) in active.iter().enumerate() {
-                        writes[r].push((i, j, out.at(k).materialize()))
+                        self.notes.push(r, Note::Value(j, out.at(k).materialize()))
                     }
                 }
                 self.scatter(field.target.slot, &active, out)
@@ -475,18 +471,12 @@ impl<'a> Frame<'a> {
             } else {
                 self.constants(s, field, &active, |r| written(r, j), Some(Cell::Null), cx)
             }
-            if obs.is_some() {
+            if noted {
                 for &r in &active {
-                    let case = written(r, j).filter(|_| !field.collect);
                     let value = self.data.at(field.target.slot, r).materialize();
-                    writes[r].push((case.map_or(usize::MAX, |(i, _)| i), j, value))
+                    self.notes.push(r, Note::Value(j, value))
                 }
             }
-        }
-        for (event, mut writes) in obs.into_iter().flatten().zip(writes) {
-            writes.sort_by_key(|&(i, j, _)| (i, j));
-            let named = |(_, j, v): (usize, usize, Variable)| (s.outputs[j].target.path.clone(), v);
-            event.writes.extend(writes.into_iter().map(named))
         }
     }
 }

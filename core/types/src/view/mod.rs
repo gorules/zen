@@ -7,10 +7,11 @@ pub use output::{Output, Storage};
 pub use reader::Reader;
 pub use slots::{Key, Mapping, Path, Slot, Slots, Step};
 
-use crate::symbol::Symbol;
+use crate::symbol::{Symbol, Text};
 use crate::variable::{Variable, VariableMap};
 use rust_decimal::Decimal;
 use serde_json::Value;
+use smallvec::SmallVec;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -97,7 +98,7 @@ impl<'a> ValueRef<'a> {
     }
     fn visit_keys(&self, visit: &mut dyn FnMut(&str)) {
         match self {
-            Self::Computed(data, s, row) => data.keys(*s, *row, visit),
+            Self::Computed(..) => self.fields().iter().for_each(|(k, _)| visit(k)),
             Self::Record(c, row) => {
                 for (name, field) in &c.fields {
                     if !matches!(field.at(*row), Self::Missing) {
@@ -108,6 +109,59 @@ impl<'a> ValueRef<'a> {
             Self::Json(Value::Object(map)) => map.keys().for_each(|k| visit(k)),
             Self::Owned(Variable::Object(map)) => map.borrow().keys().for_each(|k| visit(k)),
             _ => {}
+        }
+    }
+    pub fn fields(&self) -> Entries<'a> {
+        let mut out: Entries = match self {
+            Self::Computed(data, s, row) => data.fields(*s, *row),
+            Self::Record(c, row) => (c.fields.iter())
+                .map(|(k, v)| (Text::borrowed(k.as_str()), v.at(*row)))
+                .collect(),
+            Self::Json(Value::Object(o)) => (o.iter())
+                .map(|(k, v)| (Text::borrowed(k.as_str()), v.into()))
+                .collect(),
+            Self::Owned(Variable::Object(o)) => (o.borrow().iter())
+                .map(|(k, v)| (k.clone(), v.clone().into()))
+                .collect(),
+            _ => Entries::new(),
+        };
+        out.retain(|(_, v)| !matches!(v, Self::Missing));
+        out
+    }
+    pub fn any_field(&self, mut test: impl FnMut(&str, &ValueRef) -> bool) -> bool {
+        match self {
+            Self::Computed(data, s, row) => data.any_field(*s, *row, &mut test),
+            _ => self.fields().iter().any(|(k, v)| test(k.as_str(), v)),
+        }
+    }
+    pub fn entries(&self) -> Entries<'a> {
+        let mut out = self.fields();
+        if !out.is_sorted_by(|a, b| a.0.as_str() <= b.0.as_str()) {
+            out.sort_unstable_by(|a, b| a.0.as_str().cmp(b.0.as_str()))
+        }
+        out
+    }
+    pub fn equals(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Number(a), Self::Number(b)) => a == b,
+            (Self::Bool(a), Self::Bool(b)) => a == b,
+            (Self::Owned(Variable::Dynamic(a)), Self::Owned(Variable::Dynamic(b))) => {
+                Rc::ptr_eq(a, b)
+            }
+            (a, b) if a.is_null() || b.is_null() => a.is_null() && b.is_null(),
+            (a, b) if a.text().is_some() || b.text().is_some() => a.text() == b.text(),
+            (a, b) if a.same_source(b) => true,
+            (a, b) => match (a.list_len(), b.list_len()) {
+                (Some(x), Some(y)) => x == y && (0..x).all(|i| a.element(i).equals(&b.element(i))),
+                (None, None) if a.is_record() && b.is_record() => {
+                    let (a, b) = (a.entries(), b.entries());
+                    a.len() == b.len()
+                        && a.iter()
+                            .zip(&b)
+                            .all(|((k, v), (l, w))| k.as_str() == l.as_str() && v.equals(w))
+                }
+                _ => false,
+            },
         }
     }
     pub fn field(&self, key: &str) -> Self {
@@ -242,6 +296,7 @@ impl<'a> ValueRef<'a> {
     }
 }
 
+type Entries<'a> = SmallVec<[(Text<'a>, ValueRef<'a>); 8]>;
 type Omit<'k> = Option<&'k [&'k str]>;
 
 /// Offsets are absolute indices in the corresponding child or byte buffer.

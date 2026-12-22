@@ -39,7 +39,7 @@ impl Route {
             }
         }
     }
-    fn passes(&self, edge: &Edge, r: usize) -> bool {
+    pub(super) fn passes(&self, edge: &Edge, r: usize) -> bool {
         self.active(r)
             && if edge.branches.is_empty() {
                 edge.branch.is_none_or(|i| self.picks[r].hits.contains(&i))
@@ -59,12 +59,21 @@ impl<'a> Frame<'a> {
         depth: u8,
         cx: &mut Context<'_>,
     ) {
-        if depth >= cx.options.max_depth {
+        for &r in rows.iter().filter(|_| cx.options.trace) {
+            self.traces[r].text.push_str("\"nodes\":[")
+        }
+        if depth < cx.options.max_depth {
+            self.visit(g, rows, depth, cx).await
+        } else {
             for &r in rows {
                 self.fail(r, EvaluationError::DepthLimitExceeded)
             }
-            return;
         }
+        for &r in rows.iter().filter(|_| cx.options.trace) {
+            self.traces[r].text.push(']')
+        }
+    }
+    async fn visit(&mut self, g: &Graph, rows: &[usize], depth: u8, cx: &mut Context<'_>) {
         let n = self.data.len();
         let Routing {
             mut routes,
@@ -88,10 +97,7 @@ impl<'a> Frame<'a> {
             stopped.clear();
             stopped.resize(n, false)
         }
-        let mut observations = cx
-            .options
-            .trace
-            .then(|| (0..n).map(|_| Observation::default()).collect::<Vec<_>>());
+        let mut trail = Trail::new(g);
         let all_rows = rows;
         for (visits, rows, serial) in g.span.batches(&g.visits, rows) {
             let opened = cx.enter(serial);
@@ -128,6 +134,7 @@ impl<'a> Frame<'a> {
                 };
                 let before = self.failed;
                 let mut choices = Vec::new();
+                let mut items = Vec::new();
                 if !g.straight {
                     routes[index].mark(live, n)
                 }
@@ -141,7 +148,9 @@ impl<'a> Frame<'a> {
                     };
                     let cx = &mut cx.scoped(node.needs_history.then_some(&view));
                     let start = cx.options.trace.then(Instant::now);
-                    let mut events = observations.as_deref_mut();
+                    if start.is_some() {
+                        self.begin(node, &mut trail, live)
+                    }
                     self.argument(node, live, cx);
                     let remaining;
                     let active = if self.failed == before {
@@ -155,12 +164,9 @@ impl<'a> Frame<'a> {
                         &remaining
                     };
                     if let Some(each) = node.each {
-                        self.each(node, each, active, depth, events.as_deref_mut(), cx)
-                            .await;
+                        items = self.each(node, each, active, depth, cx).await;
                     } else if !active.is_empty() {
-                        choices = self
-                            .execute(node, active, depth, events.as_deref_mut(), cx)
-                            .await;
+                        choices = self.execute(node, active, depth, cx).await;
                         // An ordered child invocation can normalize its result
                         // before the next invocation writes to the same slot.
                         let partial = (all_rows.len() != n || serial) && active.len() != n;
@@ -189,9 +195,9 @@ impl<'a> Frame<'a> {
                         });
                         cx.observe(|d| d.records += live.len());
                     }
-                    if let (Some(start), Some(events)) = (start, events) {
+                    if let Some(start) = start {
                         let perf = start.elapsed().as_nanos() as u64;
-                        self.record(g, node, &routes, live, events, perf, cx)
+                        self.record(index, &routes, &mut trail, live, &choices, &items, perf)
                     }
                     if !g.straight && matches!(node.op, Op::Output(_)) {
                         for &r in live {
@@ -379,44 +385,6 @@ impl<'a> Frame<'a> {
             self.data.recycle(out)
         }
     }
-    fn record(
-        &mut self,
-        g: &Graph,
-        node: &Node,
-        routes: &[Route],
-        live: &[usize],
-        events: &mut [Observation],
-        perf: u64,
-        cx: &Context,
-    ) {
-        let stepped = |a: &Assignment| {
-            let code = cx.code[a.source.id.0].as_ref();
-            code.is_ok_and(lane::Program::has_steps)
-        };
-        let assignments = node.op.assignments();
-        let detailed = assignments.is_some_and(|list| list.iter().any(stepped));
-        for &r in live {
-            events[r].detailed |= detailed;
-            let event = NodeEvent {
-                model: node.model.clone(),
-                incoming: node
-                    .edges
-                    .iter()
-                    .filter(|e| g.straight || routes[e.from.0].passes(e, r))
-                    .map(|e| g.nodes[e.from.0].model.id.clone())
-                    .collect(),
-                perf,
-                slots: (node.input, node.output),
-                values: Default::default(),
-                error: self.errors[r].as_ref().map(|e| e.to_string()),
-                detail: std::mem::take(&mut events[r]),
-            };
-            if cx.mutable {
-                event.resolve(&self.data, r, true)
-            }
-            self.traces[r].record(Event::Node(event))
-        }
-    }
     fn finish(&mut self, g: &Graph, rows: &[usize], routes: &[Route]) {
         if g.terminals.len() == 1 && g.nodes[g.terminals[0].0].output == g.result {
             let missing: Vec<_> = rows
@@ -474,9 +442,8 @@ impl<'a> Frame<'a> {
         node: &Node,
         rows: &[usize],
         depth: u8,
-        mut obs: Option<&mut [Observation]>,
         cx: &mut Context<'_>,
-    ) -> Vec<matching::Pick> {
+    ) -> Vec<Pick> {
         let site = Site::Node(node);
         match &node.op {
             Op::Input(None) if depth > 0 && !self.data.record_scope(node.value) => {
@@ -505,44 +472,20 @@ impl<'a> Frame<'a> {
                 if list.is_empty() {
                     self.write(node.value, rows, |_, _| Cell::EmptyRecord)
                 }
-                self.assign(list, rows, site, obs, cx)
+                self.assign(list, rows, site, cx)
             }
             Op::Switch(s) => {
-                let picks = self.select(s, rows, site, cx);
-                if let Some(events) = obs {
-                    for &r in rows {
-                        events[r].hits.extend_from_slice(&picks[r].hits);
-                        for field in &s.inputs {
-                            if let Some(expr) = &field.source {
-                                let v = self.data.at(field.slot, r);
-                                if !matches!(v, Cell::Missing) {
-                                    events[r]
-                                        .references
-                                        .push((expr.source.clone(), v.materialize()));
-                                }
-                            }
-                        }
-                    }
-                }
-                return picks;
+                return self.select(s, rows, site, cx);
             }
             Op::Call(Child::Linked(g)) => {
-                let marks: Vec<_> = if cx.options.trace {
-                    rows.iter().map(|&r| self.traces[r].len()).collect()
-                } else {
-                    vec![]
-                };
-                Box::pin(self.graph(g, rows, depth + 1, cx)).await;
-                let normalize = g.exports.is_empty() && !self.data.normalized(g.result);
-                if let Some(events) = obs.as_deref_mut() {
-                    for (k, &r) in rows.iter().enumerate() {
-                        let child = self.traces[r].split(marks[k]);
-                        if normalize {
-                            child.resolve(&self.data, r)
-                        }
-                        events[r].sub = Some(child);
-                    }
+                for &r in rows.iter().filter(|_| cx.options.trace) {
+                    self.traces[r].open_call(&node.model.id)
                 }
+                Box::pin(self.graph(g, rows, depth + 1, cx)).await;
+                for &r in rows.iter().filter(|_| cx.options.trace) {
+                    self.traces[r].close_call(&node.model.id)
+                }
+                let normalize = g.exports.is_empty() && !self.data.normalized(g.result);
                 if normalize {
                     self.write(g.result, rows, |data, r| {
                         data.merged(g.result, r, None).into()
@@ -563,16 +506,14 @@ impl<'a> Frame<'a> {
                     }
                 }
             }
-            Op::Call(Child::Dynamic(key)) => {
-                self.dynamic(node, key, rows, None, depth, obs, cx).await
-            }
+            Op::Call(Child::Dynamic(key)) => self.dynamic(node, key, rows, None, depth, cx).await,
             Op::Call(Child::Invalid(message)) => {
                 for &r in rows {
                     self.fail(r, node.error(message.clone()))
                 }
             }
             Op::Input(_) | Op::Output(_) | Op::Function(_) | Op::Custom => {
-                self.host(node, rows, depth, obs, cx).await
+                self.host(node, rows, depth, cx).await
             }
             Op::Assert(..) => unreachable!(),
         }
@@ -612,9 +553,8 @@ impl<'a> Frame<'a> {
         Each { item, list }: Each,
         rows: &[usize],
         depth: u8,
-        mut events: Option<&mut [Observation]>,
         cx: &mut Context<'_>,
-    ) {
+    ) -> Vec<Items> {
         let mut offsets = Vec::with_capacity(rows.len() + 1);
         offsets.push(0);
         let mut parents = Vec::new();
@@ -662,9 +602,7 @@ impl<'a> Frame<'a> {
         } else if let Some(items) = items {
             frame.publish(item, items)
         }
-        let mut details = events
-            .is_some()
-            .then(|| (0..len).map(|_| Observation::default()).collect::<Vec<_>>());
+        let mut picks: Vec<Pick> = Vec::new();
         let mut domain = std::mem::take(&mut frame.indices);
         domain.clear();
         domain.extend(0..len);
@@ -681,21 +619,18 @@ impl<'a> Frame<'a> {
             let cx = &mut cx.scoped(parent.as_ref().map(|v| v as &dyn history::History));
             if let Op::Call(Child::Dynamic(key)) = &node.op {
                 frame
-                    .dynamic(
-                        node,
-                        key,
-                        &domain,
-                        Some(&offsets),
-                        depth,
-                        details.as_deref_mut(),
-                        cx,
-                    )
+                    .dynamic(node, key, &domain, Some(&offsets), depth, cx)
                     .await;
             } else if node.ordered_items && !frame.total_items(node, &domain, cx) {
                 for range in offsets.windows(2) {
                     let opened = cx.enter(node.effects > 0);
                     for row in domain[range[0]..range[1]].chunks(1) {
-                        Box::pin(frame.execute(node, row, depth, details.as_deref_mut(), cx)).await;
+                        let mut own = Box::pin(frame.execute(node, row, depth, cx)).await;
+                        if picks.is_empty() {
+                            picks = own
+                        } else {
+                            picks[row[0]] = std::mem::take(&mut own[row[0]])
+                        }
                         if !frame.live(row[0]) {
                             break;
                         }
@@ -703,27 +638,19 @@ impl<'a> Frame<'a> {
                     cx.leave(opened);
                 }
             } else {
-                Box::pin(frame.execute(node, &domain, depth, details.as_deref_mut(), cx)).await;
+                picks = Box::pin(frame.execute(node, &domain, depth, cx)).await;
             }
         }
         // The item domain may be swapped into another loop or recycled.
-        if let Some(details) = &details {
-            for (i, detail) in details.iter().enumerate() {
-                if let Some(sub) = &detail.sub {
-                    sub.resolve(&frame.data, i)
-                }
-            }
+        let mut items = vec![];
+        if cx.options.trace {
+            items = self.record_items(node, rows, &offsets, &mut frame, &picks)
         }
-        for (&r, range) in rows.iter().zip(offsets.windows(2)) {
-            for i in range[0]..range[1] {
-                if let (Some(events), Some(details)) =
-                    (events.as_deref_mut(), details.as_deref_mut())
-                {
-                    events[r].items.push(std::mem::take(&mut details[i]))
-                }
-                if let Some(error) = frame.errors[i].take() {
-                    self.fail(r, *error);
-                    break;
+        if frame.failed > 0 {
+            for (&r, range) in rows.iter().zip(offsets.windows(2)) {
+                let mut errors = frame.errors[range[0]..range[1]].iter_mut();
+                if let Some(error) = errors.find_map(Option::take) {
+                    self.fail(r, *error)
                 }
             }
         }
@@ -784,7 +711,8 @@ impl<'a> Frame<'a> {
             self.scatter(node.output, rows, output);
         }
         frame.indices = domain;
-        self.children.push(frame)
+        self.children.push(frame);
+        items
     }
 }
 impl Node {

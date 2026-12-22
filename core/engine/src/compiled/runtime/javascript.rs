@@ -134,7 +134,6 @@ impl Frame<'_> {
         node: &Node,
         script: &Script,
         rows: &[usize],
-        mut obs: Option<&mut [Observation]>,
         cx: &mut Context,
     ) -> Option<Vec<usize>> {
         let handler = script.handler.as_ref()?;
@@ -195,12 +194,13 @@ impl Frame<'_> {
                 }
                 Err(err) => err,
             };
-            if let Some(events) = obs.as_deref_mut() {
+            if cx.options.trace {
                 let log = Log {
                     lines: vec![serde_json::json!(&err).to_string()],
                     ms_since_run: 0,
                 };
-                events[r].details = Some(FunctionV2Trace { log: vec![log] }.to_variable());
+                let details = FunctionV2Trace { log: vec![log] }.to_variable();
+                self.notes.push(r, Note::Details(details));
             }
             self.fail(r, node.error(err));
             dst.push(Cell::Missing)

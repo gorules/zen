@@ -1,6 +1,6 @@
 use super::*;
+use crate::compiled::wire::Json;
 use crate::policy::refs::Pools;
-use matching::Pick;
 
 impl<'a> Frame<'a> {
     pub(super) fn admit(&mut self, p: &Policy, cx: &mut Context) {
@@ -192,7 +192,14 @@ impl<'a> Frame<'a> {
         } else {
             vec![]
         };
-        self.block(p, b, &active, &mut picks, cx);
+        self.block(b, &active, &mut picks, cx);
+        if cx.options.trace {
+            let notes = self.notes.take();
+            let mut executions = Executions::new(p, b, &self.data, &picks, notes);
+            for &r in active.iter().filter(|&&r| self.errors[r].is_none()) {
+                executions.write(&mut self.traces[r], &[r], None)
+            }
+        }
     }
     // Coalesce the next requested writer of each parent. Different
     // dependency orders must not reorder a parent's first failure.
@@ -247,65 +254,13 @@ impl<'a> Frame<'a> {
             self.demand(p, id, &batch, visited, cx)
         }
     }
-    fn block(
-        &mut self,
-        p: &Policy,
-        b: &Block,
-        rows: &[usize],
-        picks: &mut [Pick],
-        cx: &mut Context,
-    ) {
-        let mut events = cx.options.trace.then(|| {
-            (0..self.data.len())
-                .map(|_| Observation::default())
-                .collect::<Vec<_>>()
-        });
+    fn block(&mut self, b: &Block, rows: &[usize], picks: &mut Vec<Pick>, cx: &mut Context) {
         let site = Site::Policy(b);
         match &b.op {
-            Op::Assign(a) => self.assign(a, rows, site, events.as_deref_mut(), cx),
-            Op::Assert(t, c) => self.assertion(b, t, c, rows, events.as_deref_mut(), cx),
-            Op::Switch(s) => self.commit(s, rows, site, picks, events.as_deref_mut(), cx),
+            Op::Assign(a) => self.assign(a, rows, site, cx),
+            Op::Assert(t, c) => self.assertion(b, t, c, rows, picks, cx),
+            Op::Switch(s) => self.commit(s, rows, site, picks, cx),
             _ => unreachable!(),
-        }
-        if let Some(mut events) = events {
-            for &r in rows {
-                if !self.live(r) {
-                    continue;
-                }
-                let mut detail = std::mem::take(&mut events[r]);
-                let mut reads: Vec<_> = b.needs.iter().map(|rd| rd.path.clone()).collect();
-                if let Op::Switch(s) = &b.op {
-                    let pick = &picks[r];
-                    detail.hits.extend_from_slice(&pick.hits);
-                    detail.evaluated.extend_from_slice(&pick.cells);
-                    detail.conditions.clone_from(&pick.conditions);
-                    detail.failed.clone_from(&pick.failed);
-                    reads.extend(pick.reads(s).map(|rd| rd.path.clone()));
-                }
-                reads.sort();
-                reads.dedup();
-                let mut operands: Vec<_> = b
-                    .operands
-                    .iter()
-                    .filter(|(_, slot)| !matches!(self.data.at(*slot, r), Cell::Missing))
-                    .map(|(name, _)| name.clone())
-                    .collect();
-                if b.member.is_none() && !operands.is_empty() {
-                    operands.extend(
-                        reads
-                            .iter()
-                            .filter(|name| {
-                                name.split_once('.').is_some_and(|(entity, _)| {
-                                    p.schema.entity_sources.contains_key(entity)
-                                })
-                            })
-                            .cloned(),
-                    );
-                }
-                self.traces[r].record(Event::Execution(Execution::new(
-                    p, b, reads, operands, detail,
-                )))
-            }
         }
     }
     fn member(
@@ -352,28 +307,35 @@ impl<'a> Frame<'a> {
         if self.failed > 0 {
             selected.retain(|&i| self.errors[state.parents[i]].is_none())
         }
-        state.frame.block(p, b, &selected, &mut picks, cx);
+        state.frame.block(b, &selected, &mut picks, cx);
+        if cx.options.trace {
+            let notes = state.frame.notes.take();
+            let mut executions = Executions::new(p, b, &state.frame.data, &picks, notes);
+            for &r in rows {
+                let (span, single) = state.spans[r].clone();
+                let items: Vec<_> = span
+                    .take_while(|&i| state.frame.live(i))
+                    .filter(|i| selected.binary_search(i).is_ok())
+                    .collect();
+                let mut path = Json::path(&table.path);
+                if !single && items.len() == 1 {
+                    path.push_str("/0")
+                }
+                if !items.is_empty() {
+                    executions.write(&mut self.traces[r], &items, Some(&path))
+                }
+            }
+        }
         for &item in &m.writes {
             state.frame.write(item, &state.bare, |_, _| Cell::Missing)
         }
         self.data.lend(id, &mut state.frame.data);
-        if state.frame.failed > 0 || cx.options.trace {
+        if state.frame.failed > 0 {
             for &r in rows {
-                let state = &mut self.members[k];
-                let (span, single) = state.spans[r].clone();
-                let mut records = vec![];
-                for i in span {
-                    if let Some(err) = state.frame.errors[i].take() {
-                        self.fail(r, *err);
-                        break;
-                    }
-                    if cx.options.trace {
-                        records.extend(state.frame.traces[i].take_execution())
-                    }
-                }
-                if !records.is_empty() {
-                    let event = Execution::members(&table.path, single, records);
-                    self.traces[r].record(Event::Execution(event))
+                let span = spans(self, r);
+                let mut errors = self.members[k].frame.errors[span].iter_mut();
+                if let Some(err) = errors.find_map(Option::take) {
+                    self.fail(r, *err)
                 }
             }
         }

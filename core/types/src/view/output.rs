@@ -1,5 +1,6 @@
 use super::reader::{Reader, Source};
-use super::{Column, Omit, Selection, Slot, Slots, Step, ValueRef, View};
+use super::{Column, Entries, Omit, Selection, Slot, Slots, Step, ValueRef, View};
+use crate::symbol::Text;
 use crate::variable::Variable;
 use rust_decimal::Decimal;
 use smallvec::SmallVec;
@@ -1323,7 +1324,10 @@ impl<'a> Storage<'a> {
     pub(super) fn field(&self, s: Slot, row: usize, step: &Step) -> ValueRef<'_> {
         self.project(s, row, step).borrow()
     }
-    pub(super) fn keys(&self, s: Slot, row: usize, visit: &mut dyn FnMut(&str)) {
+    pub(super) fn fields(&self, s: Slot, row: usize) -> Entries<'_> {
+        if self.layout.ancestors(s).nth(8).is_some() {
+            return ValueRef::Owned(self.read(s, row, None).materialize()).fields();
+        }
         let mut layers = SmallVec::<[Slot; 8]>::new();
         let mut root = s;
         layers.push(root);
@@ -1332,32 +1336,63 @@ impl<'a> Storage<'a> {
             layers.push(root)
         }
         if self.items_of(root, row).is_some() {
-            return;
+            return Entries::new();
         }
-        let present = |key: &super::Key| {
-            !matches!(
-                self.project(s, row, &Step::Field(key.clone())),
-                Found::Cell(ValueRef::Missing)
-            )
-        };
-        let mut seen = ahash::HashSet::default();
-        let base = self.beneath::<false>(root, row).borrow();
-        base.visit_keys(&mut |k| {
-            let key = super::Key::from(k);
-            if present(&key) {
-                visit(k)
-            }
-            seen.insert(key);
-        });
+        let mut out = self.beneath::<false>(root, row).borrow().fields();
+        let mut index = ahash::HashMap::<Text, usize>::default();
         for layer in layers.into_iter().rev() {
             for &field in &self.children[layer.index()] {
-                if let Step::Field(k) = &self.layout[field].step
-                    && seen.insert(k.clone())
-                    && present(k)
-                {
-                    visit(k)
+                if let Step::Field(key) = &self.layout[field].step {
+                    let v = self.find::<false>(field, row).borrow();
+                    let key = Text::borrowed(key.as_str());
+                    let known = if out.len() < 32 {
+                        out.iter().position(|(k, _)| *k == key)
+                    } else {
+                        for (i, (k, _)) in out.iter().enumerate().skip(index.len()) {
+                            index.insert(k.clone(), i);
+                        }
+                        index.get(&key).copied()
+                    };
+                    match known {
+                        Some(i) => out[i].1 = v,
+                        None => out.push((key, v)),
+                    }
                 }
             }
+        }
+        out
+    }
+    pub(super) fn any_field(
+        &self,
+        s: Slot,
+        row: usize,
+        test: &mut dyn FnMut(&str, &ValueRef) -> bool,
+    ) -> bool {
+        let mut seen = ahash::HashSet::default();
+        let mut layer = Some(s);
+        let mut root = s;
+        while let Some(s) = layer {
+            for &field in &self.children[s.index()] {
+                if let Step::Field(key) = &self.layout[field].step
+                    && seen.insert(key.as_str())
+                {
+                    let v = self.find::<false>(field, row).borrow();
+                    if !matches!(v, ValueRef::Missing) && test(key.as_str(), &v) {
+                        return true;
+                    }
+                }
+            }
+            root = s;
+            layer = self.forward_of(s, row)
+        }
+        let base = self.beneath::<false>(root, row).borrow().fields();
+        let mut rest = base.iter().filter(|(k, _)| !seen.contains(k.as_str()));
+        rest.any(|(k, v)| test(k.as_str(), v))
+    }
+    pub fn project_reader<'s>(&'s self, record: Slot, step: &'s Step) -> Reader<'s, 'a> {
+        match self.layout.get(record, step.clone()) {
+            Some(field) => self.reader(field),
+            None => self.reader(record).project(step),
         }
     }
     pub fn detached(&self, s: Slot, row: usize) -> Variable {

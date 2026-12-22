@@ -2646,3 +2646,100 @@ async fn nested_schemas_are_checked_on_columns() {
     ]);
     agrees_with_v1(&d, &rows).await;
 }
+
+fn untimed(mut doc: Value) -> Value {
+    match &mut doc {
+        Value::Object(fields) => {
+            fields.retain(|k, _| k != "perf" && k != "timings");
+            fields.values_mut().for_each(|v| *v = untimed(v.take()))
+        }
+        Value::Array(items) => items.iter_mut().for_each(|v| *v = untimed(v.take())),
+        _ => {}
+    }
+    doc
+}
+
+#[tokio::test]
+async fn traces_of_a_batch_equal_those_of_single_rows() {
+    let table = json!({"id":"t","name":"t","type":"decisionTableNode","content":{
+        "hitPolicy":"first","passThrough":true,
+        "inputs":[{"id":"i","field":"price"}],"outputs":[{"id":"o","field":"band.name"}],
+        "rules":[{"_id":"r1","i":"> 5","o":"'high'"},{"_id":"r2","i":"null","o":"'none'"}]}});
+    let each = json!({"id":"e","name":"e","type":"expressionNode","content":{
+        "executionMode":"loop","inputField":"lines","outputPath":"lines","passThrough":true,
+        "expressions":[{"id":"x","key":"total","value":"qty * 2"},{"id":"y","key":"same","value":"$.total"}]}});
+    let sum = json!({"id":"s","name":"sum","type":"expressionNode","content":{"passThrough":true,
+        "expressions":[{"id":"a","key":"first","value":"price == null or price + 1 > 0"},
+            {"id":"b","key":"copy","value":"lines"},{"id":"c","key":"price","value":"price"}]}});
+    let d = chain(
+        vec![input_node(), table, each, sum, output_node()],
+        &[
+            ("i", "t", None),
+            ("t", "e", None),
+            ("e", "s", None),
+            ("s", "o", None),
+        ],
+    );
+    let p = d.prepare_with_steps().await.unwrap();
+    let long = "a value which is long enough to be referred to";
+    let rows = vec![
+        json!({"price":7,"lines":[{"qty":1},{"qty":2},{"qty":3}],"$note":long}),
+        json!({"price":null,"lines":[],"note":long}),
+        json!({"lines":[{"qty":1.50,"text":"\"\\\n\u{1}é"}],"note":[1,2,3,4,5,6]}),
+        json!({"price":1,"lines":[{"qty":1},{"qty":"x"},{"qty":3}]}),
+        json!({"price":2,"lines":4}),
+        json!({"price":true,"lines":[{"qty":null}]}),
+        json!({"price":7,"lines":[{"qty":1},{"qty":1},{"qty":1}],"note":{"a":{"b":null}}}),
+    ];
+    let empty = Vec::<Value>::new();
+    let singles: Vec<_> = rows.iter().map(|row| vec![row.clone()]).collect();
+    let mut many = p.session();
+    let mut one = p.session();
+    many.run(&empty, traced()).await;
+    assert!(many.trace(0).is_none());
+    for _ in 0..2 {
+        many.run(&rows, traced()).await;
+        for (i, single) in singles.iter().enumerate() {
+            one.run(single, traced()).await;
+            let (a, b) = (many.trace(i).unwrap(), one.trace(0).unwrap());
+            let doc = a.document(false);
+            envelope::validate(&doc).unwrap();
+            assert_eq!(serde_json::to_value(a).unwrap(), doc);
+            assert_eq!(untimed(doc), untimed(b.document(false)), "row {i}");
+            assert_eq!(many.error(i).is_some(), one.error(0).is_some())
+        }
+    }
+    let nodes = many.trace(0).unwrap().document(false)["nodes"].clone();
+    assert_eq!(nodes[1]["output"], json!({"$set":{"/band/name":"high"}}));
+    assert_eq!(nodes[1]["rule"]["id"], "r1");
+    assert_eq!(nodes[2]["resultColumns"]["total"], json!([2, 4, 6]));
+    assert_eq!(
+        nodes[3]["results"]["copy"],
+        json!({"$ref":"nodes/e/output/lines"})
+    );
+    let failed = many.trace(3).unwrap().document(false)["nodes"].clone();
+    assert_eq!(failed.as_array().unwrap().len(), 3);
+    assert_eq!(failed[2]["failed"], true);
+}
+
+#[tokio::test]
+async fn a_kept_trace_outlives_the_next_run() {
+    let d = chain(
+        vec![input_node(), calc("a", "price + 1"), output_node()],
+        &[("i", "a", None), ("a", "o", None)],
+    );
+    let p = d.prepare().await.unwrap();
+    let rows = vec![json!({"price":1}), json!({"price":"x"})];
+    let next = vec![json!({"price":5})];
+    let mut run = p.session();
+    run.run(&rows, traced()).await;
+    let kept = [0, 1].map(|i| run.trace(i).unwrap().clone());
+    let docs = kept.each_ref().map(|t| t.document(false));
+    run.run(&next, traced()).await;
+    assert!(run.trace(1).is_none());
+    assert_eq!(kept.each_ref().map(|t| t.document(false)), docs);
+    assert_eq!(docs[0]["nodes"][1]["results"], json!({"cost":2}));
+    assert_eq!(docs[1]["nodes"][1]["failed"], true);
+    run.run(&next, Default::default()).await;
+    assert!(run.trace(0).is_none())
+}

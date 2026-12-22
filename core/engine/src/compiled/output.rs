@@ -21,7 +21,6 @@ impl Program {
         let start = Instant::now();
         let mut session = self.session();
         session.run_with(&input, options, settings).await;
-        session.trace(0);
         let trace = session.frame.traces.pop();
         if let Some(mut error) = session.frame.errors.pop().flatten() {
             if let EvaluationError::NodeError { trace: slot, .. } = &mut *error {
@@ -46,10 +45,7 @@ impl<'a> Session<'a> {
         self.len() == 0
     }
     pub fn trace(&self, row: usize) -> Option<&Trace> {
-        self.frame
-            .traces
-            .get(row)
-            .inspect(|t| t.resolve(&self.frame.data, row))
+        self.frame.traces.get(row)
     }
     pub fn error(&self, row: usize) -> Option<&EvaluationError> {
         self.frame.errors.get(row)?.as_deref()

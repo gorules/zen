@@ -1,4 +1,5 @@
 mod observe;
+mod record;
 pub use observe::{Diagnostics, Submission};
 mod demand;
 mod dispatch;
@@ -9,11 +10,12 @@ mod host;
 mod javascript;
 mod matching;
 mod scheduler;
-use super::trace::{Event, Execution, NodeEvent, Observation};
 use super::*;
 use crate::model::DecisionNodeKind as Kind;
 use crate::nodes::NodeHandlerExtensions;
 use crate::policy::EvaluationError as PolicyError;
+use matching::Pick;
+use record::{Executions, Items, Note, Notes, Trail};
 use std::time::Instant;
 
 pub struct Session<'a> {
@@ -43,6 +45,7 @@ pub(super) struct Frame<'a> {
     members: Vec<demand::Members<'a>>,
     pub(super) errors: Vec<Option<Failure>>,
     pub(super) traces: Vec<Trace>,
+    notes: Notes,
     children: Vec<Box<Frame<'a>>>,
     indices: Vec<usize>,
     visited: Vec<Vec<bool>>,
@@ -97,7 +100,7 @@ impl<'a> Session<'a> {
         self.rows.clear();
         self.rows.extend(0..n);
         let f = &mut self.frame;
-        f.reset(n, options.trace, matches!(self.plan.body, Body::Policy(_)));
+        f.reset(n, options.trace);
         f.instrument(&mut cx);
         if self.plan.isolate && !input.column().flat_record() {
             let mut out = f.data.buffer();
@@ -116,12 +119,15 @@ impl<'a> Session<'a> {
             f.admit(p, &mut cx);
             self.rows.retain(|&i| f.live(i));
         }
-        if self.rows.is_empty() {
-            return;
-        }
         match &self.plan.body {
+            _ if self.rows.is_empty() => {}
             Body::Graph(g) => f.graph(g, &self.rows, 0, &mut cx).await,
             Body::Policy(p) => f.policy(p, &self.rows, &mut cx),
+        }
+        let policy = matches!(self.plan.body, Body::Policy(_));
+        let mut spare = Default::default();
+        for trace in &mut f.traces {
+            trace.finish(policy, &mut spare)
         }
     }
 }
@@ -157,14 +163,14 @@ impl<'a> Frame<'a> {
             members: vec![],
             errors: vec![],
             traces: vec![],
-
+            notes: Notes::default(),
             children: vec![],
             indices: vec![],
             visited: vec![],
             failed: 0,
         }
     }
-    fn reset(&mut self, n: usize, trace: bool, policy: bool) {
+    fn reset(&mut self, n: usize, trace: bool) {
         self.children
             .extend(self.members.drain(..).rev().map(|m| m.frame));
         self.data.clear(n);
@@ -172,9 +178,11 @@ impl<'a> Frame<'a> {
         self.errors.clear();
         self.errors.resize_with(n, || None);
 
-        self.traces.clear();
+        self.notes.take();
+        self.traces.truncate(if trace { n } else { 0 });
         if trace {
-            self.traces.resize_with(n, || Trace::new(policy));
+            self.traces.iter_mut().for_each(Trace::clear);
+            self.traces.resize_with(n, Trace::default);
         }
     }
     fn instrument(&mut self, cx: &mut Context) {
@@ -191,7 +199,7 @@ impl<'a> Frame<'a> {
             .unwrap_or_else(|| Box::new(Self::new(self.data.layout())))
     }
     fn start_child(&mut self, n: usize, cx: &mut Context) {
-        self.reset(n, cx.options.trace, false);
+        self.reset(n, cx.options.trace);
         self.instrument(cx);
     }
     fn live(&self, row: usize) -> bool {

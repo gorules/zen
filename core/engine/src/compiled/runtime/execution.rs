@@ -100,14 +100,8 @@ impl<'a> Frame<'a> {
         }
         out
     }
-    pub(super) fn assign(
-        &mut self,
-        op: &Assign,
-        rows: &[usize],
-        site: Site,
-        mut obs: Option<&mut [Observation]>,
-        cx: &mut Context,
-    ) {
+    pub(super) fn assign(&mut self, op: &Assign, rows: &[usize], site: Site, cx: &mut Context) {
+        let traced = cx.options.trace;
         let record = match site {
             Site::Node(n) if op.overlapping => Some(n.value),
             _ => None,
@@ -131,7 +125,10 @@ impl<'a> Frame<'a> {
                 // or passed to a mutable consumer. Do not mutate a scoped alias.
                 let detach = a.source.reads_context
                     && (record.is_some() || cx.mutable && matches!(site, Site::Node(_)));
-                if obs.is_some() || record.is_some() || detach {
+                let stepped = |p: &lane::Program| p.has_steps();
+                let stepped = traced && cx.code[a.source.id.0].as_ref().is_ok_and(stepped);
+                let position = || op.iter().position(|other| std::ptr::eq(other, a));
+                if stepped || traced && op.clash || record.is_some() || detach {
                     for (i, &r) in active.iter().enumerate() {
                         if !self.live(r) {
                             continue;
@@ -141,19 +138,16 @@ impl<'a> Frame<'a> {
                             value = value.deep_clone();
                             out.replace(i, value.clone().into());
                         }
-                        if let Some(events) = obs.as_deref_mut() {
-                            if cx.code[a.source.id.0]
-                                .as_ref()
-                                .is_ok_and(lane::Program::has_steps)
-                            {
-                                let steps = self.vm.take_steps(i);
-                                if !steps.is_empty() {
-                                    events[r].steps.push((a.target.path.clone(), steps))
-                                }
+                        if stepped {
+                            let steps = self.vm.take_steps(i);
+                            if !steps.is_empty() {
+                                self.notes
+                                    .push(r, Note::Steps(a.target.path.clone(), steps))
                             }
-                            events[r]
-                                .writes
-                                .push((a.target.path.clone(), value.clone()));
+                        }
+                        if traced && op.clash {
+                            let k = position().expect("assignment");
+                            self.notes.push(r, Note::Value(k, value.clone()))
                         }
                         if let Some(slot) = record {
                             self.data
@@ -169,6 +163,12 @@ impl<'a> Frame<'a> {
                     self.data.recycle(out)
                 }
                 if self.failed != before {
+                    if traced {
+                        let k = position().expect("assignment");
+                        for &r in active.iter().filter(|&&r| self.errors[r].is_some()) {
+                            self.notes.push(r, Note::Stopped(k))
+                        }
+                    }
                     active.to_mut().retain(|&i| self.live(i))
                 }
             }
@@ -180,9 +180,12 @@ impl<'a> Frame<'a> {
         target: &Target,
         conditions: &[Condition],
         rows: &[usize],
-        mut obs: Option<&mut [Observation]>,
+        picks: &mut Vec<Pick>,
         cx: &mut Context,
     ) {
+        if cx.options.trace {
+            picks.resize_with(self.data.len(), Pick::default)
+        }
         #[derive(Clone, Copy, Default)]
         struct Group {
             value: Option<bool>,
@@ -223,8 +226,8 @@ impl<'a> Frame<'a> {
                 let pos = rows.binary_search(&r).expect("active row");
                 groups[d][pos].push(flag);
                 groups[d][pos].and = c.and;
-                if let Some(events) = obs.as_deref_mut() {
-                    events[r].conditions.push(flag)
+                if let Some(pick) = picks.get_mut(r) {
+                    pick.conditions.push(flag)
                 }
             }
             self.data.recycle(out);
@@ -232,7 +235,7 @@ impl<'a> Frame<'a> {
         }
         let mut out = self.data.buffer();
         let dst = out.booleans();
-        for (i, &r) in rows.iter().enumerate() {
+        for i in 0..rows.len() {
             let mut value = None;
             for g in groups.iter().rev() {
                 let mut acc = g[i];
@@ -243,11 +246,6 @@ impl<'a> Frame<'a> {
             }
             let result = value.unwrap_or(false);
             dst.push(result);
-            if let Some(events) = obs.as_deref_mut() {
-                events[r]
-                    .writes
-                    .push((target.path.clone(), Variable::Bool(result)))
-            }
         }
         self.scatter(target.slot, rows, out);
     }

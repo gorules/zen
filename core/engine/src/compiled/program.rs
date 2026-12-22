@@ -121,6 +121,19 @@ pub(super) struct Target {
     pub path: Name,
     pub slot: Slot,
 }
+impl Target {
+    pub fn clash<'t>(targets: impl Iterator<Item = &'t Self> + Clone) -> bool {
+        let within = |a: &str, b: &str| {
+            let rest = a.strip_prefix(b);
+            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+        };
+        let clash = |(i, a): (usize, &Self)| {
+            let mut later = targets.clone().skip(i + 1);
+            later.any(|b| within(&a.path, &b.path) || within(&b.path, &a.path))
+        };
+        targets.clone().enumerate().any(clash)
+    }
+}
 pub(super) struct Assignment {
     pub target: Target,
     pub source: Expr,
@@ -140,6 +153,7 @@ pub(super) struct Assign {
     pub list: Vec<Assignment>,
     pub span: Span,
     pub overlapping: bool,
+    pub clash: bool,
 }
 impl std::ops::Deref for Assign {
     type Target = [Assignment];
@@ -186,6 +200,7 @@ pub(super) struct Switch {
     pub reference: Option<Slot>,
     pub inputs: Vec<Input>,
     pub outputs: Vec<Field>,
+    pub clash: bool,
     pub cases: Vec<Case>,
     pub dispatch: Option<Box<compiler::Dispatch>>,
     pub connected: Vec<bool>,
@@ -261,6 +276,7 @@ pub(super) struct Graph {
     pub exports: Vec<Patch>,
     pub straight: bool,
     pub history: bool,
+    pub touched: Vec<Name>,
 }
 impl Node {
     pub fn patched(&self) -> bool {
@@ -297,6 +313,9 @@ pub(super) struct Node {
     pub join: Option<Join>,
     pub publish: Publish,
     pub retain: bool,
+    pub changes: Option<Vec<Step>>,
+    pub carried: bool,
+    pub stepped: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

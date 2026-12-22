@@ -238,6 +238,7 @@ impl Program {
             compiler.optimize(&mut op);
             if let Op::Switch(s) = &mut op {
                 s.share();
+                s.clash = Target::clash(s.outputs.iter().map(|o| &o.target))
             }
             blocks.push(Block {
                 effects: compiler.effects - before,

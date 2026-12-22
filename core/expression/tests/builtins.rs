@@ -362,6 +362,8 @@ fn calls_compose_over_columns() {
         "min([len(a), 2, len(b)])",
         "d() == d() and d(a).isBefore(d(), 'year')",
         "string(d(a)) + string(d(b))",
+        "`${a}`",
+        "`${a} and ${d(b)} or ${len(a)}`",
         "sum(filter(a, # > 1))",
         "max(filter(a, # > 1))",
         "median(filter(a, # > 1))",

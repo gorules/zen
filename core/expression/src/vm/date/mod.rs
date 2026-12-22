@@ -354,7 +354,43 @@ mod helper {
         })
     }
 
+    fn parse_plain(value: &str, tz: Tz) -> Option<DateTime<Tz>> {
+        let part = |at: usize, len: usize| {
+            let digits = value.as_bytes().get(at..at + len)?;
+            digits.iter().try_fold(0, |n, b| {
+                b.is_ascii_digit().then(|| n * 10 + u32::from(b - b'0'))
+            })
+        };
+        let mark = |at: usize, marks: &[u8]| marks.contains(&value.as_bytes()[at]);
+        let time = match value.len() {
+            10 => (0, 0, 0),
+            16 | 19 | 20 if mark(10, b"T ") && mark(13, b":") => {
+                let seconds = match value.len() {
+                    16 => 0,
+                    _ if mark(16, b":") => part(17, 2)?,
+                    _ => return None,
+                };
+                (part(11, 2)?, part(14, 2)?, seconds)
+            }
+            _ => return None,
+        };
+        if !mark(4, b"-") || !mark(7, b"-") {
+            return None;
+        }
+        let date = NaiveDate::from_ymd_opt(part(0, 4)? as i32, part(5, 2)?, part(8, 2)?)?;
+        let naive = date.and_hms_opt(time.0, time.1, time.2)?;
+        match value.len() {
+            20 if mark(10, b"T") && mark(19, b"Z") => Some(tz.from_utc_datetime(&naive)),
+            20 => None,
+            _ => resolve_local(naive, tz),
+        }
+    }
+
     fn parse_text_in(value: &str, tz: Tz) -> Option<DateTime<Tz>> {
+        parse_plain(value, tz).or_else(|| parse_formats(value, tz))
+    }
+
+    fn parse_formats(value: &str, tz: Tz) -> Option<DateTime<Tz>> {
         if let Ok(date_time) = DateTime::parse_from_rfc3339(value) {
             return Some(date_time.with_timezone(&tz));
         }
@@ -647,6 +683,67 @@ mod helper {
             date.checked_sub_months(Months::new((-months) as u32))
         }
         .unwrap_or(date)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn plain_text_parses_like_every_format() {
+            let dates = [
+                "2025-03-30",
+                "2024-02-29",
+                "2023-02-29",
+                "0000-01-01",
+                "9999-12-31",
+                "2025-13-01",
+                "2025/03/30",
+                "+025-03-30",
+                "2025-1-011",
+                "2025-00-10",
+                "é25-03-30",
+            ];
+            let times = [
+                "",
+                "T00:00:00",
+                "T02:30:00",
+                " 02:30",
+                " 23:59:59",
+                "T23:59",
+                "T23:59:60",
+                "T24:00:00",
+                " 02:30:00Z",
+                "T02:30:00Z",
+                "T02:30:00z",
+                "T02:30Z",
+                "T2:030:00",
+                "T02-30-00",
+                "t02:30:00",
+                "T02:30:00.5",
+                "T02:30:00+02:00",
+                "_02:30:00",
+                "T02:3é",
+                "T02:30:0é",
+            ];
+            for tz in [
+                Tz::UTC,
+                Tz::Europe__Belgrade,
+                Tz::America__New_York,
+                Tz::Asia__Kolkata,
+            ] {
+                for date in dates {
+                    for time in times {
+                        let text = format!("{date}{time}");
+                        assert_eq!(
+                            parse_text_in(&text, tz),
+                            parse_formats(&text, tz),
+                            "{text} {tz}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
 

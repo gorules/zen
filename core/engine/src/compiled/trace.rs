@@ -1,10 +1,14 @@
+use super::wire::{self, Fields, Json};
 use super::*;
 use crate::model::{
     DecisionNode, DecisionNodeKind as Kind, DecisionTableContent, DecisionTableHitPolicy,
     TransformAttributes, TransformExecutionMode,
 };
 use serde::{Serialize, Serializer};
-use serde_json::{json, Value};
+use serde_json::Value;
+use std::rc::Rc;
+use std::sync::OnceLock;
+use zen_types::symbol::Symbol;
 
 /// Values retained at their publication point. Paths and expression ids
 /// remain attached to the original source, including repeated assignments.
@@ -32,9 +36,152 @@ pub(super) struct Observation {
     pub items: Vec<Observation>,
     pub details: Option<Variable>,
 }
+#[derive(Debug)]
+pub(super) struct Model {
+    node: Arc<DecisionNode>,
+    labels: OnceLock<Labels>,
+}
+#[derive(Debug)]
+struct Labels {
+    id: Box<str>,
+    name: Option<Box<str>>,
+    inputs: Option<Box<str>>,
+    rules: Vec<OnceLock<Rule>>,
+}
+#[derive(Debug)]
+struct Rule {
+    id: Box<str>,
+    cells: Box<str>,
+    description: Option<Box<str>>,
+}
+impl From<Arc<DecisionNode>> for Model {
+    fn from(node: Arc<DecisionNode>) -> Self {
+        Self {
+            node,
+            labels: OnceLock::new(),
+        }
+    }
+}
+impl std::ops::Deref for Model {
+    type Target = DecisionNode;
+    fn deref(&self) -> &DecisionNode {
+        &self.node
+    }
+}
+impl Model {
+    fn labels(&self) -> &Labels {
+        self.labels.get_or_init(|| {
+            let fragment = |v: &str| Json::from(v).fragment();
+            let mut inputs = Fields::default();
+            let mut rules = 0;
+            if let Kind::DecisionTableNode { content } = &self.kind {
+                rules = content.rules.len();
+                for input in content.inputs.iter() {
+                    if let Some(field) = input.field.as_deref().filter(|f| !computed(f)) {
+                        inputs.set(&input.id, field)
+                    }
+                }
+            }
+            Labels {
+                id: fragment(&self.id),
+                name: (self.name != self.id).then(|| fragment(&self.name)),
+                inputs: (!inputs.is_empty()).then(|| Json::from(inputs).fragment()),
+                rules: (0..rules).map(|_| OnceLock::new()).collect(),
+            }
+        })
+    }
+    fn rule<'a>(
+        &'a self,
+        table: &'a DecisionTableContent,
+        i: usize,
+        detail: &'a Observation,
+    ) -> Json<'a> {
+        let source = &table.rules[i];
+        let rule = self.labels().rules[i].get_or_init(|| {
+            let mut cells = Fields::default();
+            for f in table.inputs.iter() {
+                if let (Some(field), Some(value)) = (&f.field, source.get(&f.id)) {
+                    if computed(field) {
+                        cells.insert(format!("{field}[{}]", f.id).into(), value.as_ref())
+                    } else {
+                        cells.set(&f.id, value.as_ref())
+                    }
+                }
+            }
+            let text = |key: &str| source.get(key).map(|v| Json::from(v.as_ref()).fragment());
+            Rule {
+                id: text("_id").unwrap_or_else(|| "\"\"".into()),
+                cells: Json::from(cells).literal().fragment(),
+                description: text("_description"),
+            }
+        });
+        let mut wire = Fields::default()
+            .with("id", Json::raw(&rule.id))
+            .with("cells", Json::raw(&rule.cells))
+            .with("index", i);
+        if let Some(description) = &rule.description {
+            wire.set("description", Json::raw(description))
+        }
+        let mut refs = Fields::default();
+        for (field, value) in &detail.references {
+            let read = |f: &crate::model::DecisionTableInputField| {
+                f.field.as_ref() == Some(field) && source.contains_key(&f.id)
+            };
+            if computed(field) && !refs.contains(field) && table.inputs.iter().any(read) {
+                refs.set(field, Json::value(value))
+            }
+        }
+        if !refs.is_empty() {
+            wire.set("references", Json::from(refs).literal())
+        }
+        wire.into()
+    }
+}
+fn computed(field: &str) -> bool {
+    field.starts_with('$') || field.contains('(')
+}
+
+#[derive(Default)]
+struct Previous<'t> {
+    nodes: Vec<&'t NodeEvent>,
+    scanned: usize,
+    known: ahash::HashSet<usize>,
+    published: Vec<(usize, Symbol, Variable)>,
+}
+impl Previous<'_> {
+    fn reference(&mut self, value: &Variable) -> Option<Json<'static>> {
+        for (i, node) in self.nodes.iter().enumerate().skip(self.scanned) {
+            let Variable::Object(o) = &node.output else {
+                continue;
+            };
+            let o = o.borrow();
+            let mut fields: Vec<_> = o.iter().collect();
+            fields.sort_unstable_by_key(|(k, _)| k.as_str());
+            for (k, v) in fields {
+                let address = match v {
+                    Variable::Array(a) => Rc::as_ptr(a) as usize,
+                    Variable::Object(o) => Rc::as_ptr(o) as usize,
+                    _ => continue,
+                };
+                if self.known.insert(address) {
+                    self.published.push((i, k.clone(), v.clone()))
+                }
+            }
+        }
+        self.scanned = self.nodes.len();
+        let (i, key, _) = self.published.iter().find(|(_, _, v)| v == value)?;
+        let key = wire::escape(key);
+        let path = match i {
+            0 => format!("request/{key}"),
+            _ => format!("nodes/{}/output/{key}", self.nodes[*i].model.id),
+        };
+        Some(Fields::default().with("$ref", path).into())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct NodeEvent {
-    pub model: Arc<DecisionNode>,
+    pub model: Arc<Model>,
     pub incoming: Vec<Name>,
     pub slots: (Slot, Slot),
     pub values: std::cell::OnceCell<NodeValues>,
@@ -49,12 +196,12 @@ pub(super) struct NodeValues {
 }
 
 impl NodeEvent {
-    pub(super) fn resolve(&self, data: &Storage, row: usize) {
+    pub(super) fn resolve(&self, data: &Storage, row: usize, detach: bool) {
         self.values.get_or_init(|| {
             if let Some(sub) = &self.detail.sub {
                 sub.resolve(data, row)
             }
-            let input = if matches!(self.model.kind, Kind::InputNode { .. }) {
+            let input = if detach && matches!(self.model.kind, Kind::InputNode { .. }) {
                 data.detached(self.slots.0, row)
             } else {
                 data.at(self.slots.0, row).materialize()
@@ -92,7 +239,7 @@ pub(super) struct Execution {
 
 impl Serialize for Trace {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        self.document(false).serialize(s)
+        self.wire(false).serialize(s)
     }
 }
 impl Trace {
@@ -105,7 +252,7 @@ impl Trace {
     pub(super) fn resolve(&self, data: &Storage, row: usize) {
         for event in &self.events {
             if let Event::Node(n) = event {
-                n.resolve(data, row)
+                n.resolve(data, row, false)
             }
         }
     }
@@ -127,68 +274,68 @@ impl Trace {
             _ => None,
         }
     }
+    fn nodes(&self) -> impl Iterator<Item = &NodeEvent> {
+        self.events.iter().filter_map(|event| match event {
+            Event::Node(n) => Some(n),
+            _ => None,
+        })
+    }
     /// Standalone by default. With documents, read sets may be reconstructed
     /// from the supplied policy sources.
     pub fn document(&self, documents: bool) -> Value {
+        serde_json::to_value(self.wire(documents)).expect("trace document")
+    }
+    fn wire(&self, documents: bool) -> Json<'_> {
+        let mut requires = vec![];
+        let mut doc = Fields::default().with("version", 1usize);
         if self.policy {
-            let mut doc = json!({"version":1,"kind":"policy","engine":crate::ENGINE_VERSION});
-            let mut requires = vec![];
+            doc.set("kind", "policy");
+            doc.set("engine", crate::ENGINE_VERSION);
             if documents {
                 requires.push("documents")
             }
-            let mut body: Vec<_> = self
-                .events
-                .iter()
-                .filter_map(|event| match event {
-                    Event::Execution(e) => Some(e.wire(documents)),
+            let executions = || {
+                self.events.iter().filter_map(|event| match event {
+                    Event::Execution(e) => Some(e),
                     _ => None,
                 })
+            };
+            let many = executions().nth(1).is_some();
+            let reads = many && executions().all(|e| e.reads.is_empty());
+            let operands = many && executions().all(|e| e.operands.is_empty());
+            let absent: Vec<_> = [("reads", reads), ("operands", operands)]
+                .into_iter()
+                .filter_map(|(key, absent)| absent.then_some(key))
                 .collect();
-            let mut absent = vec![];
-            for key in ["reads", "operands"] {
-                let flag = format!("{key}Absent");
-                if body.len() > 1 && body.iter().all(|v| v[&flag] == true) {
-                    absent.push(key);
-                    for v in &mut body {
-                        if let Some(obj) = v.as_object_mut() {
-                            obj.remove(&flag);
-                        }
-                    }
-                }
-            }
             if !absent.is_empty() {
                 requires.push("absent-default");
-                doc["absent"] = json!(absent)
+                doc.set("absent", absent)
             }
-            if !requires.is_empty() {
-                doc["requires"] = json!(requires)
-            }
-            doc["executions"] = Value::Array(body);
-            doc
+            let body: Vec<_> = executions()
+                .map(|e| e.wire(documents, !reads, !operands))
+                .collect();
+            doc.set("executions", body)
         } else {
-            let mut features = false;
-            let mut doc = self.graph(&mut features);
-            doc["version"] = json!(1);
-            doc["kind"] = json!("graph");
-            let mut requirements = vec![];
-            if features {
-                requirements.push("result-rows")
+            let mut rows = false;
+            doc.set("kind", "graph");
+            doc.set("nodes", self.graph(&mut rows, None));
+            if rows {
+                requires.push("result-rows")
             }
             let mut steps = vec![];
             self.write_steps("", &mut steps);
             if !steps.is_empty() {
-                requirements.push("steps");
-                doc["steps"] = Value::Array(steps)
+                requires.push("steps");
+                doc.set("steps", steps)
             }
-            if !requirements.is_empty() {
-                doc["requires"] = json!(requirements)
-            }
-            doc
         }
+        if !requires.is_empty() {
+            doc.set("requires", requires)
+        }
+        doc.into()
     }
-    fn write_steps(&self, scope: &str, dst: &mut Vec<Value>) {
-        for event in &self.events {
-            let Event::Node(n) = event else { continue };
+    fn write_steps<'t>(&'t self, scope: &str, dst: &mut Vec<Json<'t>>) {
+        for n in self.nodes() {
             let detail = &n.detail;
             if let Some(sub) = &detail.sub {
                 sub.write_steps(&format!("{scope}/{}", n.model.id), dst)
@@ -201,38 +348,32 @@ impl Trace {
             if detail.steps.is_empty() && detail.items.iter().all(|it| it.steps.is_empty()) {
                 continue;
             }
-            let mut v = json!({"node":n.model.id});
+            let mut v = Fields::default().with("node", Json::raw(&n.model.labels().id));
             if !scope.is_empty() {
-                v["in"] = json!(scope)
+                v.set("in", scope.to_owned())
             }
-            let encode = |steps: &[lane::ExpressionStep]| {
-                Value::Array(
-                    steps
-                        .iter()
-                        .map(|s| {
-                            let mut row = json!({"expr":s.expression});
-                            let repeated = s.repeated || s.values.len() != 1;
-                            let values = if repeated {
-                                json!(s.values)
-                            } else {
-                                json!(s.values[0])
-                            };
-                            row[if repeated { "values" } else { "value" }] = Wire::encoded(values);
-                            row
-                        })
-                        .collect(),
-                )
+            let encode = |steps: &'t [lane::ExpressionStep]| -> Json<'t> {
+                let rows = steps.iter().map(|s| {
+                    let row = Fields::default().with("expr", s.expression.as_ref());
+                    if s.repeated || s.values.len() != 1 {
+                        let values = s.values.iter().map(Json::encoded).collect();
+                        row.with("values", Json::column(values))
+                    } else {
+                        row.with("value", Json::encoded(&s.values[0]))
+                    }
+                });
+                rows.collect::<Vec<_>>().into()
             };
+            let mut keys = Fields::default();
             for (key, steps) in &detail.steps {
-                v["keys"][key.as_ref()] = encode(steps)
+                keys.set(key, encode(steps))
             }
-            let mut keys = vec![];
+            let mut columns = Fields::default();
+            let mut items = Fields::default();
             for (key, _) in detail.items.iter().flat_map(|it| &it.steps) {
-                if !keys.contains(&key) {
-                    keys.push(key)
+                if columns.contains(key) || items.contains(key) {
+                    continue;
                 }
-            }
-            for key in keys {
                 let values: Vec<_> = detail
                     .items
                     .iter()
@@ -253,392 +394,199 @@ impl Trace {
                             })
                     })
                 {
-                    v["columns"][key.as_ref()]=Value::Array(first.iter().enumerate().map(|(j,s)|json!({"expr":s.expression,"values":Wire::column(values.iter().map(|row|json!(row[j].values[0])).collect())})).collect())
+                    let steps = first.iter().enumerate().map(|(j, s)| {
+                        let values = values.iter().map(|row| Json::value(&row[j].values[0]));
+                        Fields::default()
+                            .with("expr", s.expression.as_ref())
+                            .with("values", Json::column(values.collect()))
+                    });
+                    columns.set(key, steps.collect::<Vec<_>>())
                 } else {
-                    v["perItem"][key.as_ref()] =
-                        Wire::column(values.into_iter().map(encode).collect())
+                    items.set(key, Json::column(values.into_iter().map(encode).collect()))
                 }
             }
-            dst.push(v)
+            for (name, fields) in [("keys", keys), ("columns", columns), ("perItem", items)] {
+                if !fields.is_empty() {
+                    v.set(name, fields)
+                }
+            }
+            dst.push(v.into())
         }
     }
-    fn graph(&self, features: &mut bool) -> Value {
-        let mut nodes = Vec::new();
-        let mut prior: Vec<&NodeEvent> = Vec::new();
-        for event in &self.events {
-            if let Event::Node(e) = event {
-                nodes.push(e.wire(&prior, features));
-                prior.push(e)
-            }
+    fn nested(&self) -> bool {
+        self.nodes().any(|n| n.detail.sub.is_some())
+    }
+    fn graph<'t>(&'t self, rows: &mut bool, mut times: Option<&mut Vec<Json<'t>>>) -> Json<'t> {
+        let mut previous = Previous::default();
+        let mut nodes = Vec::with_capacity(self.events.len());
+        for node in self.nodes() {
+            nodes.push(node.wire(&mut previous, rows, times.as_deref_mut()));
+            previous.nodes.push(node)
         }
-        let mut doc = json!({});
-        doc["nodes"] = Value::Array(nodes);
-        doc
+        nodes.into()
+    }
+    fn call<'t>(&'t self, rows: &mut bool, times: Option<&mut Vec<Json<'t>>>) -> Fields<'t> {
+        let factored = times.is_some();
+        let path = Fields::default().with("nodes", self.graph(rows, times));
+        if factored {
+            Fields::default().with("path", path)
+        } else {
+            path
+        }
+    }
+    fn calls<'t>(subs: &[&'t Self], rows: &mut bool) -> Json<'t> {
+        if let [sub] = subs {
+            return vec![sub.call(rows, None)].into();
+        }
+        if subs.is_empty() {
+            return Vec::<Json>::new().into();
+        }
+        let nested = subs.iter().any(|sub| sub.nested());
+        let mut paths = Vec::new();
+        let mut indices = Vec::new();
+        let mut timings = Vec::new();
+        for sub in subs {
+            let mut times = vec![];
+            let nodes = sub.graph(rows, Some(&mut times));
+            let path = Fields::default().with("nodes", nodes).into();
+            let index = paths.iter().position(|p| *p == path).unwrap_or_else(|| {
+                paths.push(path);
+                paths.len() - 1
+            });
+            indices.push(index);
+            timings.push(times);
+        }
+        let mut out = Fields::default().with("timings", timings);
+        if paths.len() == 1 {
+            if nested {
+                out.set("path", paths.pop().expect("one path"))
+            } else {
+                out.set("paths", paths)
+            }
+            out.set("iterations", indices.len())
+        } else if nested && paths.len() == indices.len() {
+            out.set("iterationPaths", paths)
+        } else {
+            out.set("paths", Json::column(paths));
+            let indices = indices.into_iter().map(Json::from).collect();
+            out.set("iterationPaths", Json::column(indices))
+        }
+        out.into()
     }
 }
 
-struct Wire;
-impl Wire {
-    fn path(name: &str) -> String {
-        format!(
-            "/{}",
-            name.replace('~', "~0").replace('/', "~1").replace('.', "/")
-        )
-    }
-    fn literal(v: Value) -> Value {
-        if v.as_object()
-            .is_some_and(|m| m.keys().any(|k| k.starts_with('$')))
-        {
-            let mut wrapper = json!({});
-            wrapper["$literal"] = v;
-            wrapper
-        } else {
-            v
-        }
-    }
-    fn encoded(v: Value) -> Value {
-        match v {
-            Value::Array(items) => Self::column(items.into_iter().map(Self::encoded).collect()),
-            Value::Object(mut obj) => {
-                for v in obj.values_mut() {
-                    if v.is_array() || v.is_object() {
-                        *v = Self::encoded(v.take());
-                    }
-                }
-                Self::literal(Value::Object(obj))
+impl NodeEvent {
+    fn results<'t>(&'t self, detail: &'t Observation) -> Result<Fields<'t>, Vec<Json<'t>>> {
+        let mut results = Fields::default();
+        for (key, value) in &detail.writes {
+            if results.contains(key) {
+                let Kind::ExpressionNode { content } = &self.model.kind else {
+                    unreachable!()
+                };
+                return Err(content
+                    .expressions
+                    .iter()
+                    .filter(|x| !x.key.is_empty() && !x.value.is_empty())
+                    .zip(&detail.writes)
+                    .map(|(x, (key, value))| {
+                        Fields::default()
+                            .with("id", x.id.as_ref())
+                            .with("key", key.as_ref())
+                            .with("value", Json::value(value).literal())
+                            .into()
+                    })
+                    .collect());
             }
-            v => v,
-        }
-    }
-    fn diff(path: &str, from: &Value, to: &Value, delta: &mut Value) {
-        if from == to {
-            return;
-        }
-        let next = |k: &str| format!("{path}/{}", k.replace('~', "~0").replace('/', "~1"));
-        match (from, to) {
-            (Value::Object(a), Value::Object(b)) => {
-                for k in a.keys().filter(|k| !b.contains_key(*k)) {
-                    if !delta["$delete"].is_array() {
-                        delta["$delete"] = json!([])
-                    }
-                    delta["$delete"]
-                        .as_array_mut()
-                        .expect("delete list")
-                        .push(json!(next(k)));
-                }
-                for (k, v) in b {
-                    if let Some(old) = a.get(k) {
-                        Self::diff(&next(k), old, v, delta)
-                    } else {
-                        if v.as_object().is_some_and(|o| o.len() == 1) {
-                            Self::diff(&next(k), &json!({}), v, delta)
-                        } else {
-                            delta["$set"][next(k)] = Self::encoded(v.clone())
+            if let Variable::Array(items) = value {
+                if let [a, b] = items.borrow().as_slice() {
+                    if a.is_object() && a == b {
+                        let item = Json::value(a);
+                        if item.size() > 24 {
+                            let repeat = Fields::default().with("$ref", "self/0");
+                            results.set(key, vec![item, repeat.into()]);
+                            continue;
                         }
                     }
                 }
             }
-            (Value::Array(a), Value::Array(b)) if a.len() == b.len() => {
-                for (i, (a, b)) in a.iter().zip(b).enumerate() {
-                    Self::diff(&next(&i.to_string()), a, b, delta)
-                }
-            }
-            _ => delta["$set"][path] = Self::encoded(to.clone()),
+            results.set(key, Json::encoded(value))
         }
+        Ok(results)
     }
-    fn output(input: &Variable, output: &Variable) -> Value {
-        let to = json!(output);
-        if !input.is_object() || !output.is_object() {
-            return Self::encoded(to);
-        }
-        let mut delta = json!({});
-        Self::diff("", &json!(input), &to, &mut delta);
-        let whole = Self::encoded(to);
-        if delta != json!({}) && delta.to_string().len() < whole.to_string().len() {
-            delta
-        } else {
-            whole
-        }
-    }
-    // Factor execution times out of repeated call paths. Walk only call
-    // metadata, never arbitrary user objects with keys named "perf".
-    fn path_times(doc: &mut Value, times: &mut Vec<Value>) {
-        let Some(nodes) = doc["nodes"].as_array_mut() else {
-            return;
-        };
-        for node in nodes {
-            let Some(fields) = node.as_object_mut() else {
-                continue;
-            };
-            if let Some(perf) = fields.remove("perf") {
-                times.push(perf)
-            }
-            if let Some(sub) = fields.get_mut("sub") {
-                if let Some(t) = sub.as_object_mut().and_then(|m| m.remove("timings")) {
-                    if let Some(row) = t[0].as_array() {
-                        times.extend(row.iter().cloned())
-                    }
-                } else {
-                    Self::path_times(sub, times);
-                    *sub = json!({"path":sub.take()});
-                }
-            }
-        }
-    }
-    fn calls(mut docs: Vec<Value>) -> Value {
-        if docs.len() < 2 {
-            return Value::Array(docs);
-        }
-        let mut paths = Vec::new();
-        let mut indices = Vec::new();
-        let mut timings = Vec::new();
-        let mut nested = false;
-        for doc in &mut docs {
-            let mut row = vec![];
-            Self::path_times(doc, &mut row);
-            nested |= doc["nodes"]
-                .as_array()
-                .is_some_and(|ns| ns.iter().any(|n| n.get("sub").is_some()));
-            let index = paths.iter().position(|p| p == doc).unwrap_or_else(|| {
-                paths.push(doc.take());
-                paths.len() - 1
-            });
-            indices.push(json!(index));
-            timings.push(Value::Array(row));
-        }
-        let mut out = json!({});
-        out["timings"] = Value::Array(timings);
-        if paths.len() == 1 {
-            if nested {
-                out["path"] = paths.pop().expect("one path")
-            } else {
-                out["paths"] = Value::Array(paths)
-            }
-            out["iterations"] = json!(indices.len())
-        } else if nested && paths.len() == indices.len() {
-            out["iterationPaths"] = Value::Array(paths)
-        } else {
-            out["paths"] = Self::column(paths);
-            out["iterationPaths"] = Self::column(indices)
-        }
-        out
-    }
-    fn sequence(values: &[Value]) -> Option<(usize, Value)> {
-        let (a, b) = (values[0].as_object()?, values[1].as_object()?);
-        if a.len() != b.len() {
+    fn input<'t>(&'t self, previous: &Previous<'t>) -> Option<Json<'t>> {
+        let nodes = &previous.nodes;
+        let last = nodes.last()?;
+        let consecutive = self.incoming.len() > 1
+            && self
+                .incoming
+                .iter()
+                .zip(nodes.iter().rev())
+                .all(|(id, e)| *id == e.model.id);
+        let rerouted = matches!(last.model.kind, Kind::SwitchNode { .. })
+            && last
+                .incoming
+                .first()
+                .is_some_and(|id| nodes.iter().rev().nth(1).is_some_and(|p| *id != p.model.id));
+        if !rerouted && (consecutive || last.output == self.input) {
             return None;
         }
-        let mut delta = json!({});
-        for (key, start) in a {
-            let next = b.get(key)?;
-            if start != next {
-                delta[key] = json!(next.as_i64()?.checked_sub(start.as_i64()?)?)
-            }
-        }
-        let len = values
+        let merged = self
+            .incoming
             .iter()
-            .enumerate()
-            .take_while(|(i, value)| {
-                value.as_object().is_some_and(|v| {
-                    v.len() == a.len()
-                        && a.iter().all(|(key, start)| {
-                            let Some(cur) = v.get(key) else { return false };
-                            match delta.get(key).and_then(Value::as_i64) {
-                                None => cur == start,
-                                Some(step) => cur.as_i64().is_some_and(|n| {
-                                    i128::from(n)
-                                        == i128::from(start.as_i64().expect("integer series"))
-                                            + *i as i128 * i128::from(step)
-                                }),
-                            }
-                        })
-                })
-            })
-            .count();
-        (len > 2).then_some((len, delta))
+            .filter_map(|id| nodes.iter().find(|e| e.model.id == *id))
+            .map(|node| node.output.clone())
+            .reduce(|mut value, next| value.merge_clone(&next));
+        let literal = Json::encoded(&self.input);
+        if merged.as_ref() == Some(&self.input) {
+            let ids: Vec<_> = self.incoming.iter().map(|id| id.as_ref()).collect();
+            let merge = Json::from(Fields::default().with("$merge", ids));
+            if merge.size() <= literal.size() + 2 {
+                return Some(merge);
+            }
+        }
+        Some(literal)
     }
-    fn column(values: Vec<Value>) -> Value {
-        if values.len() < 3 {
-            return Value::Array(values);
+    fn scope(&self, attrs: &TransformAttributes) -> Option<(&'static str, String)> {
+        let field = attrs.input_field.as_ref()?;
+        let items = &self.detail.items;
+        if !matches!(attrs.execution_mode, TransformExecutionMode::Loop) {
+            return Some(("scope", wire::path(field)));
         }
-        let mut runs: Vec<Value> = vec![];
-        let mut unique: Vec<&Value> = Vec::new();
-        let mut at = vec![];
-        let mut i = 0;
-        while i < values.len() {
-            let n = values[i..].iter().take_while(|v| **v == values[i]).count();
-            if n == 1 && values[i].is_object() && i + 2 < values.len() {
-                if let Some((count, step)) = Self::sequence(&values[i..]) {
-                    runs.push(Value::Array(vec![values[i].clone(), json!(count), step]));
-                    i += count;
-                    continue;
-                }
-            }
-            if n > 1 {
-                runs.push(Value::Array(vec![values[i].clone(), json!(n)]));
-                i += n;
-                continue;
-            }
-            if let (Some(x), Some(y)) = (
-                values[i].as_i64(),
-                values.get(i + 1).and_then(Value::as_i64),
-            ) {
-                if let Some(delta) = y.checked_sub(x) {
-                    let len = values[i..]
-                        .iter()
-                        .enumerate()
-                        .take_while(|(j, v)| {
-                            v.as_i64().is_some_and(|k| {
-                                i128::from(k) == i128::from(x) + *j as i128 * i128::from(delta)
-                            })
-                        })
-                        .count();
-                    if len > 2 {
-                        runs.push(json!([x, len, delta]));
-                        i += len;
-                        continue;
-                    }
-                }
-            }
-            runs.push(Value::Array(vec![values[i].clone()]));
-            i += 1;
+        if self.error.is_some() && !items.is_empty()
+            || matches!(self.model.kind, Kind::DecisionTableNode { .. }) && items.len() == 1
+        {
+            let item = items.len() - 1;
+            return Some(("scope", format!("{}/{item}", wire::path(field))));
         }
-        for v in &values {
-            let idx = unique.iter().position(|p| *p == v).unwrap_or_else(|| {
-                unique.push(v);
-                unique.len() - 1
-            });
-            at.push(idx);
-            if unique.len() > 128 {
-                break;
-            }
-        }
-        let pick = (at.len() == values.len()
-            && unique.len() < values.len()
-            && (unique.len() < 10 || !values[0].is_number()))
-        .then(|| {
-            let mut pick = json!({"at":at});
-            pick["$pick"] = Value::Array(unique.into_iter().cloned().collect());
-            pick
-        });
-        let runs = (runs.len() < values.len()).then(|| {
-            let mut candidate = json!({});
-            candidate["$runs"] = Value::Array(runs);
-            candidate
-        });
-        if runs.is_none() && pick.is_none() {
-            return Value::Array(values);
-        }
-        let mut best = Value::Array(values);
-        let mut size = best.to_string().len();
-        for alternative in runs.into_iter().chain(pick) {
-            let bytes = alternative.to_string().len();
-            if bytes + 4 < size {
-                size = bytes;
-                best = alternative
-            }
-        }
-        best
+        self.input
+            .dot(field)
+            .is_some()
+            .then(|| ("items", wire::path(field)))
     }
-}
-impl NodeEvent {
-    fn results(&self, detail: &Observation, features: &mut bool) -> Value {
-        let Kind::ExpressionNode { content } = &self.model.kind else {
-            return Value::Null;
-        };
-        let mut result = json!({});
-        for (key, value) in &detail.writes {
-            if result.get(key.as_ref()).is_some() {
-                *features = true;
-                return Value::Array(content.expressions.iter().filter(|x|!x.key.is_empty()&&!x.value.is_empty()).zip(&detail.writes).map(|(x,(k,v))|json!({"id":x.id,"key":k,"value":Wire::literal(json!(v))})).collect());
-            }
-            let data = json!(value);
-            result[key.as_ref()] = if let Some(items) = data.as_array().filter(|items| {
-                items.len() == 2
-                    && items[0] == items[1]
-                    && items[0].is_object()
-                    && items[0].to_string().len() > 24
-            }) {
-                json!([items[0],{"$ref":"self/0"}])
-            } else {
-                Wire::encoded(data)
-            }
+    fn wire<'t>(
+        &'t self,
+        previous: &mut Previous<'t>,
+        rows: &mut bool,
+        mut times: Option<&mut Vec<Json<'t>>>,
+    ) -> Json<'t> {
+        let labels = self.model.labels();
+        let mut v = Fields::default().with("id", Json::raw(&labels.id));
+        match times.as_deref_mut() {
+            Some(times) => times.push(self.perf.into()),
+            None => v.set("perf", self.perf),
         }
-        result
-    }
-    fn rule(table: &DecisionTableContent, i: usize, detail: &Observation) -> Value {
-        let source = &table.rules[i];
-        let mut cells = json!({});
-        let mut refs = json!({});
-        for f in table.inputs.iter() {
-            if let (Some(field), Some(value)) = (&f.field, source.get(&f.id)) {
-                if field.starts_with('$') || field.contains('(') {
-                    cells[format!("{field}[{}]", f.id)] = json!(value);
-                    if let Some((_, v)) = detail.references.iter().find(|(k, _)| k == field) {
-                        refs[field.as_ref()] = json!(v)
-                    }
-                } else {
-                    cells[f.id.as_ref()] = json!(value)
-                }
-            }
+        if let Some(name) = &labels.name {
+            v.set("name", Json::raw(name))
         }
-        let mut rule = json!({"id":source.get("_id").cloned().unwrap_or_default(),"cells":Wire::literal(cells),"index":i});
-        if let Some(description) = source.get("_description") {
-            rule["description"] = json!(description)
+        if let Some(input) = self.input(previous) {
+            v.set("input", input)
         }
-        if refs != json!({}) {
-            rule["references"] = Wire::literal(refs)
-        }
-        rule
-    }
-    fn wire(&self, previous: &[&Self], features: &mut bool) -> Value {
-        let mut v = json!({"id":self.model.id,"perf":self.perf});
-        if self.model.name != self.model.id {
-            v["name"] = json!(self.model.name)
+        if let Some(e) = &self.error {
+            v.set("failed", true);
+            v.set("error", e.as_str())
         }
         let detail = &self.detail;
         let kind = &self.model.kind;
-        if let Some(last) = previous.last() {
-            let consecutive = self.incoming.len() > 1
-                && self
-                    .incoming
-                    .iter()
-                    .zip(previous.iter().rev())
-                    .all(|(id, e)| *id == e.model.id);
-            if (!consecutive && last.output != self.input)
-                || (matches!(last.model.kind, Kind::SwitchNode { .. })
-                    && last.incoming.first().is_some_and(|id| {
-                        previous
-                            .iter()
-                            .rev()
-                            .nth(1)
-                            .is_some_and(|p| *id != p.model.id)
-                    }))
-            {
-                let literal = Wire::encoded(json!(self.input));
-                let merge = json!({"$merge":self.incoming});
-                let mut resolved = None;
-                for id in &self.incoming {
-                    if let Some(node) = previous.iter().find(|e| e.model.id == *id) {
-                        resolved = Some(match resolved {
-                            Some(mut value) => Variable::merge_clone(&mut value, &node.output),
-                            None => node.output.clone(),
-                        });
-                    }
-                }
-                v["input"] = if resolved.as_ref() == Some(&self.input)
-                    && merge.to_string().len() <= literal.to_string().len() + 2
-                {
-                    merge
-                } else {
-                    literal
-                };
-            }
-        }
-        if let Some(e) = &self.error {
-            v["failed"] = json!(true);
-            v["error"] = json!(e)
-        }
         // Expression results have their own wire representation. Avoid
         // building (and immediately discarding) an entire record diff.
         let results = matches!(kind,Kind::ExpressionNode{content} if content.transform_attributes.execution_mode!=TransformExecutionMode::Loop || !detail.items.is_empty());
@@ -647,74 +595,46 @@ impl NodeEvent {
             && !matches!(kind, Kind::OutputNode { .. })
             && self.output != self.input
         {
-            v["output"] = Wire::output(&self.input, &self.output)
+            v.set("output", Json::output(&self.input, &self.output))
         }
-        let scope = |v: &mut Value, attrs: &TransformAttributes| {
-            if let Some(field) = &attrs.input_field {
-                if matches!(attrs.execution_mode, TransformExecutionMode::Loop) {
-                    if self.error.is_some() && !detail.items.is_empty()
-                        || matches!(kind, Kind::DecisionTableNode { .. }) && detail.items.len() == 1
-                    {
-                        v["scope"] =
-                            json!(format!("{}/{}", Wire::path(field), detail.items.len() - 1))
-                    } else if self.input.dot(field).is_some() {
-                        v["items"] = json!(Wire::path(field))
-                    }
-                } else {
-                    v["scope"] = json!(Wire::path(field))
-                }
-            }
-        };
         match kind {
-            Kind::InputNode { .. } if self.error.is_none() => {
-                v["type"] = json!("input");
-            }
-            Kind::OutputNode { .. } if self.error.is_none() => v["type"] = json!("output"),
+            Kind::InputNode { .. } if self.error.is_none() => v.set("type", "input"),
+            Kind::OutputNode { .. } if self.error.is_none() => v.set("type", "output"),
             Kind::SwitchNode { content } => {
-                v["type"] = json!("switch");
-                v["branches"] = json!(detail
-                    .hits
-                    .iter()
-                    .map(|&i| &content.statements[i].id)
-                    .collect::<Vec<_>>());
+                let hits = detail.hits.iter();
+                let branches: Vec<_> = hits.map(|&i| content.statements[i].id.as_ref()).collect();
+                v.set("type", "switch");
+                v.set("branches", branches)
             }
             Kind::FunctionNode { .. } => {
-                v["type"] = json!("function");
+                v.set("type", "function");
                 if let Some(log) = detail
                     .details
                     .as_ref()
                     .and_then(|d| d.dot("log"))
                     .filter(|l| l.as_array().is_some_and(|a| !a.borrow().is_empty()))
                 {
-                    v["log"] = json!(log)
+                    v.set("log", Json::value(&log))
                 }
             }
             Kind::DecisionNode { content } => {
-                scope(&mut v, &content.transform_attributes);
+                if let Some((key, path)) = self.scope(&content.transform_attributes) {
+                    v.set(key, path)
+                }
                 if let Some(sub) = &detail.sub {
-                    v["type"] = json!("decision");
-                    let mut graph = sub.graph(features);
-                    if graph["nodes"]
-                        .as_array()
-                        .is_some_and(|nodes| nodes.iter().any(|n| n.get("sub").is_some()))
-                    {
+                    v.set("type", "decision");
+                    let call = if times.is_none() && sub.nested() {
                         let mut times = Vec::new();
-                        Wire::path_times(&mut graph, &mut times);
-                        v["sub"] = json!({});
-                        v["sub"]["path"] = graph;
-                        v["sub"]["timings"] = Value::Array(vec![Value::Array(times)]);
+                        let call = sub.call(rows, Some(&mut times));
+                        call.with("timings", vec![times])
                     } else {
-                        v["sub"] = graph
-                    }
+                        sub.call(rows, times)
+                    };
+                    v.set("sub", call)
                 } else if !detail.items.is_empty() {
-                    v["type"] = json!("decision");
-                    v["loop"] = Wire::calls(
-                        detail
-                            .items
-                            .iter()
-                            .filter_map(|o| o.sub.as_ref().map(|t| t.graph(features)))
-                            .collect(),
-                    );
+                    v.set("type", "decision");
+                    let subs: Vec<_> = detail.items.iter().filter_map(|o| o.sub.as_ref()).collect();
+                    v.set("loop", Trace::calls(&subs, rows))
                 }
             }
             Kind::ExpressionNode { content } => {
@@ -722,65 +642,63 @@ impl NodeEvent {
                 let each = attrs.execution_mode == TransformExecutionMode::Loop;
                 if each && detail.items.is_empty() {
                     if self.error.is_none() {
-                        v["loop"] = json!([])
+                        v.set("loop", Vec::<Json>::new())
                     }
-                    return v;
+                    return v.into();
                 }
-                v["type"] = json!("expression");
+                v.set("type", "expression");
                 if let Some(path) = &attrs.output_path {
-                    v["resultsAt"] = json!(Wire::path(path))
+                    v.set("resultsAt", wire::path(path))
                 }
                 if each {
-                    let results: Vec<_> = detail
-                        .items
-                        .iter()
-                        .map(|item| self.results(item, features))
-                        .collect();
-                    if results.len() > 1 && results.iter().all(Value::is_object) {
-                        let mut columns = json!({});
-                        for expr in content.expressions.iter() {
-                            let k = expr.key.as_ref();
-                            if results[0].get(k).is_some() {
-                                columns[k] =
-                                    Wire::column(results.iter().map(|r| r[k].clone()).collect());
+                    let mut objects = Vec::new();
+                    let mut lists = Vec::new();
+                    for item in &detail.items {
+                        match self.results(item) {
+                            Ok(fields) => objects.push(fields),
+                            Err(list) => {
+                                *rows = true;
+                                lists.push((objects.len() + lists.len(), list))
                             }
                         }
-                        v["resultColumns"] = columns
+                    }
+                    if objects.len() > 1 && lists.is_empty() {
+                        let mut columns = Fields::default();
+                        for expr in content.expressions.iter() {
+                            if objects[0].contains(&expr.key) {
+                                let values = objects.iter_mut();
+                                let values = values
+                                    .map(|r| r.take(&expr.key).unwrap_or_else(Json::null))
+                                    .collect();
+                                columns.set(&expr.key, Json::column(values))
+                            }
+                        }
+                        v.set("resultColumns", columns)
                     } else {
-                        v["results"] = Value::Array(results)
+                        let mut results: Vec<Json> = objects.into_iter().map(Json::from).collect();
+                        for (i, list) in lists {
+                            results.insert(i, list.into())
+                        }
+                        v.set("results", results)
                     }
                 } else {
-                    let mut results = self.results(detail, features);
-                    if let Some(fields) = results.as_object_mut() {
-                        for (k, value) in &detail.writes {
-                            if !value.is_array() && !value.is_object() {
-                                continue;
-                            }
-                            let Some(encoded) = fields.get_mut(k.as_ref()) else {
-                                continue;
-                            };
-                            for (i, prior) in previous.iter().enumerate() {
-                                let Some(obj) = prior.output.as_object() else {
+                    match self.results(detail) {
+                        Ok(mut fields) => {
+                            for (key, value) in &detail.writes {
+                                if !value.is_array() && !value.is_object() {
                                     continue;
-                                };
-                                if let Some((key, _)) =
-                                    obj.borrow().iter().find(|(_, v)| *v == value)
-                                {
-                                    let base = if i == 0 {
-                                        "request".to_owned()
-                                    } else {
-                                        format!("nodes/{}/output", prior.model.id)
-                                    };
-                                    let reference = json!({"$ref":format!("{base}/{}",key.as_str().replace('~',"~0").replace('/',"~1"))});
-                                    if reference.to_string().len() < encoded.to_string().len() {
-                                        *encoded = reference
-                                    }
-                                    break;
-                                };
+                                }
+                                if let Some(reference) = previous.reference(value) {
+                                    fields.shorten(key, reference)
+                                }
                             }
+                            v.set("results", fields)
+                        }
+                        Err(list) => {
+                            *rows = true;
+                            v.set("results", list)
                         }
                     }
-                    v["results"] = results
                 }
                 if self.error.is_some() && !each {
                     if let Some(failed) = content
@@ -790,13 +708,15 @@ impl NodeEvent {
                         .nth(detail.writes.len())
                     {
                         if detail.detailed || !detail.writes.is_empty() {
-                            v["failedKey"] = json!(failed.key)
+                            v.set("failedKey", failed.key.as_ref())
                         }
                     }
                 }
                 if attrs.pass_through && self.error.is_none() {
                     let from = if each {
-                        scope(&mut v, attrs);
+                        if let Some((key, path)) = self.scope(attrs) {
+                            v.set(key, path)
+                        }
                         if self
                             .input
                             .as_object()
@@ -812,30 +732,32 @@ impl NodeEvent {
                     } else {
                         "input+results"
                     };
-                    let marker = json!({"$from":from});
+                    let marker = Json::from(Fields::default().with("$from", from));
                     // Each object member occupies at least five JSON bytes,
                     // even with an empty key and a one-digit value.
-                    let marker_size = marker.to_string().len();
                     if self
                         .output
                         .as_object()
-                        .is_some_and(|obj| obj.borrow().len() * 5 + 1 > marker_size)
+                        .is_some_and(|obj| obj.borrow().len() * 5 + 1 > marker.size())
                     {
-                        v["output"] = marker;
-                        return v;
+                        v.set("output", marker);
+                        return v.into();
                     }
-                    let raw = Wire::encoded(json!(self.output));
-                    v["output"] = if marker_size < raw.to_string().len() {
-                        marker
-                    } else if !each && attrs.output_path.is_none() {
-                        let patch = Variable::empty_object();
-                        for (key, value) in &detail.writes {
-                            patch.dot_insert(key, value.clone());
-                        }
-                        Wire::output(&patch, &self.output)
-                    } else {
-                        raw
-                    };
+                    let raw = Json::encoded(&self.output);
+                    v.set(
+                        "output",
+                        if marker.size() < raw.size() {
+                            marker
+                        } else if !each && attrs.output_path.is_none() {
+                            let patch = Variable::empty_object();
+                            for (key, value) in &detail.writes {
+                                patch.dot_insert(key, value.clone());
+                            }
+                            Json::output(&patch, &self.output)
+                        } else {
+                            raw
+                        },
+                    )
                 }
             }
             Kind::DecisionTableNode { content } => {
@@ -844,58 +766,48 @@ impl NodeEvent {
                 let multiple = content.hit_policy == DecisionTableHitPolicy::Collect
                     || content.outputs.iter().any(|o| o.write_path().1);
                 if each && detail.items.is_empty() {
-                    v["loop"] = json!([]);
-                    return v;
+                    v.set("loop", Vec::<Json>::new());
+                    return v.into();
                 }
                 if !multiple && !each && detail.hits.is_empty() {
-                    return v;
+                    return v.into();
                 }
-                v["type"] = json!("table");
+                v.set("type", "table");
                 if !each || attrs.pass_through || detail.items.iter().any(|o| o.hits.len() != 1) {
-                    scope(&mut v, attrs);
-                }
-                for input in content.inputs.iter() {
-                    if let Some(field) = input
-                        .field
-                        .as_ref()
-                        .filter(|f| !f.starts_with('$') && !f.contains('('))
-                    {
-                        v["inputs"][input.id.as_ref()] = json!(field)
+                    if let Some((key, path)) = self.scope(attrs) {
+                        v.set(key, path)
                     }
                 }
-                let rules = |o: &Observation| {
-                    o.hits
-                        .iter()
-                        .map(|&i| Self::rule(content, i, o))
-                        .collect::<Vec<_>>()
+                if let Some(inputs) = &labels.inputs {
+                    v.set("inputs", Json::raw(inputs))
+                }
+                let rules = |o: &'t Observation| -> Vec<Json<'t>> {
+                    let hits = o.hits.iter();
+                    hits.map(|&i| self.model.rule(content, i, o)).collect()
                 };
                 if each {
                     if !multiple && detail.items.iter().all(|o| o.hits.len() == 1) {
-                        v["rules"] = Wire::column(detail.items.iter().flat_map(rules).collect())
+                        let rules = detail.items.iter().flat_map(rules).collect();
+                        v.set("rules", Json::column(rules))
                     } else {
-                        v["rulesPerItem"] = Wire::column(
-                            detail
-                                .items
-                                .iter()
-                                .map(|o| Value::Array(rules(o)))
-                                .collect(),
-                        )
+                        let rules = detail.items.iter().map(|o| rules(o).into()).collect();
+                        v.set("rulesPerItem", Json::column(rules))
                     }
                 } else if multiple {
-                    v["rules"] = Value::Array(rules(detail))
+                    v.set("rules", rules(detail))
                 } else {
-                    v["rule"] = Self::rule(content, detail.hits[0], detail)
+                    v.set("rule", self.model.rule(content, detail.hits[0], detail))
                 }
             }
             _ => {
                 if let Some(d) = &detail.details {
                     if !matches!(d, Variable::Null) {
-                        v["details"] = Wire::literal(json!(d))
+                        v.set("details", Json::value(d).literal())
                     }
                 }
             }
         }
-        v
+        v.into()
     }
 }
 
@@ -951,7 +863,7 @@ impl Execution {
     }
     pub(super) fn members(m: &Member, single: bool, mut records: Vec<Self>) -> Self {
         let mut first = records.remove(0);
-        let mut path = Wire::path(&m.path);
+        let mut path = wire::path(&m.path);
         if !single && records.is_empty() {
             path.push_str("/0")
         }
@@ -959,154 +871,149 @@ impl Execution {
         first.others = records;
         first
     }
-    fn wire(&self, documents: bool) -> Value {
-        let mut v = json!({"block":self.id,"kind":self.kind});
+    fn wire(&self, documents: bool, reads: bool, operands: bool) -> Json<'_> {
+        let mut v = Fields::default()
+            .with("block", self.id.as_ref())
+            .with("kind", self.kind);
         if let Some(policy) = &self.policy {
-            v["policy"] = json!(policy)
+            v.set("policy", policy.as_ref())
         }
         if let Some((member, many)) = &self.member {
-            v[if *many { "members" } else { "member" }] = json!(member)
+            v.set(if *many { "members" } else { "member" }, member.as_ref())
         }
         let items: Vec<_> = std::iter::once(self).chain(&self.others).collect();
-        let column = |f: &dyn Fn(&Self) -> Value| {
-            if items.len() == 1 {
-                f(self)
+        let many = items.len() > 1;
+        let column = |f: &dyn Fn(&'_ Self) -> Json<'static>| {
+            let mut values: Vec<_> = items.iter().map(|e| f(e)).collect();
+            let present = values.iter().any(|v| !v.is_null());
+            let column = if many {
+                Json::column(values)
             } else {
-                Wire::column(items.iter().map(|e| f(e)).collect())
-            }
+                values.remove(0)
+            };
+            (column, present)
         };
+        let paths = |names: &mut dyn Iterator<Item = &Name>| {
+            names.map(|k| wire::path(k)).collect::<Vec<_>>()
+        };
+        let conditions = |e: &Self| e.detail.conditions.clone().into();
         match self.kind {
-            "match" => v["arms"] = column(&|e| json!(e.detail.conditions)),
-            "assertion" => v["conditions"] = column(&|e| json!(e.detail.conditions)),
+            "match" => v.set("arms", column(&conditions).0),
+            "assertion" => v.set("conditions", column(&conditions).0),
             _ => {}
         }
         if let Some((rules, inputs)) = self.shape {
-            v["rows"] = column(&|e| json!(e.detail.hits));
-            v["ruleCount"] = json!(rules);
-            v["inputCount"] = json!(inputs);
-            if items.iter().any(|e| !e.detail.failed.is_empty()) {
-                v["failedCells"] = column(&|e| {
-                    let mut failed = json!({});
-                    for &(r, c) in &e.detail.failed {
-                        let key = r.to_string();
-                        if failed.get(&key).is_none() {
-                            failed[&key] = json!([])
-                        }
-                        if let Some(cols) = failed[&key].as_array_mut() {
-                            cols.push(json!(c))
-                        }
-                    }
-                    if failed == json!({}) {
-                        Value::Null
-                    } else {
-                        failed
-                    }
-                });
-            }
-            let evals = |e: &Self| {
+            v.set("rows", column(&|e| e.detail.hits.clone().into()).0);
+            v.set("ruleCount", rules);
+            v.set("inputCount", inputs);
+            let failed = |e: &Self| {
+                let mut failed = std::collections::BTreeMap::<usize, Vec<usize>>::new();
+                for &(r, c) in &e.detail.failed {
+                    failed.entry(r).or_default().push(c)
+                }
+                let mut fields = Fields::default();
+                for (r, cells) in failed {
+                    fields.insert(r.to_string().into(), cells)
+                }
+                fields
+            };
+            let evaluations = |e: &Self| {
                 if e.detail.hits.is_empty()
                     || (e.detail.hits.len() == 1
                         && e.detail.evaluated.len() == e.fields.len()
                         && e.collected.is_empty())
                 {
-                    return Value::Null;
+                    return Json::null();
                 }
-                Value::Array(
-                    e.detail
-                        .hits
-                        .iter()
-                        .map(|i| {
-                            let mut paths: Vec<_> = e
-                                .detail
-                                .evaluated
-                                .iter()
-                                .filter(|(row, _)| row == i)
-                                .map(|&(_, j)| Wire::path(&e.fields[j]))
-                                .collect();
-                            paths.sort();
-                            json!(paths)
-                        })
-                        .collect(),
-                )
-            };
-            let collects = |e: &Self| {
-                let mut paths: Vec<_> = e
-                    .collected
-                    .iter()
-                    .filter(|field| {
-                        e.detail
-                            .evaluated
-                            .iter()
-                            .any(|&(_, j)| e.fields[j] == **field)
-                    })
-                    .map(|s| Wire::path(s))
-                    .collect();
-                paths.sort();
-                if paths.is_empty() {
-                    Value::Null
-                } else {
-                    json!(paths)
-                }
-            };
-            if items.iter().any(|e| !evals(e).is_null()) {
-                v["evaluations"] = column(&evals)
-            }
-            if items.iter().any(|e| !collects(e).is_null()) {
-                v["collected"] = column(&collects)
-            }
-        }
-        if self.detail.writes.len() == 1 {
-            let key = Wire::path(&self.detail.writes[0].0);
-            v["writes"][key] = column(&|e| Wire::literal(json!(e.detail.writes[0].1)));
-        } else if self.detail.writes.len() > 1 {
-            let mut writes = Vec::new();
-            for (key, _) in &self.detail.writes {
-                let value = column(&|e| {
-                    e.detail
-                        .writes
-                        .iter()
-                        .find(|(k, _)| k == key)
-                        .map(|(_, val)| Wire::literal(json!(val)))
-                        .unwrap_or_default()
+                let rows = e.detail.hits.iter().map(|i| {
+                    let cells = e.detail.evaluated.iter().filter(|(row, _)| row == i);
+                    let mut paths = paths(&mut cells.map(|&(_, j)| &e.fields[j]));
+                    paths.sort();
+                    paths
                 });
-                let mut write = json!({"path":Wire::path(key)});
-                write[if items.len() > 1 { "values" } else { "value" }] = value;
-                writes.push(write)
+                rows.collect::<Vec<_>>().into()
+            };
+            let collected =
+                |e: &Self| {
+                    let evaluated = &e.detail.evaluated;
+                    let mut paths =
+                        paths(&mut e.collected.iter().filter(|field| {
+                            evaluated.iter().any(|&(_, j)| e.fields[j] == **field)
+                        }));
+                    paths.sort();
+                    if paths.is_empty() {
+                        Json::null()
+                    } else {
+                        paths.into()
+                    }
+                };
+            let failed = |e: &Self| {
+                let failed = failed(e);
+                if failed.is_empty() {
+                    Json::null()
+                } else {
+                    failed.into()
+                }
+            };
+            for (key, (values, present)) in [
+                ("failedCells", column(&failed)),
+                ("evaluations", column(&evaluations)),
+                ("collected", column(&collected)),
+            ] {
+                if present {
+                    v.set(key, values)
+                }
             }
-            v["writes"] = Value::Array(writes)
         }
-        let paths = |names: &[Name]| names.iter().map(|k| Wire::path(k)).collect::<Vec<_>>();
+        let writes = &self.detail.writes;
+        if let [(key, _)] = writes.as_slice() {
+            let values = column(&|e| Json::value(&e.detail.writes[0].1).literal()).0;
+            let mut write = Fields::default();
+            write.insert(wire::path(key).into(), values);
+            v.set("writes", write)
+        } else if !writes.is_empty() {
+            let writes = writes.iter().map(|(key, _)| {
+                let values = column(&|e| {
+                    let write = e.detail.writes.iter().find(|(k, _)| k == key);
+                    write.map_or_else(Json::null, |(_, v)| Json::value(v).literal())
+                });
+                Fields::default()
+                    .with("path", wire::path(key))
+                    .with(if many { "values" } else { "value" }, values.0)
+            });
+            v.set("writes", writes.collect::<Vec<_>>())
+        }
         if self.reads.is_empty() {
-            v["readsAbsent"] = json!(true)
+            if reads {
+                v.set("readsAbsent", true)
+            }
         } else if !documents {
-            v["reads"] = json!(paths(&self.reads))
+            v.set("reads", paths(&mut self.reads.iter()))
         }
         if self.operands.is_empty() {
-            v["operandsAbsent"] = json!(true)
+            if operands {
+                v.set("operandsAbsent", true)
+            }
         } else {
+            let mut delta = Fields::default();
             for (key, a, b) in [
                 ("add", &self.operands, &self.reads),
                 ("remove", &self.reads, &self.operands),
             ] {
-                let delta: Vec<_> = a
-                    .iter()
-                    .filter(|k| !b.contains(k))
-                    .map(|k| Wire::path(k))
-                    .collect();
-                if !delta.is_empty() {
-                    v["operandKeys"][key] = json!(delta)
+                let names = paths(&mut a.iter().filter(|k| !b.contains(k)));
+                if !names.is_empty() {
+                    delta.set(key, names)
                 }
             }
-            let after: Vec<_> = self
-                .operands
-                .iter()
-                .filter(|p| self.detail.writes.iter().any(|(k, _)| k == *p))
-                .map(|k| Wire::path(k))
-                .collect();
+            if !delta.is_empty() {
+                v.set("operandKeys", delta)
+            }
+            let written = |p: &&Name| writes.iter().any(|(k, _)| k == *p);
+            let after = paths(&mut self.operands.iter().filter(written));
             if !after.is_empty() {
-                v["operandsAfterWrite"] = json!(after)
+                v.set("operandsAfterWrite", after)
             }
         }
-        v
+        v.into()
     }
 }

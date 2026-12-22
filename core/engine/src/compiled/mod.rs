@@ -6,6 +6,7 @@ mod output;
 mod program;
 mod runtime;
 mod trace;
+mod wire;
 
 pub(crate) use cache::Cache;
 pub use program::{ExprId, Program};

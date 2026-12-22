@@ -177,7 +177,6 @@ impl<'a> ValueRef<'a> {
     pub fn materialize(&self) -> Variable {
         self.build(None)
     }
-    /// Copy every nested container without the omitted keys, or share them.
     fn build(&self, omit: Omit) -> Variable {
         match self {
             Self::Missing | Self::Null => Variable::Null,

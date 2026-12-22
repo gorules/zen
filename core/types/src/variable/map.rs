@@ -375,6 +375,8 @@ impl Extend<(Symbol, Variable)> for VariableMap {
     }
 }
 
+impl Eq for VariableMap {}
+
 impl PartialEq for VariableMap {
     fn eq(&self, other: &Self) -> bool {
         self.len() == other.len()

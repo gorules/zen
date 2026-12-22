@@ -1334,13 +1334,9 @@ impl<'a> Storage<'a> {
             }
         }
     }
-    /// Export into a consumer that will mutate its result. Copy borrowed
-    /// mutable leaves, never the fresh containers assembled here.
     pub fn detached(&self, s: Slot, row: usize) -> Variable {
         self.read(s, row, Some(&[])).materialize()
     }
-    /// The value merged into an empty record. Omitting keys, at any depth,
-    /// also detaches the result.
     pub fn merged(&self, s: Slot, row: usize, omit: Omit) -> Variable {
         match self.read(s, row, omit).materialize() {
             Variable::Object(o) => {

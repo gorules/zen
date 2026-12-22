@@ -351,7 +351,7 @@ impl<'a> Frame<'a> {
                                 detail: std::mem::take(&mut events[r]),
                             };
                             if cx.mutable {
-                                event.resolve(&self.data, r)
+                                event.resolve(&self.data, r, true)
                             }
                             self.traces[r].record(Event::Node(event))
                         }

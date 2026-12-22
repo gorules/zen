@@ -1,5 +1,5 @@
 use super::*;
-use crate::model::{DecisionNode, TransformAttributes};
+use crate::model::TransformAttributes;
 use crate::nodes::{
     custom::DynamicCustomNode, function::v2::function::Function, http_handler::DynamicHttpHandler,
     validator_cache::ValidatorCache, NodeHandlerExtensions,
@@ -213,7 +213,7 @@ pub(super) struct Node {
     pub span: Span,
     pub effects: usize,
     pub ordered_items: bool,
-    pub model: Arc<DecisionNode>,
+    pub model: Arc<trace::Model>,
     pub edges: Vec<Edge>,
     pub incoming: Option<Slot>,
     pub input: Slot,

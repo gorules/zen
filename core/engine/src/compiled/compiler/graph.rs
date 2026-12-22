@@ -670,7 +670,7 @@ impl Compiler {
                 effects,
                 ordered_items: effects != 0 || self.local_effects != prior_local || overlapping,
                 retain,
-                model: node,
+                model: Arc::new(node.into()),
                 edges,
                 incoming,
                 input,

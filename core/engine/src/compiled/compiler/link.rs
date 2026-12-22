@@ -112,6 +112,23 @@ impl Compiler {
             path: path.clone(),
         }
     }
+    pub(super) fn widen(&mut self, list: Slot, item: Slot) {
+        for code in self.code.iter().flatten() {
+            let slots = code.slots();
+            let step = &self.slots[list].step;
+            let mut reads = code.reads().filter_map(|d| match d.access {
+                lane::Access::Read(s) => Some(s),
+                _ => None,
+            });
+            if reads.any(|s| slots[s].step == *step) {
+                for (scope, path) in slots.iter().skip(1) {
+                    if matches!(path.step, Step::Scope) {
+                        self.slots.adopt(item, scope, &slots.fields(scope))
+                    }
+                }
+            }
+        }
+    }
     pub fn expression(&mut self, scope: Scope, source: &Name) -> Expr {
         self.compile(scope, source, false)
     }

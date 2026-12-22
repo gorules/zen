@@ -743,6 +743,9 @@ impl Compiler {
         let mut removed = 0;
         for n in &mut g.nodes {
             let effects = n.effects;
+            if let Some(list) = n.each.and_then(|e| e.list) {
+                self.widen(list, n.item_result())
+            }
             if let Op::Function(script) = &mut n.op {
                 script.handler.take_if(|_| self.shared_state);
                 if let Some(handler) = &mut script.handler {

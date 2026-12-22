@@ -255,28 +255,9 @@ impl Program {
             })
             .collect();
         for table in written.iter().map(|&i| &tables[i]) {
-            let mut scopes = vec![(table.entity, compiler.slots.fields(table.entity))];
-            for block in &blocks {
-                block.op.operands(|e| {
-                    let (Ok(map), Ok(code)) = (&e.linked, &compiler.code[e.id.0]) else {
-                        return;
-                    };
-                    let mut reads = code.reads().filter_map(|d| match d.access {
-                        lane::Access::Read(s) => Some(map[s]),
-                        _ => None,
-                    });
-                    if reads.any(|s| s == table.source) {
-                        scopes.extend(
-                            (code.slots().iter().skip(1))
-                                .filter(|(_, path)| matches!(path.step, Step::Scope))
-                                .map(|(scope, _)| (scope, code.slots().fields(scope))),
-                        )
-                    }
-                });
-            }
-            for (scope, fields) in scopes {
-                compiler.slots.adopt(table.item, scope, &fields)
-            }
+            let fields = compiler.slots.fields(table.entity);
+            compiler.slots.adopt(table.item, table.entity, &fields);
+            compiler.widen(table.source, table.item);
         }
         let mut pools: Vec<_> = references.iter().map(|r| r.target.clone()).collect();
         pools.sort();

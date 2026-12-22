@@ -166,7 +166,6 @@ async fn compare_group(
         "rows": widths.iter().sum::<usize>(),
         "records": d.records,
         "histories": d.histories,
-        "memberFallbacks": d.member_fallbacks,
         "fallbacks": d.validation_fallbacks
     });
 

@@ -109,6 +109,9 @@ impl<'a> Session<'a> {
             }));
             cx.observe(|d| d.records += n);
             f.publish(Slot::ROOT, out);
+            if matches!(self.plan.body, Body::Policy(_)) {
+                f.data.share(Slot::ROOT, true)
+            }
         } else {
             f.data.bind_view(Slot::ROOT, input)
         }
@@ -182,7 +185,7 @@ impl<'a> Frame<'a> {
     }
     fn changed(&mut self, slot: Slot) {
         for members in &mut self.members {
-            members.invalidate(self.data.layout(), slot);
+            members.release(self.data.layout(), slot);
         }
     }
     fn take_child(&mut self) -> Box<Self> {

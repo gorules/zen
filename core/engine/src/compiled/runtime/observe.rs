@@ -16,7 +16,6 @@ pub struct Diagnostics {
     pub lookups: usize,
     pub validation_fallbacks: usize,
     pub child_preparations: usize,
-    pub member_fallbacks: usize,
     pub runtimes: usize,
     pub wrappers: usize,
     pub bytecode_loads: usize,

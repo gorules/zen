@@ -1024,7 +1024,6 @@ async fn members_demand_import_once_per_selected_parent() {
             run.run(View::from(&data).select(&[3, 0, 1, 2, 0]), opts)
                 .await;
             let d = run.diagnostics().unwrap();
-            assert_eq!(d.member_fallbacks, 0, "{kind} {d:?}");
             assert!(d.widths().contains(&3));
             for (i, fee) in [(0, 12), (1, 8), (2, 0), (4, 8)] {
                 assert_eq!(
@@ -1596,8 +1595,6 @@ async fn member_chains_reuse_one_domain_and_parent_projection() {
     for input in [View::from(&data), View::from(&vars), View::from(&cols)] {
         for options in [traced(), Default::default()] {
             run.run(input.select(&[2, 1, 0, 2]), options).await;
-            let stats = run.diagnostics().unwrap();
-            assert_eq!(stats.member_fallbacks, 0);
             for (r, total) in [20, 0, 36, 20].into_iter().enumerate() {
                 assert_eq!(json!(run.result(r).unwrap())["customer"]["total"], total);
                 if options.trace {
@@ -1976,8 +1973,7 @@ async fn member_filter_keeps_the_original_selection_for_map_and_length() {
             .run(View::from(&mixed_rows[..]).select(&[0, 1, 2, 0]), options)
             .await;
         let d = session.diagnostics().unwrap();
-        assert!(d.member_fallbacks > 0);
-        assert!(d.widths().contains(&6));
+        assert!(d.widths().contains(&9));
         for i in [0, 3] {
             assert_eq!(
                 json!(session.result(i).unwrap())["customer"]["list"],
@@ -1994,8 +1990,6 @@ async fn member_filter_keeps_the_original_selection_for_map_and_length() {
         session
             .run(View::from(&data[..]).select(&[0, 1, 0]), options)
             .await;
-        let d = session.diagnostics().unwrap();
-        assert_eq!(d.member_fallbacks, 0);
         for i in 0..3 {
             let result = json!(session.result(i).unwrap());
             let customer = &result["customer"];

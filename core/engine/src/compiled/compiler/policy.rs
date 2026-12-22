@@ -56,6 +56,30 @@ impl Program {
             goals.to_vec()
         };
         let mut compiler = Compiler::default();
+        let mut sources: Vec<_> = schema.entity_sources.iter().collect();
+        sources.sort_by_key(|(name, _)| *name);
+        let items: Vec<_> = sources.iter().map(|_| compiler.slots.scope()).collect();
+        let tables: Vec<_> = sources
+            .iter()
+            .zip(items)
+            .map(|((name, s), item)| Table {
+                path: s.path.clone(),
+                source: compiler.slots.intern(&s.path),
+                entity: compiler.slots.intern(name),
+                item,
+                owner: s.owner.clone(),
+            })
+            .collect();
+        let references: Vec<_> = schema
+            .reference_fields
+            .iter()
+            .map(|field| Reference {
+                slot: compiler.slots.intern(&field.path),
+                target: field.target.clone(),
+                pool: compiler.slots.intern(&field.target),
+                array: field.array,
+            })
+            .collect();
         let entity = EntityForm::new(&schema.entity_sources);
         let mut required = Vec::new();
         for path in graph.reachable_input_paths(&goals, &schema.members) {
@@ -119,20 +143,8 @@ impl Program {
                 .filter(|r| !r.via_alias && !r.unresolved)
                 .map(|r| (r.path.clone(), compiler.slots.intern(&r.path)))
                 .collect();
-            let mut member = match rule.write_scope(&schema.classifier) {
-                WriteScope::Entity(entity) => {
-                    schema.entity_sources.get(entity.as_ref()).map(|s| Member {
-                        parents: None,
-                        path: s.path.clone(),
-                        source: compiler.slots.intern(&s.path),
-                        entity: compiler.slots.intern(&entity),
-                        owner: s
-                            .owner
-                            .as_ref()
-                            .zip(s.path.rsplit_once('.'))
-                            .map(|(k, (p, _))| (k.clone(), compiler.slots.intern(p))),
-                    })
-                }
+            let table = match rule.write_scope(&schema.classifier) {
+                WriteScope::Entity(entity) => sources.iter().position(|(name, _)| **name == entity),
                 _ => None,
             };
             let scope = Scope::new(Slot::ROOT);
@@ -220,12 +232,10 @@ impl Program {
                     Op::Switch(switch)
                 }
             };
+            let member = table.map(|id| compiler.member(id, &tables[id], &mut op));
             compiler.optimize(&mut op);
             if let Op::Switch(s) = &mut op {
                 s.share();
-            }
-            if let Some(m) = &mut member {
-                m.parents = compiler.member_inputs(m, &op);
             }
             blocks.push(Block {
                 effects: compiler.effects - before,
@@ -236,26 +246,39 @@ impl Program {
                 operands,
             });
         }
-        // A whole-list alias must observe later item mutations. Keep the
-        // existing identity-preserving path for that entire collection.
-        let mut sources = ahash::HashSet::default();
-        for m in blocks.iter().filter_map(|b| b.member.as_ref()) {
-            sources.insert(m.source);
-        }
-        for source in sources {
-            if compiler.isolate
-                || !schema.reference_fields.is_empty()
-                || blocks.iter().any(|b| compiler.escapes(source, b))
-            {
-                for m in blocks
-                    .iter_mut()
-                    .filter_map(|b| b.member.as_mut())
-                    .filter(|m| m.source == source)
-                {
-                    m.parents = None
-                }
+        let written: Vec<_> = (0..tables.len())
+            .filter(|&i| {
+                let mut members = blocks.iter().filter_map(|b| b.member.as_ref());
+                members.any(|m| m.table == i)
+            })
+            .collect();
+        for table in written.iter().map(|&i| &tables[i]) {
+            let mut scopes = vec![(table.entity, compiler.slots.fields(table.entity))];
+            for block in &blocks {
+                block.op.operands(|e| {
+                    let (Ok(map), Ok(code)) = (&e.linked, &compiler.code[e.id.0]) else {
+                        return;
+                    };
+                    let mut reads = code.reads().filter_map(|d| match d.access {
+                        lane::Access::Read(s) => Some(map[s]),
+                        _ => None,
+                    });
+                    if reads.any(|s| s == table.source) {
+                        scopes.extend(
+                            (code.slots().iter().skip(1))
+                                .filter(|(_, path)| matches!(path.step, Step::Scope))
+                                .map(|(scope, _)| (scope, code.slots().fields(scope))),
+                        )
+                    }
+                });
+            }
+            for (scope, fields) in scopes {
+                compiler.slots.adopt(table.item, scope, &fields)
             }
         }
+        let mut pools: Vec<_> = references.iter().map(|r| r.target.clone()).collect();
+        pools.sort();
+        pools.dedup();
         // Guarded writers count even if only a subset of rows will need
         // them. Keep the visited mask across phases so each runs once.
         let span = if compiler.effects == 0 {
@@ -292,10 +315,11 @@ impl Program {
             goals,
             required,
             roots,
-            members: blocks
-                .iter()
-                .any(|b| b.member.as_ref().is_some_and(|m| m.parents.is_none())),
             blocks,
+            tables,
+            written,
+            pools,
+            references,
         });
         Ok(Self {
             runtime: RuntimeOptions::default(),
@@ -368,91 +392,93 @@ impl Switch {
     }
 }
 impl Op {
-    fn operands(&self, mut visit: impl FnMut(&Expr) -> bool) -> bool {
+    fn operands(&self, visit: impl FnMut(&Expr)) {
         match self {
-            Self::Assign(items) => items.iter().all(|a| visit(&a.source)),
-            Self::Assert(_, items) => items.iter().all(|a| visit(&a.expr)),
-            Self::Switch(s) => s
-                .inputs
-                .iter()
-                .filter_map(|i| i.source.as_ref())
+            Self::Assign(items) => items.iter().map(|a| &a.source).for_each(visit),
+            Self::Assert(_, items) => items.iter().map(|a| &a.expr).for_each(visit),
+            Self::Switch(s) => (s.inputs.iter().filter_map(|i| i.source.as_ref()))
                 .chain(
                     s.cases
                         .iter()
                         .flat_map(|c| c.tests.iter().chain(&c.values).flatten()),
                 )
-                .all(visit),
-            _ => false,
+                .for_each(visit),
+            _ => {}
+        }
+    }
+    fn targets(&mut self) -> Vec<&mut Target> {
+        match self {
+            Self::Assign(items) => items.list.iter_mut().map(|a| &mut a.target).collect(),
+            Self::Assert(target, _) => vec![target],
+            Self::Switch(s) => s.outputs.iter_mut().map(|o| &mut o.target).collect(),
+            _ => vec![],
         }
     }
 }
 impl Compiler {
-    fn overlaps(&self, a: Slot, b: Slot) -> bool {
-        a == b || self.slots.ancestors(a).any(|s| s == b) || self.slots.ancestors(b).any(|s| s == a)
-    }
-    fn member_inputs(&self, m: &Member, op: &Op) -> Option<Vec<Slot>> {
-        let mut parents = Vec::new();
-        let valid = op.operands(|e| {
-            let (Ok(map), Ok(code)) = (&e.linked, &self.code[e.id.0]) else {
-                return false;
-            };
-            if code.ordered_with_frozen_time() || code.local_stores() {
-                return false;
-            }
-            code.reads().all(|d| {
-                let lane::Access::Read(local) = d.access else {
-                    return false;
-                };
-                let s = map[local];
-                if s == Slot::ROOT || s == m.entity || self.overlaps(s, m.source) {
-                    return false;
-                }
-                let mut root = s;
-                while !matches!(self.slots[root].step, Step::Scope) {
-                    if self.slots[root].parent == m.entity {
-                        let Step::Field(key) = &self.slots[root].step else {
-                            return true;
-                        };
-                        return m
-                            .owner
-                            .as_ref()
-                            .is_none_or(|(name, _)| name.as_ref() != key.as_str());
-                    }
-                    root = self.slots[root].parent
-                }
-                if root == Slot::ROOT && !parents.contains(&s) {
-                    parents.push(s)
-                }
-                true
-            })
-        });
-        valid.then_some(parents)
-    }
-    fn escapes(&self, source: Slot, b: &Block) -> bool {
-        if let Some(m) = &b.member {
-            if m.source == source {
-                return m.parents.is_none();
-            }
-            if self.overlaps(m.source, source) {
-                return true;
-            }
+    fn rebase(&mut self, target: Slot, root: Slot, slot: Slot) -> Slot {
+        if slot == root {
+            return target;
         }
-        let replaces = |target: &Target| self.overlaps(target.slot, source);
-        let written = match &b.op {
-            Op::Assign(items) => items.iter().any(|a| replaces(&a.target)),
-            Op::Assert(t, _) => replaces(t),
-            Op::Switch(s) => s.outputs.iter().any(|o| replaces(&o.target)),
-            _ => true,
-        };
-        written
-            || !b.op.operands(|e| {
-                let (Ok(map), Ok(code)) = (&e.linked, &self.code[e.id.0]) else {
-                    return false;
-                };
-                code.facts.reduction
-                || code.reads().all(
-                    |d| matches!(d.access,lane::Access::Read(s) if !self.overlaps(map[s],source)),
-                )
-            })
+        let parent = self.slots[slot].parent;
+        let parent = self.rebase(target, root, parent);
+        match self.slots[slot].step.clone() {
+            Step::Field(key) => self.slots.field(parent, &key),
+            Step::Index(i) => self.slots.element(parent, i),
+            Step::Scope => unreachable!(),
+        }
+    }
+    fn member(&mut self, id: usize, table: &Table, op: &mut Op) -> Member {
+        let mut writes = vec![];
+        for target in op.targets() {
+            target.slot = self.rebase(table.item, table.entity, target.slot);
+            self.slots.collection(target.slot, std::iter::empty());
+            writes.push(target.slot);
+        }
+        let mut reads = vec![];
+        op.operands(|e| {
+            if let (Ok(map), Ok(code)) = (&e.linked, &self.code[e.id.0]) {
+                reads.extend(code.reads().filter_map(|d| match d.access {
+                    lane::Access::Read(s) => Some(map[s]),
+                    _ => None,
+                }))
+            }
+        });
+        let owner = table.owner.as_ref().map(|name| {
+            let parent = self.slots[table.source].parent;
+            (self.slots.field(table.entity, name), parent)
+        });
+        let mut parents = vec![];
+        let mut owners = vec![];
+        for slot in reads {
+            let path: Vec<_> = std::iter::once(slot)
+                .chain(self.slots.ancestors(slot))
+                .collect();
+            if path.last() != Some(&Slot::ROOT) {
+                continue;
+            }
+            if !path.contains(&table.entity) && !parents.contains(&slot) {
+                parents.push(slot)
+            }
+            let Some((view, parent)) = owner else {
+                continue;
+            };
+            let read = if path.contains(&view) {
+                slot
+            } else if slot == table.entity || slot == Slot::ROOT {
+                view
+            } else {
+                continue;
+            };
+            let item = self.rebase(table.item, table.entity, read);
+            let source = self.rebase(parent, view, read);
+            owners.push((read, item, source));
+        }
+        Member {
+            table: id,
+            parents,
+            owners,
+            writes,
+        }
     }
 }

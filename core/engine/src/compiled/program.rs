@@ -286,8 +286,24 @@ pub(super) struct Policy {
     pub goals: Vec<Name>,
     pub required: Vec<Required>,
     pub roots: Vec<BlockId>,
-    pub members: bool,
     pub blocks: Vec<Block>,
+    pub tables: Vec<Table>,
+    pub written: Vec<usize>,
+    pub pools: Vec<Name>,
+    pub references: Vec<Reference>,
+}
+pub(super) struct Reference {
+    pub slot: Slot,
+    pub target: Name,
+    pub pool: Slot,
+    pub array: bool,
+}
+pub(super) struct Table {
+    pub path: Name,
+    pub source: Slot,
+    pub entity: Slot,
+    pub item: Slot,
+    pub owner: Option<Name>,
 }
 pub(super) struct Required {
     pub path: Name,
@@ -295,13 +311,10 @@ pub(super) struct Required {
     pub fallback: Vec<Slot>,
 }
 pub(super) struct Member {
-    pub path: Name,
-    pub source: Slot,
-    pub entity: Slot,
-    pub owner: Option<(Name, Slot)>,
-    /// Direct parent operands that can be broadcast over this collection.
-    /// None means a whole environment, owner wrapper or alias is observable.
-    pub parents: Option<Vec<Slot>>,
+    pub table: usize,
+    pub parents: Vec<Slot>,
+    pub owners: Vec<(Slot, Slot, Slot)>,
+    pub writes: Vec<Slot>,
 }
 pub(super) struct Block {
     pub effects: usize,

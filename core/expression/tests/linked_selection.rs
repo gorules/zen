@@ -297,16 +297,17 @@ fn mapped_parent_columns_keep_numeric_execution_and_selection_order() {
     let mut parent = Storage::new(&slots, 3);
     let input = Columns::new(2).with("base", Column::I64(&[4, 9]));
     parent.bind_view(Slot::ROOT, View::from(&input).select(&[1, 0, 1]));
-    let mut items = Storage::new(&slots, 4);
-    items.bind_parent(base, &parent, &std::rc::Rc::from([1, 2, 0, 1]));
+    let id = parent.adopt(vec![0, 4, 4, 4], &mut Storage::new(&slots, 4));
+    parent.bind_items(id, base, base, &std::rc::Rc::from([1, 2, 0, 1]));
+    let items = &*parent.items(id);
     assert!(matches!(items.column(base), Some(Column::Dictionary(ids, _)) if ids == [0, 1, 1, 0]));
     let mut runner = Runner::new();
     let mut out = Output::new();
     runner.enable_diagnostics(true);
-    runner.run(&program.link(&map, &items), &mut out);
+    runner.run(&program.link(&map, items), &mut out);
     assert!(matches!(out.column(), Column::I64(v) if v == [6,11,11,6]));
     assert_eq!(runner.diagnostics().unwrap().scalar_cells, 0);
-    runner.run(&program.link(&map, &items).select(&[1, 0, 1]), &mut out);
+    runner.run(&program.link(&map, items).select(&[1, 0, 1]), &mut out);
     assert!(matches!(out.column(), Column::I64(v) if v == [11,6,11]));
     assert_eq!(runner.diagnostics().unwrap().scalar_cells, 0);
 }

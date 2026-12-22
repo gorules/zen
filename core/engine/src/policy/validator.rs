@@ -2,10 +2,11 @@ use std::sync::Arc;
 
 use ahash::{HashMap, HashMapExt, HashSet};
 use zen_expression::variable::Variable;
+use zen_types::view::ValueRef;
 
 use crate::nodes::input::dates::DeclaredDates;
 use crate::policy::ir::{DataModelIr, DictionaryIr, Property, PropertyTypeIr};
-use crate::policy::refs::RefPoolIndex;
+use crate::policy::refs::{Pools, RefPoolIndex};
 use crate::policy::MAX_RECURSION_DEPTH;
 use crate::workspace::db::Db;
 use crate::workspace::types::InputValidationError;
@@ -105,6 +106,83 @@ impl InputSchema {
                 _ => false,
             })
     }
+    pub(crate) fn accepts(&self, input: &ValueRef<'_>, pools: &Pools) -> bool {
+        input.is_null()
+            || input.is_record()
+                && self.ref_targets.iter().all(|name| {
+                    Self::accepts_items(&input.field(name), |item| {
+                        self.accepts_entity(item, name, 0, pools)
+                    })
+                })
+                && self.roots.iter().all(|name| {
+                    let value = input.field(name);
+                    value.is_null() || self.accepts_entity(&value, name, 0, pools)
+                })
+                && self
+                    .globals
+                    .values()
+                    .all(|p| self.accepts_property(&input.field(&p.name), p, 0, pools))
+    }
+
+    fn accepts_items(list: &ValueRef<'_>, accepts: impl Fn(&ValueRef<'_>) -> bool) -> bool {
+        list.is_null()
+            || list.list_len().is_some_and(|len| {
+                (0..len).all(|i| {
+                    let item = list.element(i);
+                    item.is_null() || accepts(&item)
+                })
+            })
+    }
+
+    fn accepts_entity(
+        &self,
+        value: &ValueRef<'_>,
+        name: &str,
+        depth: usize,
+        pools: &Pools,
+    ) -> bool {
+        depth < MAX_RECURSION_DEPTH
+            && value.is_record()
+            && self.entities.get(name).is_none_or(|model| {
+                let mut properties = model.properties.iter();
+                properties
+                    .all(|p| self.accepts_property(&value.field(&p.name), p, depth + 1, pools))
+            })
+    }
+
+    fn accepts_property(
+        &self,
+        value: &ValueRef<'_>,
+        property: &Property,
+        depth: usize,
+        pools: &Pools,
+    ) -> bool {
+        let accepts = |v: &ValueRef<'_>| match &property.kind {
+            PropertyTypeIr::String => v.text().is_some(),
+            PropertyTypeIr::Number => v.number().is_some(),
+            PropertyTypeIr::Boolean => matches!(v, ValueRef::Bool(_)),
+            PropertyTypeIr::Date => {
+                matches!(v, ValueRef::Owned(v) if zen_expression::DateValue::is(v))
+            }
+            PropertyTypeIr::Enum(values) => {
+                (v.text()).is_some_and(|text| values.iter().any(|v| **v == *text))
+            }
+            PropertyTypeIr::Reference { target } => {
+                v.text().is_some_and(|id| pools.find(target, id).is_some())
+            }
+            PropertyTypeIr::Relationship { target } => match self.dictionaries.get(target) {
+                Some(dict) if !self.entities.contains_key(target) => {
+                    (v.text()).is_some_and(|text| dict.values().any(|v| **v == *text))
+                }
+                _ => self.accepts_entity(v, target, depth, pools),
+            },
+        };
+        match property.array {
+            true => Self::accepts_items(value, accepts),
+            false => value.is_null() || accepts(value),
+        }
+    }
+
     pub(crate) fn validate(&self, input: &Variable) -> Vec<InputValidationError> {
         let ref_pools = RefPoolIndex::from_input(input, self.ref_targets.iter().cloned());
         let mut validator = InputValidator {

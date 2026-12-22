@@ -866,9 +866,9 @@ impl Execution {
             others: vec![],
         }
     }
-    pub(super) fn members(m: &Member, single: bool, mut records: Vec<Self>) -> Self {
+    pub(super) fn members(path: &Name, single: bool, mut records: Vec<Self>) -> Self {
         let mut first = records.remove(0);
-        let mut path = Json::path(&m.path);
+        let mut path = Json::path(path);
         if !single && records.is_empty() {
             path.push_str("/0")
         }

@@ -406,6 +406,7 @@ pub struct Storage<'a> {
     written: Vec<Slot>,
     buffers: Vec<Output<'a>>,
     retaining: bool,
+    shared: Option<(Slot, bool)>,
     // Empty masks mean all rows. Sparse parent stores can invalidate an
     // older descendant for just one row without rewriting the others.
     active: Vec<Vec<bool>>,
@@ -435,6 +436,7 @@ impl<'a> Storage<'a> {
             written: Vec::new(),
             buffers: Vec::new(),
             retaining: false,
+            shared: None,
             active: vec![Vec::new(); layout.len()],
             domains: Vec::new(),
             used: 0,
@@ -458,6 +460,7 @@ impl<'a> Storage<'a> {
             self.published[i] = false;
         }
         self.retaining = false;
+        self.shared = None;
         for domain in &mut self.domains[..self.used] {
             domain.data.clear(0)
         }
@@ -498,9 +501,15 @@ impl<'a> Storage<'a> {
     /// Publish atomically after execution, even when the destination is an operand.
     pub fn set(&mut self, slot: Slot, out: Output<'a>) {
         assert_eq!(self.rows, out.len());
+        if self.private(slot) {
+            (0..self.rows).for_each(|r| self.insert(slot, r, out.at(r)));
+            self.recycle(out);
+            return;
+        }
         if let Binding::Calculated(old) = self.replace(slot, Binding::Calculated(out)) {
             self.recycle(old)
         }
+        self.reflect(slot, None)
     }
     /// Retain the identity of a version for repeated whole-record and
     /// list reads. Use only for stable data with no external mutable aliases.
@@ -508,6 +517,71 @@ impl<'a> Storage<'a> {
         self.touch(slot);
         self.retaining = true;
         self.retained[slot.index()].get_or_insert_with(OnceCell::new);
+    }
+    pub fn share(&mut self, record: Slot, private: bool) {
+        self.retain(record);
+        self.shared = Some((record, private));
+    }
+    pub fn unshare(&mut self) {
+        if let Some((record, _)) = self.shared.filter(|_| !self.escaped()) {
+            self.retained[record.index()] = None;
+            self.shared = None;
+        }
+    }
+    pub fn escaped(&self) -> bool {
+        self.shared
+            .and_then(|(s, _)| self.retained[s.index()].as_ref())
+            .is_some_and(|cells| cells.get().is_some())
+    }
+    fn private(&self, slot: Slot) -> bool {
+        self.shared.is_some_and(|(record, private)| {
+            private && self.layout.ancestors(slot).last() == Some(record)
+        })
+    }
+    fn insert(&self, slot: Slot, row: usize, value: ValueRef<'a>) {
+        let mut path: Vec<_> = std::iter::once(slot)
+            .chain(self.layout.ancestors(slot))
+            .filter_map(|s| match &self.layout[s].step {
+                Step::Field(key) => Some(&**key),
+                _ => None,
+            })
+            .collect();
+        path.reverse();
+        if let (Some((record, _)), false) = (self.shared, matches!(value, ValueRef::Missing)) {
+            let object = self.at(record, row).materialize();
+            object.dot_insert(&path.join("."), value.materialize());
+        }
+    }
+    fn reflect(&mut self, slot: Slot, rows: Option<&[usize]>) {
+        let Some((record, _)) = self.shared.filter(|_| self.escaped()) else {
+            return;
+        };
+        let Some(field) = std::iter::once(slot)
+            .chain(self.layout.ancestors(slot))
+            .find(|&s| self.layout[s].parent == record)
+        else {
+            return;
+        };
+        let (Step::Field(key), Some(cells)) = (
+            &self.layout[field].step,
+            self.retained[record.index()]
+                .as_ref()
+                .and_then(OnceCell::get),
+        ) else {
+            return;
+        };
+        let update = |r: usize| {
+            if let Some(Some(Variable::Object(object))) = cells[r].get() {
+                match self.read(field, r, None) {
+                    ValueRef::Missing => object.borrow_mut().remove_str(key),
+                    v => object.borrow_mut().insert_str(key, v.materialize()),
+                };
+            }
+        };
+        match rows {
+            Some(rows) => rows.iter().copied().for_each(update),
+            None => (0..self.rows).for_each(update),
+        }
     }
     fn invalidate(&mut self, slot: Slot, rows: Option<&[usize]>) {
         if !self.retaining {
@@ -517,6 +591,9 @@ impl<'a> Storage<'a> {
             .chain(self.layout.ancestors(slot))
             .chain(self.layout.descendants(slot))
         {
+            if s != slot && self.shared.is_some_and(|v| v.0 == s) {
+                continue;
+            }
             let Some(cache) = self.retained[s.index()].as_mut() else {
                 continue;
             };
@@ -538,25 +615,32 @@ impl<'a> Storage<'a> {
         self.replace(slot, Binding::Input(view));
     }
 
-    /// Parent indices are shared by every ancestor read in the domain.
-    /// Borrow an input view or copy just the projected computed column.
-    pub fn bind_parent(&mut self, slot: Slot, parent: &Storage<'a>, rows: &std::rc::Rc<[usize]>) {
-        assert_eq!(rows.len(), self.rows);
-        if let Some(v) = parent.input_view(slot) {
-            let parents = match v.selection() {
-                super::Selection::All => rows.clone(),
+    pub fn bind_items(&mut self, id: usize, slot: Slot, source: Slot, parents: &Rc<[usize]>) {
+        assert_eq!(parents.len(), self.domains[id].data.rows);
+        let binding = if let Some(v) = self.input_view(source) {
+            let rows = match v.selection() {
+                super::Selection::All => parents.clone(),
                 selected => {
                     let mut indices = Vec::new();
-                    selected.compose(rows, &mut indices);
+                    selected.compose(parents, &mut indices);
                     indices.into()
                 }
             };
-            self.replace(slot, Binding::Parent(v.column(), parents));
+            Binding::Parent(v.column(), rows)
         } else {
             let mut out = self.buffer();
-            out.collect_typed(self.rows, |i| parent.at(slot, rows[i]));
-            self.set(slot, out)
-        }
+            let mut last = None;
+            out.collect_typed(parents.len(), |i| match &last {
+                Some((r, v)) if *r == parents[i] => ValueRef::clone(v),
+                _ => {
+                    let v = self.at(source, parents[i]);
+                    last = Some((parents[i], v.clone()));
+                    v
+                }
+            });
+            Binding::Calculated(out)
+        };
+        self.domains[id].data.replace(slot, binding);
     }
 
     /// Only borrowed inputs may outlive the current borrow of storage.
@@ -604,6 +688,12 @@ impl<'a> Storage<'a> {
     pub fn publish_selected(&mut self, slot: Slot, rows: &[usize], out: &Output<'a>) {
         assert_eq!(rows.len(), out.len());
         if rows.is_empty() {
+            return;
+        }
+        if self.private(slot) {
+            for (i, &r) in rows.iter().enumerate() {
+                self.insert(slot, r, out.at(i))
+            }
             return;
         }
         self.invalidate(slot, Some(rows));
@@ -656,6 +746,7 @@ impl<'a> Storage<'a> {
                 }
             }
         }
+        self.reflect(slot, Some(rows))
     }
 
     /// Store a nested domain once. More than one version may project its
@@ -683,9 +774,13 @@ impl<'a> Storage<'a> {
         let domain = &self.domains[id];
         Some((&domain.offsets, &domain.data, item, &domain.exceptions))
     }
-    pub fn list_offsets(&self, s: Slot) -> Option<&[usize]> {
-        let (id, _) = self.list_binding(s)?;
-        Some(&self.domains[id].offsets)
+    pub fn element(&self, s: Slot, row: usize, i: usize) -> Option<ValueRef<'a>> {
+        let (data, item, range) = self.items_of(self.root(s, row), row)?;
+        Some(if i < range.len() {
+            data.at(item, range.start + i)
+        } else {
+            ValueRef::Missing
+        })
     }
     /// Sparse null and missing parents have no children. Keep them distinct
     /// from real empty arrays and exclude them from dense list borrowing.
@@ -718,17 +813,6 @@ impl<'a> Storage<'a> {
         );
         domain.exceptions = absent;
     }
-    pub fn replace_list_exceptions(&mut self, s: Slot, rows: &[usize], out: &Output<'a>) {
-        self.invalidate(s, Some(rows));
-        let (id, _) = self.list_binding(s).expect("expected list");
-        let cells = &mut self.domains[id].exceptions;
-        for (i, &r) in rows.iter().enumerate() {
-            let k = cells
-                .binary_search_by_key(&r, |v| v.0)
-                .expect("expected exceptional parent");
-            cells[k].1 = out.at(i)
-        }
-    }
     fn domain(&mut self, layout: &'a Slots) -> usize {
         let id = self.used;
         self.used += 1;
@@ -752,7 +836,8 @@ impl<'a> Storage<'a> {
         parents: &[usize],
         build: impl FnOnce(&mut Self, &[usize], &[Slot]),
     ) {
-        let vacant = self.vacant(slot);
+        let private = self.private(slot);
+        let vacant = !private && self.vacant(slot);
         let (items, fields) = self.layout.items(slot);
         let id = self.domain(items);
         let d = &mut self.domains[id];
@@ -773,8 +858,9 @@ impl<'a> Storage<'a> {
         d.data.clear(parents.len());
         build(&mut d.data, &order, fields);
         d.exceptions.clear();
-        if active.len() == self.rows {
+        if active.len() == self.rows && !private {
             self.replace(slot, Binding::List(id, Slot::ROOT));
+            self.reflect(slot, None);
         } else if vacant {
             cursor.fill(0);
             for &r in active {
@@ -786,6 +872,7 @@ impl<'a> Storage<'a> {
                     .map(|r| (r, ValueRef::Missing)),
             );
             self.replace(slot, Binding::List(id, Slot::ROOT));
+            self.reflect(slot, None);
         } else {
             // A partial replacement can coexist with an earlier list version.
             // Freeze only the selected arrays before releasing the scratch domain.
@@ -838,21 +925,35 @@ impl<'a> Storage<'a> {
         child: &mut Storage<'a>,
         item: Slot,
     ) {
+        let id = self.adopt(offsets, child);
+        self.bind_list(slot, id, item);
+    }
+    pub fn bind_list(&mut self, slot: Slot, id: usize, item: Slot) {
+        self.replace(slot, Binding::List(id, item));
+    }
+    pub fn adopt(&mut self, offsets: Vec<usize>, child: &mut Storage<'a>) -> usize {
         assert!(std::ptr::eq(self.layout, child.layout));
-        assert!(offsets.len() == self.rows + 1 && Column::contiguous(&offsets, child.len()));
+        assert!(offsets.len() == self.rows + 1 && offsets[self.rows] <= child.len());
+        assert!(Column::contiguous(&offsets, offsets[self.rows]));
         let id = self.domain(self.layout);
         let domain = &mut self.domains[id];
         domain.offsets = offsets;
         domain.exceptions.clear();
         std::mem::swap(&mut *domain.data, child);
-        self.replace(slot, Binding::List(id, item));
+        id
     }
     /// Temporarily lend a domain to a downstream block in the same plan.
     /// Exchange again before accessing either list.
     pub fn exchange_list(&mut self, slot: Slot, child: &mut Storage<'a>) {
         assert!(std::ptr::eq(self.layout, child.layout));
         let (id, _) = self.list_binding(slot).expect("expected list");
+        self.lend(id, child);
+    }
+    pub fn lend(&mut self, id: usize, child: &mut Storage<'a>) {
         std::mem::swap(&mut *self.domains[id].data, child);
+    }
+    pub fn items(&mut self, id: usize) -> &mut Storage<'a> {
+        &mut self.domains[id].data
     }
     pub fn project_list(&mut self, slot: Slot, source: Slot, item: Slot) {
         let (id, _) = self.list_binding(source).expect("expected list");
@@ -1364,7 +1465,14 @@ impl<'a> Storage<'a> {
             let cells = cache.get_or_init(|| (0..self.rows).map(|_| OnceCell::new()).collect());
             return cells[row]
                 .get_or_init(|| {
-                    let v = self.owned(s, row, None);
+                    let v = match self.shared.filter(|v| v.0 == s) {
+                        Some((_, true)) => self.beneath::<true>(s, row).own(),
+                        Some(_) if !self.patched[s.index()] => {
+                            let v = self.owned(s, row, None).materialize();
+                            v.depth_clone(1).into()
+                        }
+                        _ => self.owned(s, row, None),
+                    };
                     (!matches!(v, ValueRef::Missing)).then(|| v.materialize())
                 })
                 .clone()

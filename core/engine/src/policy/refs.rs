@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use ahash::{HashMap, HashMapExt};
 use zen_expression::variable::Variable;
+use zen_types::{symbol::Symbol, view::ValueRef};
 
 pub struct RefPoolIndex {
     by_target: HashMap<Arc<str>, HashMap<Rc<str>, Variable>>,
@@ -38,5 +39,31 @@ impl RefPoolIndex {
 
     pub fn pool_for(&self, target: &str) -> Option<&HashMap<Rc<str>, Variable>> {
         self.by_target.get(target)
+    }
+}
+
+pub(crate) struct Pools(HashMap<Arc<str>, HashMap<Symbol, usize>>);
+
+impl Pools {
+    pub(crate) fn new(input: &ValueRef<'_>, targets: &[Arc<str>]) -> Self {
+        Self(
+            targets
+                .iter()
+                .map(|target| {
+                    let pool = input.field(target);
+                    let len = pool.list_len().unwrap_or(0);
+                    let mut ids = HashMap::with_capacity(len);
+                    ids.extend((0..len).filter_map(|i| match pool.element(i).field("id") {
+                        ValueRef::String(id) => Some((id, i)),
+                        id => Some((id.text()?.into(), i)),
+                    }));
+                    (target.clone(), ids)
+                })
+                .collect(),
+        )
+    }
+
+    pub(crate) fn find(&self, target: &str, id: &str) -> Option<usize> {
+        self.0.get(target)?.get(id).copied()
     }
 }

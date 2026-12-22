@@ -1,49 +1,32 @@
 use super::*;
-use crate::policy::{evaluator::StoreOps, refs::RefPoolIndex};
+use crate::policy::refs::Pools;
 use matching::Pick;
 
 impl<'a> Frame<'a> {
     pub(super) fn admit(&mut self, p: &Policy, cx: &mut Context) {
         let schema = &p.schema.input_schema;
-        let refs = &p.schema.reference_fields;
         let n = self.data.len();
-        let typed = matches!(self.data.input(Slot::ROOT),Some(Column::Struct(c)) if schema.accepts_columns(c));
+        let typed = p.references.is_empty()
+            && matches!(self.data.input(Slot::ROOT),Some(Column::Struct(c)) if schema.accepts_columns(c));
         let mut converted = vec![];
-        if !typed || !refs.is_empty() || p.members {
-            for r in 0..n {
-                let raw = self.data.at(Slot::ROOT, r);
-                cx.observe(|d| d.records += 1);
-                let input = raw.materialize();
-                let dates = schema.convert_dates(&input);
-                let store = dates.as_ref().unwrap_or(&input);
-                let errors = schema.validate(store);
-                if !errors.is_empty() {
-                    self.fail(
-                        r,
-                        EvaluationError::Policy(PolicyError::InputValidationFailed { errors }),
-                    );
-                    continue;
-                }
-                if !refs.is_empty() {
-                    let store = store.deep_clone();
-                    let index =
-                        RefPoolIndex::from_input(&store, refs.iter().map(|f| f.target.clone()));
-                    store.hydrate_references(refs, &index);
-                    converted.push((r, store));
-                } else if p.members {
-                    // A computed list can alias members subsequently written in
-                    // another block. Establish isolation once before those reads.
-                    converted.push((
-                        r,
-                        if matches!(raw, Cell::Json(_)) {
-                            store.clone()
-                        } else {
-                            store.deep_clone()
-                        },
-                    ));
-                } else if let Some(v) = dates {
-                    converted.push((r, v))
-                }
+        let mut pools = vec![];
+        for r in 0..if typed { 0 } else { n } {
+            let raw = self.data.at(Slot::ROOT, r);
+            pools.push(Pools::new(&raw, &p.pools));
+            if schema.accepts(&raw, &pools[r]) {
+                continue;
+            }
+            cx.observe(|d| d.records += 1);
+            let input = raw.materialize();
+            let dates = schema.convert_dates(&input);
+            let errors = schema.validate(dates.as_ref().unwrap_or(&input));
+            if !errors.is_empty() {
+                self.fail(
+                    r,
+                    EvaluationError::Policy(PolicyError::InputValidationFailed { errors }),
+                );
+            } else if let Some(v) = dates {
+                converted.push((r, v))
             }
         }
         if !converted.is_empty() {
@@ -55,6 +38,40 @@ impl<'a> Frame<'a> {
             }
             self.publish(Slot::ROOT, out)
         }
+        let pooled = |t: &Table| p.references.iter().any(|f| f.pool == t.source);
+        for &i in p.written.iter().filter(|&&i| pooled(&p.tables[i])) {
+            self.table(p, i, cx);
+        }
+        for field in &p.references {
+            let mut out = self.data.buffer();
+            out.values().extend((0..n).map(|r| {
+                let resolve = |v: Cell<'a>| {
+                    let found = v.text().and_then(|id| pools[r].find(&field.target, id));
+                    found.map_or(v, |i| {
+                        (self.data.element(field.pool, r, i))
+                            .unwrap_or_else(|| self.data.at(field.pool, r).element(i))
+                    })
+                };
+                let v = self.data.at(field.slot, r);
+                match v.list_len().filter(|_| field.array) {
+                    Some(len) => Variable::from_array(
+                        (0..len)
+                            .map(|i| resolve(v.element(i)).materialize())
+                            .collect(),
+                    )
+                    .into(),
+                    None if field.array => v,
+                    None => resolve(v),
+                }
+            }));
+            self.publish(field.slot, out)
+        }
+        self.require(p);
+        for &i in p.written.iter().filter(|&&i| !pooled(&p.tables[i])) {
+            self.table(p, i, cx);
+        }
+    }
+    fn require(&mut self, p: &Policy) {
         let dense = |slots: &[Slot]| {
             slots.iter().all(|&s| {
                 matches!(
@@ -75,7 +92,7 @@ impl<'a> Frame<'a> {
         {
             return;
         }
-        for r in 0..n {
+        for r in 0..self.data.len() {
             let missing = |steps: &[Slot]| {
                 for &slot in steps {
                     let parent = self.data.layout()[slot].parent;
@@ -120,6 +137,9 @@ impl<'a> Frame<'a> {
             }
         }
         self.visited = visited;
+        for members in &self.members {
+            self.data.items(members.id).unshare()
+        }
     }
     fn demand(
         &mut self,
@@ -159,7 +179,7 @@ impl<'a> Frame<'a> {
             return;
         }
         if let Some(member) = &b.member {
-            self.members(p, b, member, &active, visited, cx);
+            self.member(p, b, member, &active, visited, cx);
             return;
         }
         let mut picks = if let Op::Switch(s) = &b.op {
@@ -182,13 +202,13 @@ impl<'a> Frame<'a> {
         s: &Switch,
         picks: &[Pick],
         rows: &[usize],
-        offsets: Option<(&[usize], bool)>,
+        table: Option<usize>,
         visited: &mut [Vec<bool>],
         cx: &mut Context,
     ) {
         let mut waves: Vec<Vec<(BlockId, Vec<usize>)>> = Vec::new();
         let mut writers = Vec::new();
-        for (i, &r) in rows.iter().enumerate().filter(|(_, r)| self.live(**r)) {
+        for &r in rows.iter().filter(|r| self.live(**r)) {
             writers.clear();
             let mut add = |read: &Read| {
                 for &id in &read.writers {
@@ -197,9 +217,8 @@ impl<'a> Frame<'a> {
                     }
                 }
             };
-            if let Some((o, absolute)) = offsets {
-                let index = if absolute { r } else { i };
-                let mut reads: Vec<_> = picks[o[index]..o[index + 1]]
+            if let Some(k) = table {
+                let mut reads: Vec<_> = picks[self.members[k].spans[r].0.clone()]
                     .iter()
                     .flat_map(|pick| pick.reads(s))
                     .collect();
@@ -289,9 +308,7 @@ impl<'a> Frame<'a> {
             }
         }
     }
-    // Select across the entire member domain first. Demand matched dependencies
-    // in parent space, then refresh the bindings before publishing member writes.
-    fn members(
+    fn member(
         &mut self,
         p: &Policy,
         b: &Block,
@@ -300,377 +317,240 @@ impl<'a> Frame<'a> {
         visited: &mut [Vec<bool>],
         cx: &mut Context,
     ) {
-        if let Some(inputs) = &m.parents {
-            let k = self.member_domain(m, cx);
-            let exceptions = self.data.list_rows(m.source).unwrap().3;
-            if exceptions.is_empty() {
-                self.member_block(k, p, b, m, inputs, rows, visited, cx);
-                return;
-            }
-            let irregular = |r: &usize| {
-                exceptions
-                    .binary_search_by_key(r, |v| v.0)
-                    .ok()
-                    .is_some_and(|i| !exceptions[i].1.is_null())
-            };
-            let extra: Vec<_> = rows.iter().copied().filter(irregular).collect();
-            if !extra.is_empty() && p.blocks.iter().any(|b| b.effects != 0) {
-                // Conditional dependencies may be observable. Never reorder
-                // different requests around an exceptional member in this case.
-                let mut exceptional = extra.iter().peekable();
-                for &r in rows {
-                    if exceptional.next_if(|&&id| id == r).is_some() {
-                        self.reconstruct(p, b, m, &[r], visited, cx)
-                    } else {
-                        self.member_block(k, p, b, m, inputs, &[r], visited, cx)
-                    }
-                }
-            } else {
-                // The exceptional ranges are empty, so the entire regular
-                // domain still forms one submission even with holes.
-                self.member_block(k, p, b, m, inputs, rows, visited, cx);
-                if !extra.is_empty() {
-                    self.reconstruct(p, b, m, &extra, visited, cx)
-                }
-            }
-        } else {
-            self.reconstruct(p, b, m, rows, visited, cx)
-        }
-    }
-    fn reconstruct(
-        &mut self,
-        p: &Policy,
-        b: &Block,
-        m: &Member,
-        rows: &[usize],
-        visited: &mut [Vec<bool>],
-        cx: &mut Context,
-    ) {
-        cx.observe(|d| d.member_fallbacks += 1);
-        let mut offsets = vec![0];
-        let mut parents = vec![];
-        let mut single = vec![];
-        for &r in rows {
-            let v = self.data.at(m.source, r);
-            single.push(v.is_record());
-            parents.resize(
-                parents.len() + v.list_len().unwrap_or(v.is_record() as usize),
-                r,
-            );
-            offsets.push(parents.len());
-        }
-        if parents.is_empty() {
+        let Some(k) = self.table(p, m.table, cx) else {
+            return;
+        };
+        let table = &p.tables[m.table];
+        let id = self.members[k].id;
+        let spans = |f: &Self, r: usize| f.members[k].spans[r].0.clone();
+        let mut selected: Vec<_> = rows.iter().flat_map(|&r| spans(self, r)).collect();
+        selected.sort_unstable();
+        if selected.is_empty() {
             return;
         }
-        let mut child = self.take_child();
-        child.start_child(parents.len(), cx);
-        let domain: Vec<_> = (0..parents.len()).collect();
-        let bind = |parent: &Self, child: &mut Self| {
-            let mut root = child.data.buffer();
-            let mut entity = child.data.buffer();
-            let base = root.values();
-            let members = entity.values();
-            for (k, &r) in rows.iter().enumerate() {
-                let env = parent.data.at(Slot::ROOT, r);
-                let items = parent.data.at(m.source, r);
-                for i in offsets[k]..offsets[k + 1] {
-                    base.push(env.clone());
-                    let item = if single[k] {
-                        items.clone()
-                    } else {
-                        items.element(i - offsets[k])
-                    };
-                    members.push(if let Some((name, source)) = &m.owner {
-                        if item.is_record() && matches!(item.field(name), Cell::Missing) {
-                            let wrapped = item.materialize().depth_clone(1);
-                            wrapped.dot_insert(name, parent.data.at(*source, r).materialize());
-                            wrapped.into()
-                        } else {
-                            item
-                        }
-                    } else {
-                        item
-                    })
+        self.bind(k, table, b, m, cx);
+        self.data.lend(id, &mut self.members[k].frame.data);
+        let mut picks = vec![];
+        if let Op::Switch(s) = &b.op {
+            let frame = &mut self.members[k].frame;
+            picks = frame.select(s, &selected, Site::Policy(b), cx);
+            self.data.lend(id, &mut frame.data);
+            if frame.failed > 0 {
+                for &r in rows {
+                    let span = spans(self, r);
+                    let mut errors = self.members[k].frame.errors[span].iter_mut();
+                    if let Some(err) = errors.find_map(Option::take) {
+                        self.fail(r, *err)
+                    }
                 }
             }
-            child.publish(Slot::ROOT, root);
-            child.publish(m.entity, entity)
-        };
-        bind(self, &mut child);
-        let mut picks = if let Op::Switch(s) = &b.op {
-            let picks = child.select(s, &domain, Site::Policy(b), cx);
-            for (k, &r) in rows.iter().enumerate() {
-                let range = offsets[k]..offsets[k + 1];
-                if let Some(err) = range.clone().find_map(|i| child.errors[i].take()) {
-                    self.fail(r, *err);
-                    continue;
+            self.conditional(p, s, &picks, rows, Some(k), visited, cx);
+            self.bind(k, table, b, m, cx);
+            self.data.lend(id, &mut self.members[k].frame.data);
+        }
+        let state = &mut self.members[k];
+        if self.failed > 0 {
+            selected.retain(|&i| self.errors[state.parents[i]].is_none())
+        }
+        state.frame.block(p, b, &selected, &mut picks, cx);
+        if let (true, Some(name)) = (cx.mutable, &table.owner) {
+            let data = &state.frame.data;
+            let kept = |key: &str| {
+                let field =
+                    |s: Slot| matches!(&data.layout()[s].step, Step::Field(f) if **f == *key);
+                *key == **name || m.writes.iter().any(|&item| field(item))
+            };
+            for &i in &selected {
+                let [item, entity] =
+                    [table.item, table.entity].map(|s| data.at(s, i).materialize().as_object());
+                if let (Some(item), Some(entity)) = (item, entity) {
+                    let fields = entity.borrow().clone();
+                    let mut item = item.borrow_mut();
+                    for (key, v) in fields.iter().filter(|(k, _)| !kept(k.as_str())) {
+                        item.insert(key.clone(), v.shallow_clone());
+                    }
                 }
             }
-            self.conditional(p, s, &picks, rows, Some((&offsets, false)), visited, cx);
-            bind(self, &mut child);
-            picks
+        }
+        for &item in &m.writes {
+            state.frame.write(item, &state.bare, |_, _| Cell::Missing)
+        }
+        self.data.lend(id, &mut state.frame.data);
+        if state.frame.failed > 0 || cx.options.trace {
+            for &r in rows {
+                let state = &mut self.members[k];
+                let (span, single) = state.spans[r].clone();
+                let mut records = vec![];
+                for i in span {
+                    if let Some(err) = state.frame.errors[i].take() {
+                        self.fail(r, *err);
+                        break;
+                    }
+                    if cx.options.trace {
+                        records.extend(state.frame.traces[i].take_execution())
+                    }
+                }
+                if !records.is_empty() {
+                    let event = Execution::members(&table.path, single, records);
+                    self.traces[r].record(Event::Execution(event))
+                }
+            }
+        }
+        let escaped = self.data.items(id).escaped();
+        for members in &mut self.members {
+            members.release(
+                self.data.layout(),
+                if escaped { Slot::ROOT } else { table.source },
+            )
+        }
+    }
+    fn table(&mut self, p: &Policy, index: usize, cx: &mut Context) -> Option<usize> {
+        if let Some(k) = self.members.iter().position(|m| m.table == index) {
+            return Some(k);
+        }
+        let table = &p.tables[index];
+        let n = self.data.len();
+        let mut frame = self.take_child();
+        let mut items = frame.data.buffer();
+        let mut offsets = vec![0];
+        let mut absent = vec![];
+        let mut singles = vec![];
+        let direct = (self.data.input(table.source).and_then(Column::items))
+            .filter(|(o, c)| matches!(c, Column::Struct(_)) && o.len() == n + 1);
+        let values = items.values();
+        if let Some((o, _)) = direct {
+            offsets = o.to_vec()
         } else {
-            vec![]
-        };
-        let live: Vec<_> = domain
-            .into_iter()
-            .filter(|&i| self.live(parents[i]))
-            .collect();
-        child.block(p, b, &live, &mut picks, cx);
-        let mut output = self.data.buffer();
-        let dst = output.values();
-        for (k, &r) in rows.iter().enumerate() {
-            let source = self.data.at(m.source, r);
-            let mut values = vec![];
-            let mut records = vec![];
-            for i in offsets[k]..offsets[k + 1] {
-                if let Some(err) = child.errors[i].take() {
-                    self.fail(r, *err);
-                    break;
-                }
-                let v = child.data.at(m.entity, i).materialize();
-                if let Some((name, _)) = &m.owner {
-                    let old = if single[k] {
-                        source.clone()
-                    } else {
-                        source.element(i - offsets[k])
-                    };
-                    if matches!(old.field(name), Cell::Missing) {
-                        if let Some(obj) = v.as_object() {
-                            obj.borrow_mut().remove_str(name);
-                        }
-                    }
-                }
-                cx.observe(|d| d.records += 1);
-                // Only an escaping alias needs identity-preserving mutation.
-                // Irregular lists can enter here directly from borrowed columns.
-                if m.parents.is_none() && matches!(&source, Cell::Owned(_)) {
-                    let old = if single[k] {
-                        source.clone()
-                    } else {
-                        source.element(i - offsets[k])
-                    }
-                    .materialize();
-                    if let (Some(dst), Some(src)) = (old.as_object(), v.as_object()) {
-                        let fields = src.borrow().clone();
-                        *dst.borrow_mut() = fields;
-                        values.push(old);
-                    } else {
-                        values.push(v)
-                    }
+            for r in 0..n {
+                let v = self.data.at(table.source, r);
+                if let Some(len) = v.list_len() {
+                    values.extend((0..len).map(|i| v.element(i)))
                 } else {
-                    values.push(v)
-                }
-                if cx.options.trace {
-                    if let Some(record) = child.traces[i].take_execution() {
-                        records.push(record)
+                    if v.is_record() {
+                        singles.push((absent.len(), v.clone()))
                     }
+                    absent.push((r, v))
                 }
+                offsets.push(values.len())
             }
-            if !records.is_empty() {
-                self.traces[r].record(Event::Execution(Execution::members(m, single[k], records)))
+            values.extend(singles.iter().map(|v| v.1.clone()))
+        }
+        let len = offsets[n] + singles.len();
+        if len == 0 {
+            self.children.push(frame);
+            return None;
+        }
+        let bare = (values.iter().enumerate())
+            .filter_map(|(i, v)| (!v.is_record()).then_some(i))
+            .collect();
+        frame.start_child(len, cx);
+        match direct {
+            Some((_, column)) => frame.data.bind(table.item, *column),
+            None => frame.data.set(table.item, items),
+        }
+        frame.data.share(table.item, cx.mutable);
+        let mut spans: Vec<_> = offsets.windows(2).map(|w| (w[0]..w[1], false)).collect();
+        for (i, &(k, _)) in (offsets[n]..).zip(&singles) {
+            let (r, v) = &mut absent[k];
+            *v = frame.data.at(table.item, i);
+            spans[*r] = (i..i + 1, true)
+        }
+        let mut parents = vec![0; len];
+        for (r, (span, _)) in spans.iter().enumerate() {
+            parents[span.clone()].fill(r)
+        }
+        let id = self.data.adopt(offsets, &mut frame.data);
+        if !cx.mutable {
+            self.data.bind_list(table.source, id, table.item);
+            self.data.list_exceptions(table.source, absent);
+        }
+        self.members.push(Members {
+            table: index,
+            id,
+            parents: parents.into(),
+            spans,
+            bare,
+            bound: vec![],
+            frame,
+        });
+        Some(self.members.len() - 1)
+    }
+    fn bind(&mut self, k: usize, table: &Table, b: &Block, m: &Member, cx: &Context) {
+        let layout = self.data.layout();
+        let state = &mut self.members[k];
+        let entity = |s: Slot| s == table.entity || layout.ancestors(s).any(|a| a == table.entity);
+        let traced = (b.operands.iter())
+            .map(|(_, slot)| slot)
+            .filter(|&&s| cx.options.trace && !entity(s));
+        if cx.mutable {
+            state.bound.clear()
+        }
+        for &slot in m.parents.iter().chain(traced) {
+            if state.claim(layout, slot, slot, Slot::ROOT) {
+                self.data.bind_items(state.id, slot, slot, &state.parents)
             }
-            dst.push(if single[k] {
-                values.pop().unwrap_or_default().into()
-            } else if source.list_len().is_some() {
-                Variable::from_array(values).into()
-            } else {
-                source
-            });
         }
-        if m.parents.is_some() {
-            self.data.replace_list_exceptions(m.source, rows, &output);
-            self.data.recycle(output);
-            self.changed(m.source)
-        } else {
-            self.scatter(m.source, rows, output);
+        let items = self.data.items(state.id);
+        if let (true, Some(name)) = (cx.mutable, &table.owner) {
+            let owner = layout[table.source].parent;
+            let mut wrapped = items.buffer();
+            let own: Vec<_> = (0..items.len()).map(|i| items.at(table.item, i)).collect();
+            wrapped
+                .values()
+                .extend(own.into_iter().zip(&*state.parents).map(|(v, &r)| {
+                    if !v.is_record() || !matches!(v.field(name), Cell::Missing) {
+                        return v;
+                    }
+                    let object = v.materialize().depth_clone(1);
+                    object.dot_insert(name, self.data.at(owner, r).materialize());
+                    object.into()
+                }));
+            self.data.items(state.id).set(table.entity, wrapped);
+            return;
         }
-        self.children.push(child);
+        items.forward(table.entity, table.item);
+        for &(view, item, parent) in &m.owners {
+            if !state.claim(layout, view, parent, table.entity) {
+                continue;
+            }
+            self.data.bind_items(state.id, view, parent, &state.parents);
+            let items = self.data.items(state.id);
+            let own: Vec<_> = (0..items.len())
+                .filter(|&i| {
+                    let v = items.observe(table.item, i);
+                    let name = table.owner.as_ref().expect("owner");
+                    !v.is_record() || !matches!(v.field(name), Cell::Missing)
+                })
+                .collect();
+            items.write(view, &own, |data, i| data.at(item, i))
+        }
     }
 }
 
-// Offsets and the published fields live in Storage. The execution frame
-// borrows the list back for one block and returns it before demanding a
-// conditional writer, which may itself work on this same domain.
 pub(super) struct Members<'a> {
-    source: Slot,
+    table: usize,
+    id: usize,
     parents: std::rc::Rc<[usize]>,
-    all: Vec<usize>,
-    bound: Vec<Slot>,
+    spans: Vec<(std::ops::Range<usize>, bool)>,
+    bare: Vec<usize>,
+    bound: Vec<(Slot, Slot)>,
     pub(super) frame: Box<Frame<'a>>,
 }
-impl<'a> Members<'a> {
-    pub(super) fn invalidate(&mut self, layout: &Slots, write: Slot) {
-        self.bound.retain(|&s| {
+impl Members<'_> {
+    pub(super) fn release(&mut self, layout: &Slots, write: Slot) {
+        self.bound.retain(|&(_, s)| {
             s != write
                 && !layout.ancestors(s).any(|a| a == write)
                 && !layout.ancestors(write).any(|a| a == s)
         })
     }
-    fn bind(&mut self, parent: &Storage<'a>, inputs: &[Slot]) {
-        for &slot in inputs {
-            if self.bound.contains(&slot) {
-                continue;
-            }
-            self.frame.data.bind_parent(slot, parent, &self.parents);
-            self.frame.changed(slot);
-            self.bound.push(slot);
+    fn claim(&mut self, layout: &Slots, slot: Slot, source: Slot, root: Slot) -> bool {
+        let within = |a: Slot, b: Slot| a == b || layout.ancestors(a).any(|s| s == b);
+        if (self.bound.iter()).any(|&(b, _)| within(slot, b) && within(b, root)) {
+            return false;
         }
-    }
-}
-impl<'a> Frame<'a> {
-    fn member_domain(&mut self, m: &Member, cx: &mut Context) -> usize {
-        if let Some(k) = self.members.iter().position(|s| s.source == m.source) {
-            return k;
-        }
-        let n = self.data.len();
-        let mut offsets = vec![0];
-        let mut absent = vec![];
-        let mut frame = self.take_child();
-        let direct = match self.data.input(m.source).and_then(Column::items) {
-            Some((o, c)) if matches!(c, Column::Struct(_)) && o.len() == n + 1 => {
-                offsets = o.to_vec();
-                Ok(*c)
-            }
-            _ => {
-                let mut items = frame.data.buffer();
-                let dst = items.values();
-                for r in 0..n {
-                    let v = self.data.at(m.source, r);
-                    if let Some(len) = v.list_len() {
-                        let start = dst.len();
-                        for j in 0..len {
-                            let item = v.element(j);
-                            if !item.is_record() {
-                                dst.truncate(start);
-                                absent.push((r, v));
-                                break;
-                            }
-                            dst.push(item)
-                        }
-                    } else {
-                        absent.push((r, v))
-                    }
-                    offsets.push(dst.len())
-                }
-                Err(items)
-            }
-        };
-        let len = offsets[n];
-        frame.start_child(len, cx);
-        match direct {
-            Ok(column) => frame.data.bind(m.entity, column),
-            Err(items) => frame.publish(m.entity, items),
-        }
-        let mut parents = Vec::with_capacity(len);
-        for (r, &end) in offsets[1..].iter().enumerate() {
-            parents.resize(end, r)
-        }
-        self.data
-            .publish_list(m.source, offsets, &mut frame.data, m.entity);
-        if !absent.is_empty() {
-            self.data.list_exceptions(m.source, absent)
-        }
-        let index = self.members.len();
-        self.members.push(Members {
-            source: m.source,
-            parents: parents.into(),
-            all: (0..len).collect(),
-            bound: vec![],
-            frame,
-        });
-        index
-    }
-
-    fn member_block(
-        &mut self,
-        k: usize,
-        p: &Policy,
-        b: &Block,
-        m: &Member,
-        inputs: &[Slot],
-        rows: &[usize],
-        visited: &mut [Vec<bool>],
-        cx: &mut Context,
-    ) {
-        let offsets = self.data.list_offsets(m.source).expect("linked collection");
-        let state = &mut self.members[k];
-        let selected = if rows.len() == self.data.len() {
-            None
-        } else {
-            Some(
-                rows.iter()
-                    .flat_map(|&r| offsets[r]..offsets[r + 1])
-                    .collect::<Vec<_>>(),
-            )
-        };
-        if selected.as_deref().unwrap_or(&state.all).is_empty() {
-            return;
-        }
-        self.data.exchange_list(m.source, &mut state.frame.data);
-        state.bind(&self.data, inputs);
-        let mut picks = if let Op::Switch(s) = &b.op {
-            let picks = state.frame.select(
-                s,
-                selected.as_deref().unwrap_or(&state.all),
-                Site::Policy(b),
-                cx,
-            );
-            self.data.exchange_list(m.source, &mut state.frame.data);
-            let offsets = self
-                .data
-                .list_offsets(m.source)
-                .expect("linked collection")
-                .to_vec();
-            if state.frame.failed > 0 {
-                for &r in rows {
-                    if let Some(err) = (offsets[r]..offsets[r + 1])
-                        .find_map(|i| self.members[k].frame.errors[i].take())
-                    {
-                        self.fail(r, *err)
-                    }
-                }
-            }
-            self.conditional(p, s, &picks, rows, Some((&offsets, true)), visited, cx);
-            let state = &mut self.members[k];
-            self.data.exchange_list(m.source, &mut state.frame.data);
-            state.bind(&self.data, inputs);
-            picks
-        } else {
-            vec![]
-        };
-        let state = &mut self.members[k];
-        let mut domain = std::borrow::Cow::Borrowed(selected.as_deref().unwrap_or(&state.all));
-        if self.failed > 0 && !picks.is_empty() {
-            domain
-                .to_mut()
-                .retain(|&i| self.errors[state.parents[i]].is_none());
-        }
-        state.frame.block(p, b, &domain, &mut picks, cx);
-        self.data.exchange_list(m.source, &mut state.frame.data);
-        if state.frame.failed > 0 || cx.options.trace {
-            let offsets = self.data.list_offsets(m.source).expect("linked collection");
-            for &r in rows {
-                let mut records = vec![];
-                for i in offsets[r]..offsets[r + 1] {
-                    if let Some(err) = state.frame.errors[i].take() {
-                        if self.errors[r].is_none() {
-                            self.errors[r] = Some(err);
-                            self.failed += 1
-                        }
-                        break;
-                    }
-                    if cx.options.trace {
-                        if let Some(event) = state.frame.traces[i].take_execution() {
-                            records.push(event)
-                        }
-                    }
-                }
-                if !records.is_empty() {
-                    self.traces[r].record(Event::Execution(Execution::members(m, false, records)))
-                }
-            }
-        }
-        self.changed(m.source);
+        self.bound.retain(|&(b, _)| !within(b, slot));
+        self.bound.push((slot, source));
+        true
     }
 }

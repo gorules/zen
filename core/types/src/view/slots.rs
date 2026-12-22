@@ -123,6 +123,18 @@ impl Slots {
         name.split('.')
             .fold(Slot::ROOT, |s, key| self.field(s, key))
     }
+    pub fn fields(&self, root: Slot) -> Vec<(Slot, Slot, Step)> {
+        self.descendants(root)
+            .map(|s| (s, self[s].parent, self[s].step.clone()))
+            .collect()
+    }
+    pub fn adopt(&mut self, target: Slot, root: Slot, fields: &[(Slot, Slot, Step)]) {
+        let mut addresses = ahash::HashMap::from_iter([(root, target)]);
+        for (slot, parent, step) in fields {
+            let address = self.add(addresses[parent], step.clone());
+            addresses.insert(*slot, address);
+        }
+    }
     /// A grouped result only stores its item fields. It does not need a
     /// second copy of the enclosing program's slot buffers.
     pub fn collection<'b>(&mut self, slot: Slot, paths: impl IntoIterator<Item = &'b str>) {

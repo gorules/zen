@@ -152,7 +152,6 @@ impl Compiler {
             id,
             site,
             predicate: None,
-            binding: None,
             projection,
             ordered,
             uses_dollar,
@@ -221,6 +220,7 @@ impl Compiler {
                     .collect();
                 Case {
                     duplicates: 0,
+                    shares: None,
                     keyed: false,
                     tests,
                     values,
@@ -290,7 +290,6 @@ impl Compiler {
             outputs,
             cases,
             dispatch: None,
-            group_values: false,
         }
     }
 }

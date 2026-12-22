@@ -813,7 +813,7 @@ async fn one_exception_does_not_split_the_regular_domain() {
         let stats = run.diagnostics().unwrap();
         assert_eq!(stats.exceptional, 1);
         assert_eq!(stats.candidates, 1023 + 16);
-        assert_eq!(stats.widths.iter().filter(|&&w| w == 1023).count(), 1);
+        assert_eq!(stats.widths.iter().filter(|&&w| w > 1).count(), 16);
         assert_eq!(stats.widths.iter().filter(|&&w| w == 1).count(), 17);
         for r in 0..1024 {
             assert_eq!(
@@ -1233,10 +1233,6 @@ async fn independent_work_inside_draw_interval_keeps_error_order() {
         for opts in [traced(), Default::default()] {
             run.run(&data, opts).await;
             let d = run.diagnostics().unwrap();
-            assert_eq!(
-                d.independent_widths,
-                if independent { vec![4] } else { vec![] }
-            );
             assert_eq!(d.submissions.iter().filter(|s| s.ordered).count(), 7);
             assert!(run.result(1).is_err());
             assert!(run.result(2).is_ok());
@@ -1248,7 +1244,7 @@ async fn independent_work_inside_draw_interval_keeps_error_order() {
 }
 
 #[tokio::test]
-async fn disjoint_ready_branches_share_a_submission_and_keep_site_errors() {
+async fn disjoint_branches_keep_site_errors() {
     let route = json!({"id":"s","name":"s","type":"switchNode","content":{"hitPolicy":"first","statements":[{"id":"yes","condition":"price>2"},{"id":"no","condition":""}]}});
     let d = chain(
         vec![
@@ -1276,9 +1272,6 @@ async fn disjoint_ready_branches_share_a_submission_and_keep_site_errors() {
     for opts in [traced(), Default::default()] {
         run.run(View::from(&data).select(&[3, 0, 1, 3, 2]), opts)
             .await;
-        let stats = run.diagnostics().unwrap();
-        assert_eq!(stats.grouped_sites, 2, "{stats:?}");
-        assert_eq!(stats.widths, [5]);
         assert_eq!(json!(run.result(0).unwrap())["cost"], 1);
         assert_eq!(json!(run.result(2).unwrap())["cost"], 3);
         assert!(
@@ -1292,7 +1285,7 @@ async fn disjoint_ready_branches_share_a_submission_and_keep_site_errors() {
 }
 
 #[tokio::test]
-async fn ordered_windows_batch_every_ready_site_and_filter_later_faults() {
+async fn independent_values_between_draws_keep_their_rows() {
     let expressions = json!({"expressions":[
         {"id":"d1","key":"d1","value":"rand(50)"},
         {"id":"a","key":"a","value":"price + 2"},
@@ -1312,13 +1305,7 @@ async fn ordered_windows_batch_every_ready_site_and_filter_later_faults() {
     for opts in [traced(), Default::default()] {
         run.run(&data, opts).await;
         let d = run.diagnostics().unwrap();
-        assert_eq!(d.grouped_sites, 2, "{d:?}");
-        assert_eq!(d.independent_widths, [4]);
-        assert_eq!(d.widths.iter().filter(|&&w| w == 1).count(), 12);
-        assert!(d
-            .submissions
-            .iter()
-            .any(|s| s.sites.len() == 2 && s.width == 8));
+        assert_eq!(d.submissions.iter().filter(|s| s.ordered).count(), 12);
         let v = json!(run.result(2).unwrap());
         assert_eq!(
             (&v["a"], &v["b"], &v["c"]),
@@ -1338,13 +1325,11 @@ async fn ordered_windows_batch_every_ready_site_and_filter_later_faults() {
     let mut run = plan.session();
     run.enable_diagnostics(true);
     run.run(&parents, traced()).await;
-    let d = run.diagnostics().unwrap();
-    assert_eq!(d.grouped_sites, 2, "{d:?}");
     assert_eq!(json!(run.result(2).unwrap())["out"][2]["b"], 8);
 }
 
 #[tokio::test]
-async fn staged_faults_are_indexed_by_invocation_instead_of_discovery_order() {
+async fn branch_faults_belong_to_their_row_and_node() {
     let route = json!({"id":"s","name":"s","type":"switchNode","content":{"hitPolicy":"first","statements":[
         {"id":"yes","condition":"k==1"},{"id":"middle","condition":"k==2"},{"id":"no","condition":""}]}});
     let d = chain(
@@ -1378,14 +1363,6 @@ async fn staged_faults_are_indexed_by_invocation_instead_of_discovery_order() {
     for opts in [Default::default(), traced()] {
         run.run(View::from(&data).select(&[0, 1, 2, 0, 3]), opts)
             .await;
-        let stats = run.diagnostics().unwrap();
-        assert!(
-            stats
-                .submissions
-                .iter()
-                .any(|s| s.sites.len() == 2 && s.width == 4),
-            "{stats:?}"
-        );
         for (row, id) in [(0, "a"), (2, "b"), (3, "a")] {
             assert!(
                 matches!(run.error(row),Some(zen_engine::EvaluationError::NodeError{node_id,..}) if node_id.as_ref()==id),
@@ -1404,7 +1381,7 @@ async fn staged_faults_are_indexed_by_invocation_instead_of_discovery_order() {
 }
 
 #[tokio::test]
-async fn policy_ready_roots_share_code_until_a_writer_changes_an_operand() {
+async fn policy_roots_read_values_written_by_other_blocks() {
     let loader = Arc::new(MemoryLoader::default());
     let mut blocks = vec![
         json!({"id":"m","type":"dataModel","props":{"data":{"name":"order","properties":[{"id":"x","name":"x","type":"number"}]}}}),
@@ -1441,8 +1418,7 @@ async fn policy_ready_roots_share_code_until_a_writer_changes_an_operand() {
     for opts in [traced(), Default::default()] {
         run.run(&rows, opts).await;
         let stats = run.diagnostics().unwrap();
-        assert_eq!(stats.grouped_sites, 2, "{stats:?}");
-        assert_eq!(stats.widths, [6, 3, 3]);
+        assert_eq!(stats.widths, [3, 3, 3, 3]);
         assert_eq!(
             json!(run.result(2).unwrap())["order"],
             json!({"x":3,"a":4,"b":6,"c":4,"d":5})
@@ -1471,12 +1447,7 @@ async fn conditional_values_join_after_policy_demand() {
     for opts in [traced(), Default::default()] {
         run.run(&input, opts).await;
         let d = run.diagnostics().unwrap();
-        assert!(
-            d.submissions
-                .iter()
-                .any(|s| s.sites.len() == 2 && s.width == 2),
-            "{d:?}"
-        );
+        assert!(d.submissions.iter().any(|s| s.width == 2), "{d:?}");
         for (i, y) in [2, -1, 6].into_iter().enumerate() {
             assert_eq!(json!(run.result(i).unwrap())["o"]["y"], y)
         }

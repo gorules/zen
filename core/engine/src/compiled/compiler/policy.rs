@@ -166,6 +166,7 @@ impl Program {
                                 .collect();
                             Case {
                                 duplicates: 0,
+                                shares: None,
                                 keyed: false,
                                 tests: vec![(!arm.condition.is_empty())
                                     .then(|| compiler.expression(scope, &arm.condition))],
@@ -187,7 +188,6 @@ impl Program {
                         }],
                         cases,
                         dispatch: None,
-                        group_values: false,
                     })
                 }
                 BlockKind::DecisionTable(table) => {
@@ -219,29 +219,8 @@ impl Program {
                 }
             };
             compiler.optimize(&mut op);
-            // After demand, a scalar match/table has at most one selected
-            // writer per row. No row can observe a sibling's publication.
             if let Op::Switch(s) = &mut op {
-                if s.outputs.len() == 1
-                    && !s.outputs[0].collect
-                    && !s.dispatch.as_ref().is_some_and(|d| d.direct.is_some())
-                    && s.cases
-                        .iter()
-                        .flat_map(|c| c.values.iter().flatten())
-                        .all(|v| !v.ordered)
-                {
-                    let mut seen = ahash::HashSet::default();
-                    for v in s
-                        .cases
-                        .iter_mut()
-                        .flat_map(|c| c.values.iter_mut().flatten())
-                    {
-                        v.binding = compiler.binding(v);
-                        if let Some(key) = v.binding {
-                            s.group_values |= !seen.insert(key)
-                        }
-                    }
-                }
+                s.share();
             }
             if let Some(m) = &mut member {
                 m.parents = compiler.member_inputs(m, &op);
@@ -304,25 +283,7 @@ impl Program {
                 (count, true)
             }))
         };
-        let mut seen = ahash::HashSet::default();
-        let windows = compiler.windows(
-            span,
-            roots
-                .iter()
-                .map(|id| {
-                    let b = &blocks[id.0];
-                    if !seen.insert(id.0)
-                        || b.member.is_some()
-                        || b.needs.iter().any(|r| !r.writers.is_empty())
-                    {
-                        return None;
-                    }
-                    b.op.assignments()
-                })
-                .collect(),
-        );
         let body = Body::Policy(Policy {
-            windows,
             span,
             entry: key.into(),
             schema,
@@ -383,6 +344,28 @@ impl Demand<'_> {
     }
 }
 
+impl Switch {
+    // After demand, a scalar match or table has at most one selected writer
+    // per row, so rows picking the same expression can be evaluated together.
+    fn share(&mut self) {
+        let [field] = self.outputs.as_slice() else {
+            return;
+        };
+        let values = || self.cases.iter().flat_map(|c| &c.values).flatten();
+        if field.collect || values().any(|v| v.ordered) {
+            return;
+        }
+        let mut seen = HashMap::default();
+        for (i, case) in self.cases.iter_mut().enumerate() {
+            case.shares = case
+                .values
+                .iter()
+                .flatten()
+                .find(|v| v.records.is_none())
+                .map(|v| *seen.entry(v.id).or_insert(i));
+        }
+    }
+}
 impl Op {
     fn operands(&self, mut visit: impl FnMut(&Expr) -> bool) -> bool {
         match self {

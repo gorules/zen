@@ -39,9 +39,6 @@ struct Context<'s> {
 pub(super) struct Frame<'a> {
     pub(super) data: Storage<'a>,
     vm: lane::Runner<'a>,
-    ready: Vec<execution::Ready<'a>>,
-    staged: Vec<Option<(usize, usize)>>,
-    masks: execution::Masks,
     routing: Vec<scheduler::Routing>,
     members: Vec<demand::Members<'a>>,
     pub(super) errors: Vec<Option<Failure>>,
@@ -160,9 +157,6 @@ impl<'a> Frame<'a> {
         Self {
             data: Storage::new(layout, 0),
             vm: lane::Runner::new(),
-            ready: vec![],
-            staged: vec![],
-            masks: Default::default(),
             routing: vec![],
             members: vec![],
             errors: vec![],
@@ -181,10 +175,6 @@ impl<'a> Frame<'a> {
         self.children
             .extend(self.members.drain(..).rev().map(|m| m.frame));
         self.data.clear(n);
-        if !self.ready.is_empty() {
-            self.staged.fill(None);
-            self.ready.clear()
-        }
         self.failed = 0;
         self.errors.clear();
         self.errors.resize_with(n, || None);

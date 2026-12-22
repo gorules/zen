@@ -190,8 +190,6 @@ async fn compare_group(
         "memberFallbacks": d.member_fallbacks,
         "parentBindings": d.parent_bindings,
         "joinExceptions": d.joined_exceptions,
-        "groupedSites": d.grouped_sites,
-        "independent": d.independent_widths.len(),
         "dependencies": d.dependency_widths.len(),
         "validated": d.validated,
         "fallbacks": d.validation_fallbacks,

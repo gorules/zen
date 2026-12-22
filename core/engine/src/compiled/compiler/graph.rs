@@ -349,6 +349,7 @@ impl Compiler {
                         .iter()
                         .map(|s| Case {
                             duplicates: 0,
+                            shares: None,
                             keyed: false,
                             tests: vec![(!s.condition.is_empty())
                                 .then(|| self.expression(scope, &s.condition))],
@@ -368,7 +369,6 @@ impl Compiler {
                         inputs: vec![],
                         outputs: vec![],
                         dispatch: None,
-                        group_values: false,
                     })
                 }
                 ExpressionNode { content } => {
@@ -621,7 +621,6 @@ impl Compiler {
                 _ => Span::default(),
             };
             nodes.push(Node {
-                windows: vec![],
                 fanout: vec![],
                 connected: match &node.kind {
                     SwitchNode { content }
@@ -720,7 +719,6 @@ impl Compiler {
             }
         }
         Ok(Graph {
-            windows: vec![],
             span: Span::default(),
             visits,
             nodes,
@@ -791,7 +789,7 @@ impl Compiler {
             (node.effects, atomic)
         }));
 
-        self.ready(g);
+        Self::fanout(g);
         removed
     }
 }

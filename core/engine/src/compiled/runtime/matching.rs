@@ -452,17 +452,12 @@ impl<'a> Frame<'a> {
         let mut collected = Collections::default();
         let mut groups = std::collections::BTreeMap::<(usize, usize), Vec<usize>>::new();
         for &r in rows {
-            for &cell in &picks[r].cells {
-                groups.entry(cell).or_default().push(r)
+            for &(i, j) in &picks[r].cells {
+                groups
+                    .entry((s.cases[i].shares.unwrap_or(i), j))
+                    .or_default()
+                    .push(r)
             }
-        }
-        if s.group_values && groups.len() > 1 {
-            self.prepare(
-                groups.iter().filter_map(|(&(i, j), rows)| {
-                    Some((s.cases[i].values[j].as_ref()?, rows.as_slice()))
-                }),
-                cx,
-            )
         }
         for ((i, j), mut active) in groups {
             let field = &s.outputs[j];
@@ -473,10 +468,7 @@ impl<'a> Frame<'a> {
             if active.is_empty() {
                 continue;
             }
-            let mut out = match self.scheduled(value) {
-                Some(k) => self.consume(k, value, &field.target.path, &active, site, None),
-                None => self.eval(value, &active, site, cx),
-            };
+            let mut out = self.eval(value, &active, site, cx);
             out.resolve_missing();
             if field.collect {
                 collected.field(j).collect(&active, &out);

@@ -1,40 +1,5 @@
 use super::*;
 
-// A staged submission may cover several sites, including repeated logical
-// rows. Offsets identify each actual invocation, independent of fault order.
-struct Part {
-    site: usize,
-    start: usize,
-    end: usize,
-}
-pub(super) struct Ready<'a> {
-    parts: Vec<Part>,
-    out: Output<'a>,
-    errors: Vec<(usize, IsolateError)>,
-    steps: Vec<Vec<lane::ExpressionStep>>,
-}
-
-// Generations avoid clearing domain-sized masks between small windows.
-// A frame cannot flush two interleaved windows.
-#[derive(Default)]
-pub(super) struct Masks {
-    failed: Vec<usize>,
-    uncertain: Vec<usize>,
-    generation: usize,
-}
-impl Masks {
-    fn begin(&mut self, n: usize) {
-        self.failed.resize(n, 0);
-        self.uncertain.resize(n, 0);
-        self.generation += 1;
-    }
-}
-struct Group<'e> {
-    source: &'e Expr,
-    parts: Vec<Part>,
-    rows: Vec<usize>,
-}
-
 impl<'a> Frame<'a> {
     pub(super) fn total(&self, e: &Expr, rows: &[usize], cx: &Context) -> bool {
         let (Ok(map), Ok(code)) = (&e.linked, &cx.code[e.id.0]) else {
@@ -61,176 +26,6 @@ impl<'a> Frame<'a> {
             let slot = map[s];
             matches!(self.data.column(slot),Some(Column::I64(v)) if v.len()>=self.data.len())
         })
-    }
-
-    // One frame, one read epoch. No publication occurs until the original
-    // visits. If a preceding operation could fail, first resolve that wave
-    // and remove its failures from later demand for those rows only.
-    pub(super) fn prepare<'b>(
-        &mut self,
-        work: impl IntoIterator<Item = (&'b Expr, &'b [usize])>,
-        cx: &mut Context,
-    ) {
-        let mut pending: Vec<Group> = Vec::new();
-        let mut ids = ahash::HashMap::default();
-        let mut masks = std::mem::take(&mut self.masks);
-        masks.begin(self.data.len());
-        let window = masks.generation;
-        for (a, rows) in work {
-            let Some(key) = a.binding else { continue };
-            if rows.is_empty() || self.scheduled(a).is_some() {
-                continue;
-            }
-            if rows.iter().any(|&r| masks.uncertain[r] == masks.generation) {
-                self.flush(&mut pending, &mut masks.failed, window, cx);
-                ids.clear();
-                masks.generation += 1;
-            }
-            let group = *ids.entry(key).or_insert_with(|| {
-                let i = pending.len();
-                pending.push(Group {
-                    source: a,
-                    rows: vec![],
-                    parts: vec![],
-                });
-                i
-            });
-            let g = &mut pending[group];
-            let start = g.rows.len();
-            g.rows.extend(
-                rows.iter()
-                    .copied()
-                    .filter(|&r| masks.failed[r] != window && self.live(r)),
-            );
-            if start == g.rows.len() {
-                continue;
-            }
-            let active = &g.rows[start..];
-            if !self.total(a, active, cx) {
-                for &r in active {
-                    masks.uncertain[r] = masks.generation
-                }
-            }
-            g.parts.push(Part {
-                site: a.site,
-                start,
-                end: g.rows.len(),
-            });
-        }
-        self.flush(&mut pending, &mut masks.failed, window, cx);
-        self.masks = masks
-    }
-
-    fn flush(
-        &mut self,
-        groups: &mut Vec<Group>,
-        failed: &mut [usize],
-        window: usize,
-        cx: &mut Context,
-    ) {
-        for Group {
-            source,
-            parts,
-            rows,
-        } in groups.drain(..)
-        {
-            if parts.is_empty() {
-                continue;
-            }
-            let out = self.eval(source, &rows, Site::Quiet, cx);
-            if let Some(d) = &mut cx.metrics {
-                if parts.len() == 1 {
-                    d.independent_widths.push(rows.len())
-                } else {
-                    d.grouped_sites += parts.len()
-                }
-                d.submissions.last_mut().expect("staged program").sites =
-                    parts.iter().map(|p| p.site).collect();
-            }
-            let mut errors: Vec<_> = self
-                .vm
-                .failed_rows()
-                .iter()
-                .filter_map(|&i| {
-                    failed[rows[i]] = window;
-                    Some((i, self.vm.error(i)?.clone()))
-                })
-                .collect();
-            errors.sort_unstable_by_key(|(i, _)| *i);
-            let steps = if cx.options.trace
-                && cx.code[source.id.0]
-                    .as_ref()
-                    .is_ok_and(lane::Program::has_steps)
-            {
-                (0..rows.len()).map(|i| self.vm.take_steps(i)).collect()
-            } else {
-                vec![]
-            };
-            let batch = self.ready.len();
-            for (i, p) in parts.iter().enumerate() {
-                if self.staged.len() <= p.site {
-                    self.staged.resize(p.site + 1, None)
-                }
-                self.staged[p.site] = Some((batch, i))
-            }
-            self.ready.push(Ready {
-                parts,
-                out,
-                errors,
-                steps,
-            })
-        }
-    }
-
-    pub(super) fn scheduled(&self, e: &Expr) -> Option<(usize, usize)> {
-        self.staged.get(e.site).copied().flatten()
-    }
-
-    pub(super) fn consume(
-        &mut self,
-        (k, j): (usize, usize),
-        e: &Expr,
-        key: &Name,
-        rows: &[usize],
-        site: Site,
-        mut obs: Option<&mut [Observation]>,
-    ) -> Output<'a> {
-        let mut out = self.data.buffer();
-        let batch = &mut self.ready[k];
-        let part = &mut batch.parts[j];
-        let start = part.start;
-        part.start += rows.len();
-        debug_assert!(part.start <= part.end);
-        out.collect_typed(rows.len(), |i| batch.out.at(start + i));
-        for (i, &r) in rows.iter().enumerate() {
-            let pos = start + i;
-            if let Ok(index) = batch.errors.binary_search_by_key(&pos, |e| e.0) {
-                if let Some(error) = site.error(e, batch.errors[index].1.clone()) {
-                    self.errors[r] = Some(Box::new(error));
-                    self.failed += 1
-                }
-            } else if let Some(entries) = batch.steps.get_mut(pos) {
-                if let Some(events) = obs.as_deref_mut().filter(|_| !entries.is_empty()) {
-                    events[r].steps.push((key.clone(), std::mem::take(entries)))
-                }
-            }
-        }
-        if part.start == part.end {
-            self.staged[e.site] = None;
-            batch.parts.swap_remove(j);
-            if let Some(moved) = batch.parts.get(j) {
-                self.staged[moved.site] = Some((k, j))
-            }
-            if batch.parts.is_empty() {
-                self.data.recycle(self.ready.swap_remove(k).out);
-                if let Some(moved) = self.ready.get(k) {
-                    for (index, p) in moved.parts.iter().enumerate() {
-                        self.staged[p.site] = Some((k, index))
-                    }
-                }
-            }
-        }
-        out
     }
 
     // All expression execution, including unary predicates, passes here.
@@ -267,8 +62,7 @@ impl<'a> Frame<'a> {
                 }
                 if cx.options.trace
                     && code.has_steps()
-                    && (matches!(site, Site::Quiet)
-                        || matches!(site,Site::Node(n) if matches!(n.op,Op::Assign(_))))
+                    && matches!(site,Site::Node(n) if matches!(n.op,Op::Assign(_)))
                 {
                     self.vm.run_with_steps(&bound, &mut out)
                 } else if code.is_unary() {
@@ -324,42 +118,17 @@ impl<'a> Frame<'a> {
             Site::Node(n) => n.span,
             _ => Span::default(),
         };
-        let all_rows = rows;
-        for (offset, list, rows, serial) in span.batches(list, rows) {
+        for (list, rows, _) in span.batches(list, rows) {
             let mut active = std::borrow::Cow::Borrowed(rows);
             if self.failed > 0 {
                 active.to_mut().retain(|&r| self.live(r))
             }
-            for (index, a) in list.iter().enumerate() {
-                if let Site::Node(n) = site {
-                    let width = n.windows.get(index + offset).copied().unwrap_or(0);
-                    if width > 0
-                        && (!serial || (rows.first() == all_rows.first() && all_rows.len() > 1))
-                    {
-                        self.prepare(
-                            list[index..index + width]
-                                .iter()
-                                .map(|a| (&a.source, all_rows)),
-                            cx,
-                        );
-                    }
-                }
+            for a in list {
                 if active.is_empty() {
                     break;
                 }
                 let before = self.failed;
-                let pending = self.scheduled(&a.source);
-                let mut out = match pending {
-                    Some(k) => self.consume(
-                        k,
-                        &a.source,
-                        &a.target.path,
-                        &active,
-                        site,
-                        obs.as_deref_mut(),
-                    ),
-                    None => self.eval(&a.source, &active, site, cx),
-                };
+                let mut out = self.eval(&a.source, &active, site, cx);
                 out.resolve_missing();
                 // The expression result may be patched by a later assignment
                 // or passed to a mutable consumer. Do not mutate a scoped alias.
@@ -376,10 +145,9 @@ impl<'a> Frame<'a> {
                             out.replace(i, value.clone().into());
                         }
                         if let Some(events) = obs.as_deref_mut() {
-                            if pending.is_none()
-                                && cx.code[a.source.id.0]
-                                    .as_ref()
-                                    .is_ok_and(lane::Program::has_steps)
+                            if cx.code[a.source.id.0]
+                                .as_ref()
+                                .is_ok_and(lane::Program::has_steps)
                             {
                                 let steps = self.vm.take_steps(i);
                                 if !steps.is_empty() {

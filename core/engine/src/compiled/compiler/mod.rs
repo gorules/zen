@@ -12,7 +12,7 @@ use super::*;
 use crate::loader::DynamicLoader;
 use crate::model::*;
 use ahash::HashMap;
-pub(super) use dispatch::{Direct, Dispatch};
+pub(super) use dispatch::Dispatch;
 
 #[derive(Copy, Clone, Eq, PartialEq, Hash)]
 enum Form {
@@ -24,7 +24,6 @@ enum Form {
 struct Compiler {
     validators: crate::nodes::validator_cache::ValidatorCache,
     code: Vec<Result<lane::Program, IsolateError>>,
-    bindings: HashMap<(ExprId, Vec<Slot>), usize>,
     ids: HashMap<(Name, Form), ExprId>,
     sites: usize,
     steps: bool,

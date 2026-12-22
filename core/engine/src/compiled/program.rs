@@ -53,7 +53,6 @@ impl Program {
 }
 
 pub(super) struct Expr {
-    pub binding: Option<usize>,
     pub source: Name,
     pub uses_dollar: bool,
     pub reads_context: bool,
@@ -119,7 +118,6 @@ pub(super) enum Mode {
     Routes,
 }
 pub(super) struct Switch {
-    pub group_values: bool,
     pub mode: Mode,
     pub predicates: usize,
     pub reference: Option<Slot>,
@@ -140,6 +138,7 @@ pub(super) struct Field {
 }
 pub(super) struct Case {
     pub duplicates: usize,
+    pub shares: Option<usize>,
     pub keyed: bool,
     pub tests: Vec<Option<Expr>>,
     pub values: Vec<Option<Expr>>,
@@ -162,7 +161,6 @@ pub(super) struct Visit {
     pub after: Option<NodeId>,
 }
 pub(super) struct Graph {
-    pub windows: Vec<usize>,
     pub span: Span,
     pub visits: Vec<Visit>,
     pub nodes: Vec<Node>,
@@ -181,7 +179,6 @@ impl Node {
     }
 }
 pub(super) struct Node {
-    pub windows: Vec<usize>,
     pub fanout: Vec<Vec<NodeId>>,
     pub connected: Vec<bool>,
     pub script: Option<compiler::Handler>,
@@ -216,7 +213,6 @@ pub(super) struct Node {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct BlockId(pub usize);
 pub(super) struct Policy {
-    pub windows: Vec<usize>,
     pub span: Span,
     pub entry: Name,
     pub schema: Arc<EvalArtifact>,
@@ -285,17 +281,17 @@ impl Span {
         self,
         steps: &'s [T],
         rows: &'s [usize],
-    ) -> impl Iterator<Item = (usize, &'s [T], &'s [usize], bool)> {
+    ) -> impl Iterator<Item = (&'s [T], &'s [usize], bool)> {
         [
-            (0, &steps[..self.start], false),
-            (self.start, &steps[self.start..self.end], true),
-            (self.end, &steps[self.end..], false),
+            (&steps[..self.start], false),
+            (&steps[self.start..self.end], true),
+            (&steps[self.end..], false),
         ]
         .into_iter()
-        .filter(|(_, part, _)| !part.is_empty())
-        .flat_map(move |(start, part, serial)| {
+        .filter(|(part, _)| !part.is_empty())
+        .flat_map(move |(part, serial)| {
             rows.chunks(if serial { 1 } else { rows.len().max(1) })
-                .map(move |batch| (start, part, batch, serial))
+                .map(move |batch| (part, batch, serial))
         })
     }
 }

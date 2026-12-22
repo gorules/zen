@@ -16,7 +16,6 @@ pub(in crate::compiled) struct Dispatch {
 pub(in crate::compiled) enum Direct {
     Branches,
     Constants,
-    Common,
 }
 
 #[derive(Default)]
@@ -149,12 +148,6 @@ impl Compiler {
         let mut residual = Vec::new();
         let mut simple = true;
         let mut constants = true;
-        let mut common = true;
-        let first = s.cases[0]
-            .values
-            .first()
-            .and_then(Option::as_ref)
-            .map(|e| e.id);
         let count = s.cases.len();
         for (index, case) in s.cases.iter_mut().enumerate() {
             if case
@@ -186,16 +179,15 @@ impl Compiler {
                 simple &= index + 1 == count && case.tests.iter().all(Option::is_none)
             }
             simple &= case.tests.iter().skip(1).all(Option::is_none);
-            if let Some(e) = case.values.first().and_then(Option::as_ref) {
-                constants &= self.code[e.id.0]
-                    .as_ref()
-                    .is_ok_and(|p| p.literal().is_some());
-                common &=
-                    Some(e.id) == first && !e.uses_dollar && e.records.is_none() && e.linked.is_ok()
-            } else {
-                constants = false;
-                common = false
-            }
+            constants &= case
+                .values
+                .first()
+                .and_then(Option::as_ref)
+                .is_some_and(|e| {
+                    self.code[e.id.0]
+                        .as_ref()
+                        .is_ok_and(|p| p.literal().is_some())
+                });
         }
         if count == residual.len()
             || s.inputs
@@ -210,16 +202,9 @@ impl Compiler {
             None
         } else if matches!(s.mode, Mode::Route | Mode::Routes) {
             Some(Direct::Branches)
-        } else if s.outputs.len() == 1 && !s.outputs[0].collect && s.mode != Mode::Collect {
-            if constants {
-                Some(Direct::Constants)
-            } else if common {
-                Some(Direct::Common)
-            } else {
-                None
-            }
         } else {
-            None
+            (constants && s.outputs.len() == 1 && !s.outputs[0].collect && s.mode != Mode::Collect)
+                .then_some(Direct::Constants)
         };
         s.dispatch = Some(Box::new(Dispatch {
             source,

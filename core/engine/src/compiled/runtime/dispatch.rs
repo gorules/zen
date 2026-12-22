@@ -1,6 +1,5 @@
 use super::matching::Pick;
 use super::*;
-use crate::compiled::compiler::Direct;
 use std::collections::BTreeMap;
 
 type Candidates = smallvec::SmallVec<[usize; 4]>;
@@ -159,68 +158,31 @@ impl<'a> Frame<'a> {
         &mut self,
         s: &Switch,
         rows: &[usize],
-        picks: &mut [Pick],
+        picks: &[Pick],
         site: Site,
         mut obs: Option<&mut [Observation]>,
         cx: &mut Context,
     ) {
         let field = &s.outputs[0];
-        let policy = matches!(site, Site::Policy(_));
-        let empty = if policy { Cell::Null } else { Cell::Missing };
+        let empty = if matches!(site, Site::Policy(_)) {
+            Cell::Null
+        } else {
+            Cell::Missing
+        };
         let mut out = self.data.buffer();
-        match s
-            .dispatch
-            .as_ref()
-            .and_then(|p| p.direct.as_ref())
-            .expect("direct dispatch")
-        {
-            Direct::Branches => unreachable!(),
-            Direct::Constants => {
-                out.collect_numeric(rows.len(), |i| {
-                    let Some(&index) = picks[rows[i]].hits.first() else {
-                        return empty.clone();
-                    };
-                    let expr = s.cases[index].values[0].as_ref().expect("constant case");
-                    cx.code[expr.id.0]
-                        .as_ref()
-                        .expect("linked constant")
-                        .literal()
-                        .expect("literal case")
-                        .clone()
-                        .into()
-                });
-            }
-            Direct::Common => {
-                let expr = s.cases[0].values[0].as_ref().expect("common expression");
-                let active: Vec<_> = rows
-                    .iter()
-                    .copied()
-                    .filter(|&r| !picks[r].hits.is_empty())
-                    .collect();
-                let mut values =
-                    self.eval(expr, &active, if policy { site } else { Site::Quiet }, cx);
-                values.resolve_missing();
-                if active.len() == rows.len() && self.vm.failed_rows().is_empty() {
-                    std::mem::swap(&mut values, &mut out)
-                } else {
-                    let mut pos = 0;
-                    out.collect_numeric(rows.len(), |i| {
-                        let r = rows[i];
-                        if active.get(pos) != Some(&r) {
-                            return empty.clone();
-                        }
-                        let k = pos;
-                        pos += 1;
-                        if self.vm.error(k).is_some() {
-                            picks[r].hits.clear();
-                            return empty.clone();
-                        }
-                        values.at(k)
-                    });
-                }
-                self.data.recycle(values)
-            }
-        }
+        out.collect_numeric(rows.len(), |i| {
+            let Some(&index) = picks[rows[i]].hits.first() else {
+                return empty.clone();
+            };
+            let expr = s.cases[index].values[0].as_ref().expect("constant case");
+            cx.code[expr.id.0]
+                .as_ref()
+                .expect("linked constant")
+                .literal()
+                .expect("literal case")
+                .clone()
+                .into()
+        });
         if let Some(events) = obs.as_deref_mut() {
             for (i, &r) in rows.iter().enumerate() {
                 events[r]

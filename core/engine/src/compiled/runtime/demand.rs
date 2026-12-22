@@ -114,31 +114,8 @@ impl<'a> Frame<'a> {
             mask.clear();
             mask.resize(self.data.len(), false)
         }
-        for (offset, roots, group, serial) in p.span.batches(&p.roots, rows) {
-            for (i, &root) in roots.iter().enumerate() {
-                let width = p.windows.get(offset + i).copied().unwrap_or(0);
-                if width > 0 && (!serial || (group.first() == rows.first() && rows.len() > 1)) {
-                    let mut sets = vec![];
-                    for id in &roots[i..i + width] {
-                        let live = if visited[id.0].contains(&true) {
-                            std::borrow::Cow::Owned(
-                                rows.iter()
-                                    .copied()
-                                    .filter(|&r| !visited[id.0][r])
-                                    .collect(),
-                            )
-                        } else {
-                            std::borrow::Cow::Borrowed(rows)
-                        };
-                        sets.push((p.blocks[id.0].op.assignments().expect("root region"), live))
-                    }
-                    self.prepare(
-                        sets.iter().flat_map(|(a, live)| {
-                            a.iter().map(move |a| (&a.source, live.as_ref()))
-                        }),
-                        cx,
-                    )
-                }
+        for (roots, group, _) in p.span.batches(&p.roots, rows) {
+            for &root in roots {
                 self.demand(p, root, group, &mut visited, cx)
             }
         }

@@ -91,62 +91,15 @@ impl<'a> Frame<'a> {
             .trace
             .then(|| (0..n).map(|_| Observation::default()).collect::<Vec<_>>());
         let all_rows = rows;
-        for (offset, visits, rows, serial) in g.span.batches(&g.visits, rows) {
+        for (visits, rows, serial) in g.span.batches(&g.visits, rows) {
             let opened = cx.enter(serial);
             let mut straight = std::borrow::Cow::Borrowed(rows);
             if g.straight && self.failed > 0 {
                 straight.to_mut().retain(|&r| self.live(r))
             }
-            for (position, visit) in visits.iter().enumerate() {
+            for visit in visits {
                 let index = visit.node.0;
                 let node = &g.nodes[index];
-                let width = g.windows.get(offset + position).copied().unwrap_or(0);
-                if width > 0
-                    && (!serial || (rows.first() == all_rows.first() && all_rows.len() > 1))
-                {
-                    let mut sources: Vec<usize> = Vec::with_capacity(width);
-                    let mut sets = Vec::new();
-                    for (i, n) in g.nodes[index..index + width].iter().enumerate() {
-                        let edge = &n.edges[0];
-                        if edge.from.0 >= index {
-                            sources.push(sources[edge.from.0 - index]);
-                            continue;
-                        }
-                        sources.push(sets.len());
-                        let candidates = if !g.straight && edge.branch.is_some() {
-                            routes[index + i].selected.as_slice()
-                        } else {
-                            all_rows
-                        };
-                        let eligible = |r: usize| {
-                            g.straight || (!stopped[r] && routes[edge.from.0].passes(edge, r))
-                        };
-                        sets.push(if g.straight || candidates.iter().copied().all(eligible) {
-                            std::borrow::Cow::Borrowed(candidates)
-                        } else {
-                            std::borrow::Cow::Owned(
-                                candidates
-                                    .iter()
-                                    .copied()
-                                    .filter(|&r| eligible(r))
-                                    .collect(),
-                            )
-                        })
-                    }
-                    self.prepare(
-                        g.nodes[index..index + width]
-                            .iter()
-                            .zip(sources)
-                            .flat_map(|(n, i)| {
-                                let live = sets[i].as_ref();
-                                n.op.assignments()
-                                    .expect("assignment region")
-                                    .iter()
-                                    .map(move |a| (&a.source, live))
-                            }),
-                        cx,
-                    )
-                }
                 let live = if g.straight {
                     straight.as_ref()
                 } else {

@@ -53,7 +53,7 @@ impl Realm {
         count: usize,
         timeout: Duration,
         metrics: &mut Option<&mut Diagnostics>,
-    ) -> Result<Vec<Result<Variable, String>>, String> {
+    ) -> Option<Vec<Result<Variable, String>>> {
         self.ctx.with(|ctx| {
             let mut execute = || -> rquickjs::Result<_> {
                 let global = ctx.globals();
@@ -108,7 +108,7 @@ impl Realm {
                 }
                 Ok(output)
             };
-            let result = execute().catch(&ctx).map_err(|e| e.to_string());
+            let result = execute().ok();
             self.deadline.set(None);
             result
         })
@@ -163,26 +163,24 @@ impl Frame<'_> {
         if rows.is_empty() {
             return Some(exceptions);
         }
-        let results = (|| {
-            if cx.realm.is_none() {
-                *cx.realm = Some(Realm::new().map_err(|e| e.to_string())?);
-                cx.observe(|d| d.runtimes += 1);
-            }
-            cx.realm.as_ref().expect("initialized realm").run(
-                handler,
-                code,
-                &inputs,
-                rows.len(),
-                Duration::from_millis(timeout),
-                &mut cx.metrics,
-            )
-        })();
+        if cx.realm.is_none() {
+            *cx.realm = Some(Realm::new().ok()?);
+            cx.observe(|d| d.runtimes += 1);
+        }
+        let results = cx.realm.as_ref()?.run(
+            handler,
+            code,
+            &inputs,
+            rows.len(),
+            Duration::from_millis(timeout),
+            &mut cx.metrics,
+        );
+        let Some(results) = results else {
+            *cx.realm = None;
+            return None;
+        };
         let mut out = self.data.buffer();
         let dst = out.values();
-        let results = results.unwrap_or_else(|e| {
-            *cx.realm = None;
-            vec![Err(e); rows.len()]
-        });
         for (&r, result) in rows.iter().zip(results) {
             let err = match result {
                 Ok(value) => {

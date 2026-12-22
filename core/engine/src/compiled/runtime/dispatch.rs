@@ -161,10 +161,11 @@ impl<'a> Frame<'a> {
             cx.code[expr.id.0]
                 .as_ref()
                 .expect("linked constant")
-                .literal()
+                .facts
+                .literal
+                .as_ref()
                 .expect("literal case")
-                .clone()
-                .into()
+                .cell()
         });
         if let Some(events) = obs.as_deref_mut() {
             for (i, &r) in rows.iter().enumerate() {

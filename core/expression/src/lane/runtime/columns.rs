@@ -288,7 +288,7 @@ impl<'a> Runner<'a> {
             match &inst.op {
                 Op::Literal(value) => {
                     self.vectors[d].location = Location::Constant;
-                    self.vectors[d].literal = value.as_ref().clone().into();
+                    self.vectors[d].literal = value.cell();
                     continue;
                 }
                 Op::BeginAssignments(_) => continue,

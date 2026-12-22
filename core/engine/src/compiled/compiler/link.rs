@@ -143,7 +143,7 @@ impl Compiler {
             records = links.records;
             let mapping = links.mapping;
             if records.is_none() {
-                projection = p.projection().map(|s| mapping[s]);
+                projection = p.facts.projection.map(|s| mapping[s]);
             }
             mapping
         });

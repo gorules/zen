@@ -1,4 +1,3 @@
-use crate::symbol::Symbol;
 use std::ops::Index;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -13,10 +12,13 @@ impl Slot {
     }
 }
 
+/// Layouts are shared between threads, unlike the keys of a Variable.
+pub type Key = hipstr::HipStr<'static>;
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Step {
     Scope,
-    Field(Symbol),
+    Field(Key),
     Index(usize),
 }
 
@@ -107,16 +109,14 @@ impl Slots {
     pub fn descendants(&self, s: Slot) -> impl Iterator<Item = Slot> + '_ {
         let mut stack = smallvec::SmallVec::<[std::slice::Iter<'_, Slot>; 8]>::new();
         stack.push(self.children(s).iter());
-        std::iter::from_fn(move || {
-            loop {
-                if let Some(&id) = stack.last_mut()?.next() {
-                    if !self.children(id).is_empty() {
-                        stack.push(self.children(id).iter())
-                    }
-                    return Some(id);
+        std::iter::from_fn(move || loop {
+            if let Some(&id) = stack.last_mut()?.next() {
+                if !self.children(id).is_empty() {
+                    stack.push(self.children(id).iter())
                 }
-                stack.pop();
+                return Some(id);
             }
+            stack.pop();
         })
     }
     /// Dotted object fields. Use field for a literal key containing a dot.

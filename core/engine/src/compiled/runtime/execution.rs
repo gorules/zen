@@ -5,13 +5,13 @@ impl<'a> Frame<'a> {
         let (Ok(map), Ok(code)) = (&e.linked, &cx.code[e.id.0]) else {
             return false;
         };
-        if code.unconditional() {
+        if code.facts.unconditional {
             return true;
         }
         if e.records.is_some() {
             return false;
         }
-        if let Some(s) = code.projection() {
+        if let Some(s) = code.facts.projection {
             if matches!(code.slots()[s].step, Step::Field(_))
                 && code.slots()[s].parent == Slot::ROOT
             {
@@ -22,7 +22,7 @@ impl<'a> Frame<'a> {
                         || rows.iter().all(|&r| self.data.at(root, r).is_record()));
             }
         }
-        code.total_integer_input().is_some_and(|s| {
+        code.facts.integer.is_some_and(|s| {
             let slot = map[s];
             matches!(self.data.column(slot),Some(Column::I64(v)) if v.len()>=self.data.len())
         })

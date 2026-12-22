@@ -335,7 +335,7 @@ impl<'a> Runner<'a> {
         let cells = &self.cells;
         let get = |r: Reg| &cells[r.index()];
         Ok(match op {
-            Op::Literal(v) => v.as_ref().clone().into(),
+            Op::Literal(v) => v.cell(),
             Op::Read(s, mode) => self.row.read(b, *s, *mode)?,
             Op::PointerError => {
                 return Err(Kernel::error("Pointer", "Scope depth 0 out of bounds"));

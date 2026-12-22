@@ -137,10 +137,10 @@ impl<'a> Row<'a> {
                     continue;
                 }
                 if let Step::Field(k) = &path.step {
-                    obj.as_object()
-                        .unwrap()
-                        .borrow_mut()
-                        .insert(k.clone(), self.resolve(b, child, false, true).materialize());
+                    obj.as_object().unwrap().borrow_mut().insert(
+                        k.as_str().into(),
+                        self.resolve(b, child, false, true).materialize(),
+                    );
                 }
             }
             v = obj.into();
@@ -185,7 +185,7 @@ impl<'a> Row<'a> {
         }
         let slots = b.program.slots();
         let mut p = s;
-        let mut keys = SmallVec::<[&crate::variable::Symbol; 4]>::new();
+        let mut keys = SmallVec::<[&super::super::Key; 4]>::new();
         if matches!(self.objects.last(), Some(Some(_))) {
             while let Step::Field(key) = &slots[p].step {
                 keys.push(key);
@@ -227,21 +227,21 @@ impl<'a> Row<'a> {
         }
         Ok(())
     }
-    fn insert(obj: &Variable, keys: &[&crate::variable::Symbol], value: Variable, detach: bool) {
+    fn insert(obj: &Variable, keys: &[&super::super::Key], value: Variable, detach: bool) {
         let mut head = obj.clone();
         for &k in keys[1..].iter().rev() {
             let Some(map) = head.as_object() else { return };
             let mut map = map.borrow_mut();
-            let next = match map.get(k) {
+            let next = match map.get_str(k) {
                 Some(v) if !detach => v.clone(),
                 Some(v) if v.is_object() => v.depth_clone(1),
                 _ => Variable::empty_object(),
             };
-            map.insert(k.clone(), next.clone());
+            map.insert_str(k, next.clone());
             head = next;
         }
         if let Some(map) = head.as_object() {
-            map.borrow_mut().insert(keys[0].clone(), value);
+            map.borrow_mut().insert_str(keys[0], value);
         }
     }
 }

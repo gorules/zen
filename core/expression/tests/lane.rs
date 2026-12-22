@@ -746,3 +746,30 @@ fn sparse_and_dense_faults_survive_masks_and_reuse() {
         }
     }
 }
+
+#[test]
+fn facts_follow_the_syntax() {
+    use std::ops::Bound::*;
+    let of = |source: &str| Program::standard(source).unwrap().facts;
+    let n = |n: i64| Decimal::from(n);
+    assert_eq!(of("('a')").literal, Some(Literal::Text("a".into())));
+    assert!(of("-5").literal.is_none() && of("(x)").projection.is_some());
+    assert_eq!(of("5 == x").equality.unwrap().1, Literal::Number(n(5)));
+    for (source, range) in [
+        ("x > -5", Some((Excluded(n(-5)), Unbounded))),
+        ("5 >= x", Some((Unbounded, Included(n(5))))),
+        ("x >= 1 and x < 3", Some((Included(n(1)), Excluded(n(3))))),
+        ("x in (1..3]", Some((Excluded(n(1)), Included(n(3))))),
+        ("x > 1 and y < 3", None),
+        ("x > 1 and x > 3", None),
+        ("x > --5", None),
+        ("x > y", None),
+    ] {
+        assert_eq!(of(source).range.map(|r| r.1), range, "{source}");
+    }
+    assert!(of("x * 3").integer.is_some() && of("x * 3000000000").integer.is_none());
+    assert!(of("rand(5)").unconditional && !of("rand(-1)").unconditional);
+    assert!(of("sum(map(x, #.a))").reduction && !of("map(x, #)").reduction);
+    let unary = Program::unary("> 5").unwrap().facts;
+    assert_eq!(unary.range.unwrap().1, (Excluded(n(5)), Unbounded));
+}

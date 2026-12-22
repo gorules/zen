@@ -3,7 +3,7 @@
 mod output;
 mod slots;
 pub use output::{Output, Storage};
-pub use slots::{Mapping, Path, Slot, Slots, Step};
+pub use slots::{Key, Mapping, Path, Slot, Slots, Step};
 
 use crate::symbol::Symbol;
 use crate::variable::{Variable, VariableMap};

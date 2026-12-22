@@ -1385,7 +1385,7 @@ impl<'a> Storage<'a> {
             self.base(root, row)
         };
         base.visit_keys(&mut |k| {
-            let key = crate::symbol::Symbol::from(k);
+            let key = super::Key::from(k);
             if !matches!(
                 self.project(s, row, Step::Field(key.clone())),
                 ValueRef::Missing
@@ -1508,7 +1508,7 @@ impl<'a> Storage<'a> {
                         unreachable!()
                     };
                     let mut fields = crate::variable::VariableMap::with_capacity(1);
-                    fields.insert(key.clone(), result.materialize());
+                    fields.insert_str(key, result.materialize());
                     result = Variable::from_object(fields).into();
                     leaf = self.layout[leaf].parent;
                 }
@@ -1552,7 +1552,7 @@ impl<'a> Storage<'a> {
                     if matches!(v, ValueRef::Missing) {
                         obj.borrow_mut().remove_str(key);
                     } else {
-                        obj.borrow_mut().insert(key.clone(), v.materialize());
+                        obj.borrow_mut().insert_str(key, v.materialize());
                     }
                 }
                 Step::Index(i) => {

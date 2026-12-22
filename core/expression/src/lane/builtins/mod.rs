@@ -31,9 +31,6 @@ enum Kind {
 }
 
 impl Call {
-    pub(super) fn is_draw(&self) -> bool {
-        matches!(self.kind, Kind::Function(FunctionKind::Internal(F::Rand)))
-    }
     pub fn function(kind: &FunctionKind, count: usize) -> std::result::Result<Self, CompilerError> {
         let definition = FunctionRegistry::get_definition(kind).ok_or_else(|| {
             CompilerError::UnknownFunction {

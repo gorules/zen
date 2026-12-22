@@ -46,8 +46,8 @@ impl Resolved {
                         Op::Assign(list) => list.iter().all(|a| {
                             !a.source.uses_dollar
                                 && plan.code[a.source.id.0].as_ref().is_ok_and(|code| {
-                                    code.literal().is_some()
-                                        || code.projection().is_some_and(|s| {
+                                    code.facts.literal.as_ref().is_some()
+                                        || code.facts.projection.is_some_and(|s| {
                                             code.slots()[s].parent == Slot::ROOT
                                                 && matches!(code.slots()[s].step, Step::Field(_))
                                         })

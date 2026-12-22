@@ -28,16 +28,14 @@ pub(in crate::compiled) struct Keys {
     flags: [Vec<usize>; 2],
 }
 impl Keys {
-    fn insert(&mut self, v: &Variable, index: usize) -> bool {
+    fn insert(&mut self, v: &lane::Literal, index: usize) {
         match v {
-            Variable::Null => &mut self.nulls,
-            Variable::Bool(b) => &mut self.flags[*b as usize],
-            Variable::Number(n) => self.numbers.entry(*n).or_default(),
-            Variable::String(s) => self.strings.entry(s.to_string()).or_default(),
-            _ => return false,
+            lane::Literal::Null => &mut self.nulls,
+            lane::Literal::Bool(b) => &mut self.flags[*b as usize],
+            lane::Literal::Number(n) => self.numbers.entry(*n).or_default(),
+            lane::Literal::Text(s) => self.strings.entry(s.to_string()).or_default(),
         }
-        .push(index);
-        true
+        .push(index)
     }
     fn pack(&mut self) {
         let Some((&min, &max)) = self.numbers.keys().min().zip(self.numbers.keys().max()) else {
@@ -112,7 +110,7 @@ impl Compiler {
             None
         };
         enum Pattern<'v> {
-            Exact(&'v Variable),
+            Exact(&'v lane::Literal),
             Range(lane::DecimalRange),
         }
         let pattern = |e: &Expr| {
@@ -121,10 +119,10 @@ impl Compiler {
             }
             let map = e.linked.as_ref().ok()?;
             let program = self.code[e.id.0].as_ref().ok()?;
-            let (slot, v) = if let Some((slot, v)) = program.equality() {
-                (slot, Pattern::Exact(v))
+            let (slot, v) = if let Some((slot, v)) = &program.facts.equality {
+                (*slot, Pattern::Exact(v))
             } else {
-                let (slot, range) = program.numeric_range()?;
+                let (slot, range) = program.facts.range?;
                 (slot, Pattern::Range(range))
             };
             if let Some(f) = field {
@@ -165,14 +163,13 @@ impl Compiler {
                 .and_then(Option::as_ref)
                 .and_then(pattern)
                 .is_some_and(|(pair, value)| {
-                    pair == (source, root)
-                        && match value {
+                    pair == (source, root) && {
+                        match value {
                             Pattern::Exact(v) => keys.insert(v, index),
-                            Pattern::Range(range) => {
-                                ranges.push((range, index));
-                                true
-                            }
+                            Pattern::Range(range) => ranges.push((range, index)),
                         }
+                        true
+                    }
                 });
             if !case.keyed {
                 residual.push(index);
@@ -186,7 +183,7 @@ impl Compiler {
                 .is_some_and(|e| {
                     self.code[e.id.0]
                         .as_ref()
-                        .is_ok_and(|p| p.literal().is_some())
+                        .is_ok_and(|p| p.facts.literal.as_ref().is_some())
                 });
         }
         if count == residual.len()

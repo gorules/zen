@@ -562,7 +562,7 @@ impl<'a> Frame<'a> {
                         (!a.source.ordered
                             || cx.code[a.source.id.0]
                                 .as_ref()
-                                .is_ok_and(lane::Program::unconditional))
+                                .is_ok_and(|p| p.facts.unconditional))
                             && self.total(&a.source, domain, cx)
                     })
             })

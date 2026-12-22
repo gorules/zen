@@ -1505,7 +1505,7 @@ async fn mixed_join_keeps_regular_rows_and_static_history() {
     for options in [traced(), Default::default(), traced()] {
         run.run(&c, options).await;
         let stats = run.diagnostics().unwrap();
-        assert_eq!((stats.records, stats.histories), (1, 0));
+        assert_eq!((stats.records, stats.histories), (0, 0));
         let last = stats.submissions.last().unwrap();
         assert_eq!(last.width, 5);
         assert_eq!(last.execution.scalar_cells, 0);

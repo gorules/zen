@@ -235,7 +235,7 @@ pub(super) struct Each {
 #[derive(PartialEq)]
 pub(super) struct Patch {
     pub target: Slot,
-    pub prior: Slot,
+    pub prior: Option<Slot>,
     pub value: Slot,
 }
 pub(super) enum Publish {
@@ -253,12 +253,19 @@ pub(super) struct Graph {
     pub nodes: Vec<Node>,
     pub terminals: Vec<NodeId>,
     pub result: Slot,
+    pub value: Slot,
+    pub exports: Vec<Patch>,
     pub straight: bool,
     pub history: bool,
 }
 impl Node {
     pub fn patched(&self) -> bool {
         matches!(self.publish, Publish::Fields(_))
+    }
+    pub fn carries(&self) -> bool {
+        self.attrs.pass_through
+            || matches!(&self.op, Op::Input(None) | Op::Output(None))
+            || matches!(&self.op, Op::Switch(s) if matches!(s.mode, Mode::Route | Mode::Routes))
     }
     pub fn item_result(&self) -> Slot {
         if self.each.is_some() && self.patched() {

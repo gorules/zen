@@ -228,13 +228,17 @@ impl Compiler {
                 let children = self.slots.children(value).iter();
                 children.filter_map(named).collect()
             }
+            (_, Op::Call(Child::Linked(g))) => {
+                let exports = g.exports.iter().map(|p| &p.target);
+                exports.filter_map(named).collect()
+            }
             _ => vec![],
         };
         let mut patches = vec![];
         for (key, src) in fields {
             let patch = Patch {
                 target: self.slots.field(output, &key),
-                prior: self.slots.field(input, &key),
+                prior: Some(self.slots.field(input, &key)),
                 value: src,
             };
             if !patches.contains(&patch) {
@@ -247,54 +251,91 @@ impl Compiler {
             Publish::Fields(patches)
         }
     }
-    fn join(&mut self, nodes: &[Node], edges: &[Edge], input: Slot) -> Option<Join> {
+    fn changed(&self, node: &Node) -> Option<Vec<Name>> {
+        let paths: Vec<&str> = match (node.attrs.output_path.as_deref(), &node.op) {
+            (Some(""), _) => return None,
+            (Some(path), _) => vec![path],
+            _ if node.each.is_some() => return None,
+            (_, Op::Assign(list)) => list.iter().map(|a| a.target.path.as_ref()).collect(),
+            (_, Op::Switch(s)) if s.mode == Mode::First => {
+                s.outputs.iter().map(|f| f.target.path.as_ref()).collect()
+            }
+            (_, Op::Call(Child::Linked(g))) if !g.exports.is_empty() => {
+                let key = |p: &Patch| match &self.slots[p.target].step {
+                    Step::Field(k) => Some(k.as_str()),
+                    _ => None,
+                };
+                g.exports.iter().filter_map(key).collect()
+            }
+            _ if node.carries() && !node.attrs.pass_through => vec![],
+            _ => return None,
+        };
+        let roots = paths.into_iter().filter_map(|p| p.split('.').next());
+        Some(roots.map(Name::from).collect())
+    }
+    fn shape(&self, node: &Node, shapes: &[Option<Vec<Name>>]) -> Option<Vec<Name>> {
+        let mut all = vec![];
+        if node.carries() {
+            if node.edges.is_empty() {
+                return None;
+            }
+            for edge in &node.edges {
+                all.extend_from_slice(shapes[edge.from.0].as_deref()?)
+            }
+        }
+        all.extend(self.changed(node)?);
+        let mut fields = vec![];
+        for key in all {
+            if !fields.contains(&key) {
+                fields.push(key)
+            }
+        }
+        Some(fields)
+    }
+    fn join(
+        &mut self,
+        nodes: &[Node],
+        shapes: &[Option<Vec<Name>>],
+        edges: &[Edge],
+        input: Slot,
+    ) -> Option<Join> {
         let [first, _, ..] = edges else { return None };
-        let base = Some(nodes[first.from.0].input).filter(|base| {
-            edges.iter().all(|e| {
-                let prior = &nodes[e.from.0];
-                prior.input == *base && prior.each.is_none() && prior.patched()
+        let line = |e: &Edge| {
+            std::iter::successors(Some(&nodes[e.from.0]), |n| match n.edges.as_slice() {
+                [edge] if n.carries() => Some(&nodes[edge.from.0]),
+                _ => None,
             })
-        });
-        let mut fields: Vec<JoinField> = vec![];
+        };
+        let base = line(first)
+            .map(|n| n.output)
+            .find(|&base| edges.iter().all(|e| line(e).any(|n| n.output == base)));
+        let mut join = Join {
+            base,
+            fields: vec![],
+        };
         for (k, edge) in edges.iter().enumerate() {
-            let prev = &nodes[edge.from.0];
-            if base.is_none()
-                && prev.output != prev.value
-                && !matches!(prev.publish, Publish::Wrap(_))
-                && (prev.each.and_then(|e| e.list).is_none()
-                    || prev.attrs.pass_through
-                    || prev.attrs.output_path.as_deref().is_none_or(str::is_empty))
-            {
-                return Some(Join {
-                    base,
-                    fields: vec![],
-                });
-            }
-            // A wrapper publishes exactly one root field, regardless
-            // of whether its producer is a call, a loop or a table.
-            let mut paths = Vec::new();
-            if let Some(path) = prev.attrs.output_path.as_deref().filter(|p| !p.is_empty()) {
-                paths.push(path);
-            } else if let Op::Assign(a) = &prev.op {
-                paths.extend(a.iter().map(|a| a.target.path.as_ref()));
-            } else if let (true, Op::Switch(s)) = (base.is_some(), &prev.op) {
-                paths.extend(s.outputs.iter().map(|f| f.target.path.as_ref()));
-            } else {
-                return Some(Join {
-                    base,
-                    fields: vec![],
-                });
-            }
-            for path in paths {
-                let key = path.split('.').next().expect("field");
+            let changes = match base {
+                None => shapes[edge.from.0].clone(),
+                Some(base) => {
+                    let steps: Vec<_> = line(edge).take_while(|n| n.output != base).collect();
+                    let changes: Option<Vec<_>> =
+                        steps.into_iter().rev().map(|n| self.changed(n)).collect();
+                    changes.map(|list| list.concat())
+                }
+            };
+            let Some(changes) = changes else {
+                join.fields.clear();
+                break;
+            };
+            for key in &changes {
                 let target = self.slots.field(input, key);
-                let source = (k, self.slots.field(prev.output, key));
-                if let Some(f) = fields.iter_mut().find(|f| f.target == target) {
+                let source = (k, self.slots.field(nodes[edge.from.0].output, key));
+                if let Some(f) = join.fields.iter_mut().find(|f| f.target == target) {
                     if !f.sources.contains(&source) {
                         f.sources.push(source)
                     }
                 } else {
-                    fields.push(JoinField {
+                    join.fields.push(JoinField {
                         prior: base.map(|base| self.slots.field(base, key)),
                         target,
                         sources: vec![source],
@@ -302,7 +343,7 @@ impl Compiler {
                 }
             }
         }
-        Some(Join { base, fields })
+        Some(join)
     }
     async fn graph(
         &mut self,
@@ -328,6 +369,7 @@ impl Compiler {
         let mut names = HashMap::default();
         let enabled = cache::Links::history_enabled();
         let mut nodes: Vec<Node> = Vec::new();
+        let mut shapes = Vec::new();
         let mut ids = HashMap::default();
         let mut terminals = Vec::new();
         let mut straight = true;
@@ -577,7 +619,7 @@ impl Compiler {
                         received || select.as_ref().is_some_and(|e| e.projection().is_none());
                     let child = self.child(&content.key, loader, scope.input, stack).await;
                     if let Child::Linked(g) = &child {
-                        value = g.result
+                        value = g.value
                     }
                     Op::Call(child)
                 }
@@ -644,7 +686,7 @@ impl Compiler {
                 Some(p) if !p.is_empty() => Publish::Wrap(self.path(output, p)),
                 _ => Publish::Value,
             };
-            let join = self.join(&nodes, &edges, input);
+            let join = self.join(&nodes, &shapes, &edges, input);
             if enabled && straight {
                 names.insert(node.name.clone(), output);
             }
@@ -672,6 +714,7 @@ impl Compiler {
                 join,
                 publish,
             });
+            shapes.push(self.shape(&nodes[id.0], &shapes));
         }
         self.aliased = terminals.iter().any(|(_, id)| aliased[id.0]);
         terminals.sort_by_key(|(i, _)| *i);
@@ -682,13 +725,12 @@ impl Compiler {
                 .rev()
                 .skip(1)
                 .any(|n| matches!(n.op, Op::Output(_)));
+        let owns =
+            |n: &Node| n.output != n.input && matches!(self.slots[n.output].step, Step::Scope);
         let merged = |n: &Node| {
             matches!(n.op, Op::Output(_))
                 && match n.edges.as_slice() {
-                    [e] => {
-                        let source = &nodes[e.from.0];
-                        matches!(source.op, Op::Assign(_)) && source.patched()
-                    }
+                    [e] => owns(&nodes[e.from.0]),
                     edges => edges.len() > 1,
                 }
         };
@@ -696,6 +738,21 @@ impl Compiler {
             [id] if straight || merged(&nodes[id.0]) => nodes[id.0].output,
             _ => self.slots.scope(),
         };
+        let fields = match terminals.as_slice() {
+            [id] if !stack.is_empty() => shapes.swap_remove(id.0).unwrap_or_default(),
+            _ => vec![],
+        };
+        let value = match fields.as_slice() {
+            [] => result,
+            _ => self.slots.scope(),
+        };
+        let exports = (fields.iter())
+            .map(|key| Patch {
+                target: self.slots.field(value, key),
+                prior: None,
+                value: self.slots.field(result, key),
+            })
+            .collect();
         let mut visits = Vec::new();
         // With two live arms the first one demands the second before
         // continuing. With only the second live, its intervening siblings
@@ -734,6 +791,8 @@ impl Compiler {
             nodes,
             terminals,
             result,
+            value,
+            exports,
             straight,
             history: false,
         })

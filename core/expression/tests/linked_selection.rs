@@ -279,7 +279,6 @@ fn nested_result_checks_list_presence_without_reading_items() {
     );
     parent.list_absences(field, vec![(0, true), (1, false)]);
     assert!(!parent.normalized(result));
-    assert!(!parent.omit_null_fields(result, &[0, 1, 2]));
     assert!(matches!(parent.at(field, 0), ValueRef::Null));
     assert!(matches!(parent.at(field, 1), ValueRef::Missing));
     assert_eq!(

@@ -926,7 +926,7 @@ impl<'a> Storage<'a> {
             self.publish_list(slot, offsets, child, item);
             return;
         }
-        assert!(self.vacant(slot));
+        assert!(self.active[slot.index()].is_empty() && !self.patched[slot.index()]);
         let mut full = Vec::with_capacity(self.rows + 1);
         let mut absent = Vec::with_capacity(self.rows - rows.len());
         full.push(0);
@@ -1019,54 +1019,6 @@ impl<'a> Storage<'a> {
                 .all(|&field| self.present_field(field))
     }
 
-    pub fn omit_null_fields(&mut self, record: Slot, rows: &[usize]) -> bool {
-        if !matches!(self.bindings[record.index()], Binding::Unbound)
-            || !self.patched[record.index()]
-            || self.children[record.index()].iter().any(|&field| {
-                matches!(
-                    self.bindings[field.index()],
-                    Binding::Forward(_) | Binding::Input(_)
-                ) && !self.present_field(field)
-            })
-        {
-            return false;
-        }
-        self.invalidate(record, Some(rows));
-        // A projection with every field omitted must still produce {}.
-        // The caller's record merge handles this exceptional shape.
-        if !self.children[record.index()]
-            .iter()
-            .any(|&field| self.present_field(field))
-            && rows.iter().any(|&r| {
-                self.children[record.index()]
-                    .iter()
-                    .all(|&s| self.at(s, r).is_null())
-            })
-        {
-            return false;
-        }
-        for child in &self.children[record.index()] {
-            if let Binding::Calculated(out) = &mut self.bindings[child.index()] {
-                if out.values.is_empty() {
-                    continue;
-                }
-                if rows.len() == self.rows {
-                    for v in &mut out.values {
-                        if matches!(v, ValueRef::Null) {
-                            *v = ValueRef::Missing
-                        }
-                    }
-                } else {
-                    for &r in rows {
-                        if matches!(out.at(r), ValueRef::Null) {
-                            out.replace(r, ValueRef::Missing)
-                        }
-                    }
-                }
-            }
-        }
-        true
-    }
     pub fn layout(&self) -> &'a Slots {
         self.layout
     }
@@ -1082,7 +1034,7 @@ impl<'a> Storage<'a> {
     /// Project an earlier, immutable scope through a new address. The
     /// caller keeps the source alive and unchanged until reset.
     pub fn forward(&mut self, target: Slot, source: Slot) {
-        if matches!(self.bindings[target.index()],Binding::Forward(s) if s==source) {
+        if self.follows(target, source) {
             return;
         }
         assert!(
@@ -1090,6 +1042,13 @@ impl<'a> Storage<'a> {
         );
         let source = self.origin(source);
         self.replace(target, Binding::Forward(source));
+    }
+    fn follows(&self, target: Slot, source: Slot) -> bool {
+        matches!(self.bindings[target.index()], Binding::Forward(s)
+            if s == source || s == self.origin(source))
+    }
+    pub fn forwards(&self, target: Slot, source: Slot, rows: &[usize]) -> bool {
+        rows.len() == self.rows || self.vacant(target) || self.follows(target, source)
     }
     fn origin(&self, s: Slot) -> Slot {
         match self.place(s) {
@@ -1099,27 +1058,22 @@ impl<'a> Storage<'a> {
     }
     /// Null removes an existing field in a merge. Missing leaves it alone.
     /// Reuse a complete immutable version when no recursive merge is needed.
-    pub fn merge_field(&mut self, target: Slot, prior: Slot, value: Slot, rows: &[usize]) {
-        if rows.len() == self.rows
-            && rows.iter().copied().eq(0..self.rows)
+    pub fn merge_field(&mut self, target: Slot, prior: Option<Slot>, value: Slot, rows: &[usize]) {
+        let record = |r| prior.is_some_and(|p| self.observe(p, r).is_record());
+        let whole = rows.len() == self.rows && rows.iter().copied().eq(0..self.rows);
+        if (whole || !self.stored(target))
             && value.index() < target.index()
             && (self.dense_field(value)
                 || rows.iter().all(|&r| {
                     let v = self.observe(value, r);
-                    !v.is_null() && (!v.is_record() || !self.observe(prior, r).is_record())
+                    !v.is_null() && (!v.is_record() || !record(r))
                 }))
         {
             return self.forward(target, value);
         }
         self.write(target, rows, |data, r| match data.at(value, r) {
-            ValueRef::Missing => data.at(prior, r),
-            ValueRef::Null => ValueRef::Missing,
-            v if v.is_record() && data.observe(prior, r).is_record() => data
-                .at(prior, r)
-                .materialize()
-                .merge_clone(&v.materialize())
-                .into(),
-            v => v,
+            v if !v.is_null() && !v.is_record() => v,
+            v => prior.map_or(ValueRef::Missing, |p| data.at(p, r)).merge(v),
         })
     }
     /// Merging two records with a common base can skip that base only
@@ -1132,15 +1086,16 @@ impl<'a> Storage<'a> {
             }
             for &child in &self.children[s.index()] {
                 let v = self.observe(child, row);
-                if v.is_record()
-                    || matches!(v, ValueRef::Null)
-                    || (matches!(v, ValueRef::Missing)
-                        && ancestor.is_some_and(|base| {
-                            !matches!(
-                                self.observe(base, row).project(&self.layout[child].step),
-                                ValueRef::Missing
-                            )
-                        }))
+                let clash = |base: Slot| {
+                    let prior = self.observe(base, row).project(&self.layout[child].step);
+                    match v {
+                        ValueRef::Missing => !matches!(prior, ValueRef::Missing),
+                        _ => prior.is_record(),
+                    }
+                };
+                if matches!(v, ValueRef::Null)
+                    || (v.is_record() || matches!(v, ValueRef::Missing))
+                        && ancestor.is_some_and(clash)
                 {
                     return false;
                 }
@@ -1155,17 +1110,15 @@ impl<'a> Storage<'a> {
                 return false;
             }
             return match self.beneath::<true>(s, row).own() {
-                ValueRef::Owned(Variable::Object(o)) => o
-                    .borrow()
-                    .values()
-                    .all(|v| !matches!(v, Variable::Null | Variable::Object(_))),
-                ValueRef::Json(serde_json::Value::Object(o)) => {
-                    o.values().all(|v| !v.is_null() && !v.is_object())
+                ValueRef::Owned(Variable::Object(o)) => {
+                    o.borrow().values().all(|v| !matches!(v, Variable::Null))
                 }
-                ValueRef::Record(c, i) => c
-                    .fields
-                    .iter()
-                    .all(|(_, v)| !matches!(v.at(i), ValueRef::Null) && !v.at(i).is_record()),
+                ValueRef::Json(serde_json::Value::Object(o)) => o.values().all(|v| !v.is_null()),
+                ValueRef::Record(c, i) => c.fields.iter().all(|(_, v)| {
+                    v.primitive()
+                        || matches!(v, Column::Struct(_) | Column::List(..))
+                        || !matches!(v.at(i), ValueRef::Null)
+                }),
                 _ => false,
             };
         }

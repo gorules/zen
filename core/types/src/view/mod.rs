@@ -176,6 +176,17 @@ impl<'a> ValueRef<'a> {
             _ => false,
         }
     }
+    pub fn merge(self, next: Self) -> Self {
+        match next {
+            Self::Missing => self,
+            Self::Null => Self::Missing,
+            next if self.same_source(&next) => self,
+            next if self.is_record() && next.is_record() => {
+                self.materialize().merge_clone(&next.materialize()).into()
+            }
+            next => next,
+        }
+    }
     pub fn materialize(&self) -> Variable {
         self.build(None)
     }

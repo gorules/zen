@@ -255,43 +255,27 @@ impl<'a> Frame<'a> {
             self.data.forward(node.input, base);
             self.changed(node.input)
         }
-        let conflict = |r: usize| {
-            if let Some(base) = shared {
-                // A single live route does not merge duplicate base keys.
-                if (0..node.edges.len())
-                    .filter(|&i| passes(i, r))
-                    .nth(1)
-                    .is_none()
-                {
-                    return false;
-                }
-                if !self.data.flat_row(base, r, None)
-                    || join.fields.iter().any(|f| {
-                        f.prior
-                            .is_some_and(|s| !matches!(self.data.at(s, r), Cell::Missing))
-                    })
-                {
-                    return true;
-                }
+        let live = |r: usize| (0..node.edges.len()).filter(move |&e| passes(e, r));
+        let record = shared.is_some_and(|base| self.data.record_scope(base));
+        let conflict = |r: usize| match shared {
+            Some(base) => {
+                !record && !self.data.observe(base, r).is_record()
+                    || live(r).nth(1).is_some() && !self.data.flat_row(base, r, None)
             }
-            join.fields.iter().any(|f| {
-                f.sources.len() > 1
-                    && f.sources
-                        .iter()
-                        .filter(|(e, _)| passes(*e, r))
-                        .take(2)
-                        .count()
-                        > 1
-            })
+            None => !join.fields.iter().any(|f| {
+                let last = f.sources.iter().rfind(|s| passes(s.0, r));
+                last.is_some_and(|s| !self.data.observe(s.1, r).is_null())
+            }),
         };
         let mut normal = std::borrow::Cow::Borrowed(selected);
         let mut fallback = std::borrow::Cow::Borrowed(selected);
         if join.base.is_some() && shared.is_none() {
             normal = std::borrow::Cow::Borrowed(&[]);
         } else if !join.fields.is_empty() {
-            let exceptions: Vec<_> = selected.iter().copied().filter(|&r| conflict(r)).collect();
+            let (exceptions, regular): (Vec<_>, Vec<_>) =
+                selected.iter().partition(|&&r| conflict(r));
             if !exceptions.is_empty() {
-                normal.to_mut().retain(|&r| !conflict(r))
+                normal = std::borrow::Cow::Owned(regular)
             }
             fallback = std::borrow::Cow::Owned(exceptions);
         }
@@ -315,10 +299,16 @@ impl<'a> Frame<'a> {
         if !normal.is_empty() {
             for f in &join.fields {
                 if let [(edge, source)] = f.sources.as_slice() {
+                    let settled = |r| {
+                        f.prior.is_none_or(|p| {
+                            live(r).nth(1).is_none()
+                                || matches!(self.data.observe(p, r), Cell::Missing)
+                        })
+                    };
                     if !cx.mutable
                         && normal.len() == n
                         && source.index() < f.target.index()
-                        && normal.iter().all(|&r| passes(*edge, r))
+                        && normal.iter().all(|&r| passes(*edge, r) && settled(r))
                         && (*edge == 0
                             || self.data.present_field(*source)
                             || normal
@@ -331,16 +321,13 @@ impl<'a> Frame<'a> {
                     }
                 }
                 self.write(f.target, &normal, |data, r| {
-                    let Some(&(edge, source)) = f.sources.iter().find(|(e, _)| passes(*e, r))
-                    else {
-                        return f.prior.map(|p| data.at(p, r)).unwrap_or_default();
-                    };
-                    let v = data.at(source, r);
-                    if v.is_null() && (0..edge).any(|e| passes(e, r)) {
-                        Cell::Missing
-                    } else {
-                        v
-                    }
+                    live(r)
+                        .map(|e| match f.sources.iter().find(|s| s.0 == e) {
+                            Some(&(_, source)) => data.at(source, r),
+                            None => f.prior.map(|p| data.at(p, r)).unwrap_or_default(),
+                        })
+                        .reduce(Cell::merge)
+                        .unwrap_or_default()
                 });
             }
         }
@@ -351,7 +338,7 @@ impl<'a> Frame<'a> {
             // linked fields but no record on that row.
             let record = |r: &usize| self.data.observe(slot, *r).is_record();
             if !cx.mutable
-                && live.len() == self.data.len()
+                && self.data.forwards(node.input, slot, live)
                 && (self.data.list(slot).is_some() || live.iter().all(record))
             {
                 self.data.forward(node.input, slot);
@@ -466,7 +453,9 @@ impl<'a> Frame<'a> {
             Publish::Fields(patches) if !cx.mutable => {
                 let input = node.each.map_or(node.input, |e| e.item);
                 let record = |r: &usize| self.data.observe(input, *r).is_record();
-                if !self.data.record_scope(input) && !rows.iter().all(record) {
+                if !self.data.forwards(node.output, input, rows)
+                    || !self.data.record_scope(input) && !rows.iter().all(record)
+                {
                     return false;
                 }
                 self.data.forward(node.output, input);
@@ -544,7 +533,7 @@ impl<'a> Frame<'a> {
                     vec![]
                 };
                 Box::pin(self.graph(g, rows, depth + 1, cx)).await;
-                let normalize = !self.data.normalized(g.result);
+                let normalize = g.exports.is_empty() && !self.data.normalized(g.result);
                 if let Some(events) = obs.as_deref_mut() {
                     for (k, &r) in rows.iter().enumerate() {
                         let child = self.traces[r].split(marks[k]);
@@ -554,10 +543,19 @@ impl<'a> Frame<'a> {
                         events[r].sub = Some(child);
                     }
                 }
-                if normalize && !self.data.omit_null_fields(g.result, rows) {
+                if normalize {
                     self.write(g.result, rows, |data, r| {
                         data.merged(g.result, r, None).into()
                     })
+                }
+                if !g.exports.is_empty()
+                    && !g.exports.iter().any(|p| self.data.present_field(p.value))
+                {
+                    self.write(g.value, rows, |_, _| Cell::EmptyRecord)
+                }
+                for p in &g.exports {
+                    self.changed(p.target);
+                    self.data.merge_field(p.target, p.prior, p.value, rows)
                 }
                 for &r in rows {
                     if let Some(err) = self.errors[r].take() {
@@ -734,11 +732,17 @@ impl<'a> Frame<'a> {
         let record = |r: &usize| self.data.observe(node.input, *r).is_record();
         let list = list.filter(|&target| {
             let ordered = || rows.windows(2).all(|r| r[0] < r[1]);
-            if !attrs.pass_through {
-                return full || self.data.vacant(target) && ordered();
-            }
             let flat = |i| frame.data.flat_row(node.value, i, Some(item));
-            full && !cx.mutable && rows.iter().all(record) && (node.patched() || (0..len).all(flat))
+            let fresh = if attrs.pass_through {
+                node.output
+            } else {
+                target
+            };
+            if !full && !(self.data.vacant(fresh) && ordered()) {
+                return false;
+            }
+            !attrs.pass_through
+                || !cx.mutable && rows.iter().all(record) && (node.patched() || (0..len).all(flat))
         });
         let list = list.filter(|_| !node.patched() || frame.forward(node, &domain, cx));
         if let Some(target) = list {

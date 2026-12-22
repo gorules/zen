@@ -132,7 +132,6 @@ impl Program {
                 _ => None,
             };
             let scope = Scope::new(Slot::ROOT);
-            compiler.inside_loop = member.is_some();
             let before = compiler.effects;
             let mut op = match &rule.kind {
                 BlockKind::Expression(e) => {

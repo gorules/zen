@@ -11,7 +11,7 @@ use crate::functions::{arguments::Arguments, internal};
 use crate::lexer::LogicalOperator as L;
 use crate::variable::VariableMap;
 use crate::{IsolateError, Variable};
-pub use bind::Bound;
+pub use bind::{Bound, Projection, Records};
 use columns::Vector;
 use row::Row;
 

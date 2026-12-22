@@ -154,12 +154,7 @@ impl Compiler {
             None
         };
         let history = self.slots.scope();
-        let outer_history = std::mem::take(&mut self.history);
-        let outer_input =
-            std::mem::replace(&mut self.nested_input, (!stack.is_empty()).then_some(root));
-        let outer_names = std::mem::take(&mut self.names);
-        let outer_loop = std::mem::take(&mut self.inside_loop);
-        let outer_captures = std::mem::take(&mut self.captures);
+        let mut names = HashMap::default();
         let enabled = crate::ZEN_CONFIG.nodes_in_context.load(Ordering::Relaxed);
         let mut nodes: Vec<Node> = Vec::new();
         let mut ids = HashMap::default();
@@ -175,8 +170,6 @@ impl Compiler {
         for &i in &order {
             let prior_effects = self.effects;
             let prior_local = self.local_effects;
-            self.history = false;
-            self.inside_loop = false;
             let mut node = model.nodes[i].clone();
             let mut salt = 0;
             if let Some((schema, s)) = model
@@ -263,23 +256,31 @@ impl Compiler {
                 input
             };
             if enabled && !straight {
-                self.names.clear();
+                names.clear();
                 let mut incoming = edges.as_slice();
                 while let [edge] = incoming {
                     let source = &nodes[edge.from.0];
                     if occurrences[&source.model.name] == 1 {
-                        self.names.insert(source.model.name.clone(), source.output);
+                        names.insert(source.model.name.clone(), source.output);
                     }
                     incoming = &source.edges;
                 }
                 if let Some(first) = nodes.first().filter(|n| {
                     matches!(n.model.kind, InputNode { .. }) && occurrences[&n.model.name] == 1
                 }) {
-                    self.names.insert(first.model.name.clone(), first.output);
+                    names.insert(first.model.name.clone(), first.output);
                 }
             }
             let mut scope = Scope {
-                nodes: enabled.then_some(history),
+                nodes: enabled.then_some(Published {
+                    slot: history,
+                    names: &names,
+                    nested_input: nodes
+                        .first()
+                        .filter(|_| !stack.is_empty())
+                        .map(|n| n.output),
+                    items: false,
+                }),
                 ..Scope::new(input)
             };
             let select = attrs
@@ -298,7 +299,9 @@ impl Compiler {
                     .find(|prev| prev.list == Some(arg))
                     .map_or(s, |prev| prev.value)
             });
-            self.inside_loop = each.is_some();
+            if let Some(nodes) = scope.nodes.as_mut() {
+                nodes.items = each.is_some()
+            }
             scope.input = each.unwrap_or(arg);
             let mut value = self.slots.scope();
             let mut overlapping = false;
@@ -416,7 +419,6 @@ impl Compiler {
                     let callee = match child {
                         None | Some(Err(_)) => {
                             self.effects += 1;
-                            self.history = true;
                             self.shared_state = true;
                             Child::Dynamic(key.clone())
                         }
@@ -432,7 +434,6 @@ impl Compiler {
                                 stack.pop();
                                 match linked {
                                     Ok(g) => {
-                                        self.history |= g.history;
                                         value = g.result;
                                         Child::Linked(Box::new(g))
                                     }
@@ -463,7 +464,6 @@ impl Compiler {
                                     content: FunctionNodeContent::Version1(_)
                                 }
                         );
-                        self.history = true;
                     }
                     Op::Host
                 }
@@ -561,9 +561,8 @@ impl Compiler {
                 }
             }
             if enabled && straight {
-                self.names.insert(node.name.clone(), output);
+                names.insert(node.name.clone(), output);
             }
-            let captures = std::mem::take(&mut self.captures);
             ids.insert(node.id.clone(), id);
             let retain = matches!(node.kind, InputNode { .. })
                 && model.edges.len() >= model.nodes.len()
@@ -628,9 +627,7 @@ impl Compiler {
                 op,
                 value,
                 output,
-                history,
-                needs_history: self.history && enabled,
-                captures,
+                needs_history: enabled,
                 list,
                 join,
                 join_base,
@@ -660,12 +657,6 @@ impl Compiler {
         } else {
             self.slots.scope()
         };
-        let history = nodes.iter().any(|n| n.needs_history);
-        self.history = outer_history;
-        self.names = outer_names;
-        self.nested_input = outer_input;
-        self.captures = outer_captures;
-        self.inside_loop = outer_loop;
         let mut visits = Vec::new();
         // With two live arms the first one demands the second before
         // continuing. With only the second live, its intervening siblings
@@ -706,7 +697,7 @@ impl Compiler {
             terminals,
             result,
             straight,
-            history,
+            history: false,
         })
     }
 
@@ -724,17 +715,37 @@ impl Compiler {
                     .map(|k| self.slots.field(n.arg, k))
                     .collect();
                 n.effects -= 1;
-                n.needs_history = false;
             }
             if let Op::Call(Child::Linked(child)) = &mut n.op {
                 n.effects -= self.specialize(child);
-                n.needs_history &= child.history || n.select.is_some();
                 if n.effects == 0 && effects > 0 && !child.nodes.iter().any(|v| v.ordered_items) {
                     n.ordered_items = false
                 }
             } else if n.script.is_some() {
                 n.ordered_items = false
             }
+            let scoped = |e: &Expr| e.records.is_some();
+            n.needs_history &= n.select.as_ref().is_some_and(scoped)
+                || match &n.op {
+                    Op::Assign(a) => a.iter().any(|a| scoped(&a.source)),
+                    Op::Switch(s) => {
+                        s.inputs.iter().flat_map(|f| &f.source).any(scoped)
+                            || s.cases
+                                .iter()
+                                .any(|c| c.tests.iter().chain(&c.values).flatten().any(scoped))
+                    }
+                    Op::Call(Child::Linked(child)) => child.history,
+                    Op::Call(Child::Dynamic(_)) => true,
+                    Op::Host => {
+                        n.script.is_none()
+                            && matches!(
+                                n.model.kind,
+                                DecisionNodeKind::FunctionNode { .. }
+                                    | DecisionNodeKind::CustomNode { .. }
+                            )
+                    }
+                    _ => false,
+                };
             removed += effects - n.effects;
         }
         g.history = g.nodes.iter().any(|n| n.needs_history);

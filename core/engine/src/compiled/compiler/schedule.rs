@@ -26,7 +26,7 @@ impl Compiler {
     pub(super) fn binding(&mut self, source: &Expr) -> Option<usize> {
         source.linked.as_ref().ok().and_then(|map| {
             let program = self.code[source.id.0].as_ref().ok()?;
-            if source.ordered || source.environment.is_some() {
+            if source.ordered || source.records.is_some() {
                 return None;
             }
             let reads = program

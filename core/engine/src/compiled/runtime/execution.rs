@@ -43,7 +43,7 @@ impl<'a> Frame<'a> {
         if code.unconditional() {
             return true;
         }
-        if e.environment.is_some() {
+        if e.records.is_some() {
             return false;
         }
         if let Some(s) = code.projection() {
@@ -246,25 +246,21 @@ impl<'a> Frame<'a> {
             out.clear();
             return out;
         }
-        if let Some(env) = &e.environment {
-            self.write(env.target, rows, cx, |data, r| {
-                let root = data.at(env.input, r).materialize().depth_clone(1);
-                if root.is_object() {
-                    root.dot_insert("$nodes", data.at(env.nodes, r).materialize());
-                    if let Some(dollar) = env.dollar {
-                        let value = data.at(dollar, r);
-                        if !matches!(value, Cell::Missing) {
-                            root.dot_insert("$", value.materialize());
-                        }
-                    }
-                }
-                root.into()
-            });
-        }
         match &e.linked {
             Ok(map) => {
                 let code = cx.code[e.id.0].as_ref().expect("linked code");
                 let mut bound = code.link(map, &self.data);
+                let counts = history::Counts::default();
+                let records;
+                if let Some(bindings) = &e.records {
+                    records = history::Records {
+                        bindings,
+                        data: &self.data,
+                        history: cx.history,
+                        counts: &counts,
+                    };
+                    bound = bound.with_records(&records)
+                }
                 if rows.len() != self.data.len()
                     || matches!(site, Site::Quiet) && !rows.iter().copied().eq(0..rows.len())
                 {
@@ -281,6 +277,9 @@ impl<'a> Frame<'a> {
                     self.vm.run_unary(&bound, &mut out)
                 } else {
                     self.vm.run(&bound, &mut out)
+                }
+                if e.records.is_some() {
+                    counts.report(cx)
                 }
                 self.submission(cx, e, map, code, rows.len());
                 if !matches!(site, Site::Quiet) {
@@ -364,13 +363,17 @@ impl<'a> Frame<'a> {
                     None => self.eval(&a.source, &active, site, cx),
                 };
                 out.resolve_missing();
-                if obs.is_some() || record.is_some() {
+                // The expression result may be patched by a later assignment
+                // or passed to a mutable consumer. Do not mutate a scoped alias.
+                let detach = a.source.reads_context
+                    && (record.is_some() || cx.mutable && matches!(site, Site::Node(_)));
+                if obs.is_some() || record.is_some() || detach {
                     for (i, &r) in active.iter().enumerate() {
                         if !self.live(r) {
                             continue;
                         }
                         let mut value = out.at(i).materialize();
-                        if record.is_some() && a.source.uses_local {
+                        if detach && (value.is_object() || value.is_array()) {
                             value = value.deep_clone();
                             out.replace(i, value.clone().into());
                         }

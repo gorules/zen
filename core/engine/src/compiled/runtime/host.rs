@@ -45,8 +45,15 @@ impl<'a> Frame<'a> {
         for &r in rows {
             let arg = node.each.unwrap_or(node.arg);
             let input = self.data.at(arg, r).materialize();
-            let history = self.data.at(node.history, r);
-            let nodes = history.is_record().then(|| history.materialize());
+            let nodes = if let Some(history) = cx.history.filter(|_| node.needs_history && !schema)
+            {
+                let counts = history::Counts::default();
+                let value = history.read(&self.data, r, &[], lane::Projection::Value, &counts);
+                counts.report(cx);
+                value
+            } else {
+                None
+            };
             let extensions = cx.request.clone().unwrap_or_else(|| cx.fresh());
             if let Some(d) = &mut cx.metrics {
                 d.hosts += 1;

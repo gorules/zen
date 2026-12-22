@@ -102,7 +102,7 @@ impl Compiler {
         let projection = if let Some(input) = field {
             let Some(e) = &input.source else { return };
             let Some(slot) = e.projection else { return };
-            if e.uses_local || e.environment.is_some() {
+            if e.uses_dollar || e.records.is_some() {
                 return;
             }
             Some((
@@ -117,7 +117,7 @@ impl Compiler {
             Range(lane::DecimalRange),
         }
         let pattern = |e: &Expr| {
-            if e.environment.is_some() {
+            if e.records.is_some() {
                 return None;
             }
             let map = e.linked.as_ref().ok()?;
@@ -132,7 +132,7 @@ impl Compiler {
                 if map[slot] != f.slot {
                     return None;
                 }
-            } else if e.uses_local {
+            } else if e.uses_dollar {
                 return None;
             }
             Some((projection.unwrap_or((map[slot], map[Slot::ROOT])), v))
@@ -190,10 +190,8 @@ impl Compiler {
                 constants &= self.code[e.id.0]
                     .as_ref()
                     .is_ok_and(|p| p.literal().is_some());
-                common &= Some(e.id) == first
-                    && !e.uses_local
-                    && e.environment.is_none()
-                    && e.linked.is_ok()
+                common &=
+                    Some(e.id) == first && !e.uses_dollar && e.records.is_none() && e.linked.is_ok()
             } else {
                 constants = false;
                 common = false

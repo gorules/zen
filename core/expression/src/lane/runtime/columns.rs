@@ -90,7 +90,11 @@ impl<'a> Runner<'a> {
         if let (Branch::Short(L::NullishCoalescing, _), Location::Input(s)) =
             (branch, self.vectors[test.index()].location)
         {
-            if b.stored_list(s).is_some() {
+            if b.stored_list(s).is_some()
+                || b.records.is_some()
+                    && (0..domain.len)
+                        .all(|i| !domain.active(i) || self.faults.failed(i) || b.known_record(s, i))
+            {
                 self.vectors[d].location = Location::Input(s);
                 return;
             }
@@ -379,12 +383,49 @@ impl<'a> Runner<'a> {
                 self.vectors[d].output = output;
                 continue;
             }
+            // A known record can pass through ?? without losing its binding.
+            // A subsequent shape query need not read its contents.
+            let mut type_query = false;
+            let projection = if b.records.is_some() {
+                match &inst.op {
+                    Op::Fetch(base, key) => Some((*base, Some(*key))),
+                    Op::Call(call, args) if call.keys() || call.is_type() => {
+                        type_query = call.is_type();
+                        Some((args[0], None))
+                    }
+                    _ => None,
+                }
+                .and_then(|(base, key)| {
+                    match self.vectors[base.index()].location {
+                        Location::Input(slot) => Some((slot, key)),
+                        _ => None,
+                    }
+                })
+            } else {
+                None
+            };
             let values = output.values();
             values.reserve(n);
             for i in 0..n {
                 if !domain.active(i) || self.faults.failed(i) {
                     values.push(Cell::Missing);
                     continue;
+                }
+                if let Some((slot, key)) = projection {
+                    let projected = if type_query {
+                        b.known_record(slot, i).then_some(Cell::Text("object"))
+                    } else if let Some(reg) = key {
+                        self.vectors[reg.index()]
+                            .at(b, i)
+                            .text()
+                            .and_then(|k| b.projection(slot, i, Projection::Field(k)))
+                    } else {
+                        b.projection(slot, i, Projection::Keys)
+                    };
+                    if let Some(v) = projected {
+                        values.push(v);
+                        continue;
+                    }
                 }
                 if matches!(
                     inst.op,

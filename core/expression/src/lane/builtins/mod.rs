@@ -83,6 +83,12 @@ impl Call {
             kind,
         })
     }
+    pub(super) fn is_type(&self) -> bool {
+        matches!(self.kind, Kind::Function(FunctionKind::Internal(F::Type)))
+    }
+    pub(super) fn keys(&self) -> bool {
+        matches!(self.kind, Kind::Function(FunctionKind::Internal(F::Keys)))
+    }
     pub fn invoke<'a, 'r>(
         &self,
         args: &[Reg],

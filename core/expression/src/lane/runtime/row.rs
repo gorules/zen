@@ -61,7 +61,7 @@ impl<'a> Row<'a> {
                 return Ok(item.project(&path.step));
             }
         }
-        if mode == Lookup::Identifier && !b.record(self.index) {
+        if mode == Lookup::Identifier && b.in_input(slot) && !b.record(self.index) {
             let root = b.direct(b.root, self.index).unwrap_or_default();
             if !root.is_null() {
                 return Err(Kernel::unsupported("FetchEnv"));

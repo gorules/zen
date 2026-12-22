@@ -43,7 +43,10 @@ pub struct Diagnostics {
     pub snapshot_nodes: usize,
     pub joined_exceptions: usize,
     pub forwarded: usize,
+    /// Owned whole-history records, including nested parent views.
     pub histories: usize,
+    pub history_fields: usize,
+    pub history_keys: usize,
     pub hosts: usize,
     pub runtimes: usize,
     pub contexts: usize,

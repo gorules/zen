@@ -49,8 +49,9 @@ impl Program {
 pub(super) struct Expr {
     pub binding: Option<usize>,
     pub source: Name,
-    pub uses_local: bool,
-    pub environment: Option<Environment>,
+    pub uses_dollar: bool,
+    pub reads_context: bool,
+    pub records: Option<Box<Bindings>>,
     pub id: ExprId,
     pub site: usize,
     pub predicate: Option<usize>,
@@ -58,11 +59,12 @@ pub(super) struct Expr {
     pub ordered: bool,
     pub linked: Result<Mapping, IsolateError>,
 }
-pub(super) struct Environment {
-    pub target: Slot,
-    pub input: Slot,
-    pub nodes: Slot,
+/// Only unresolved record reads need a callback. Ordinary input, local
+/// and statically published node fields are addressed by the Lane mapping.
+pub(super) struct Bindings {
+    pub root: Option<Slot>,
     pub dollar: Option<Slot>,
+    pub history: Vec<(Slot, Box<[Step]>)>,
 }
 impl Expr {
     pub fn projection(&self) -> Option<Slot> {
@@ -183,9 +185,7 @@ pub(super) struct Node {
     pub op: Op,
     pub value: Slot,
     pub output: Slot,
-    pub history: Slot,
     pub needs_history: bool,
-    pub captures: Vec<Slot>,
     pub list: Option<Slot>,
     pub join: Vec<JoinField>,
     pub join_base: Option<Slot>,

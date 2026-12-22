@@ -6,7 +6,6 @@ use crate::model::GraphContent;
 struct Resolved {
     source: Arc<GraphContent>,
     plan: Program,
-    parent: Slot,
     pure: bool,
     projections: bool,
 }
@@ -18,7 +17,7 @@ impl Resolved {
     ) -> Result<Self, String> {
         let host = cx.host.expect("graph extensions");
         cx.observe(|d| d.child_preparations += 1);
-        let mut plan = Program::link_graph(
+        let plan = Program::link_graph(
             source.clone(),
             host.loader.clone(),
             host.custom_node.clone(),
@@ -45,7 +44,7 @@ impl Resolved {
                     && match &n.op {
                         Op::Bind => true,
                         Op::Assign(list) => list.iter().all(|a| {
-                            !a.source.uses_local
+                            !a.source.uses_dollar
                                 && plan.code[a.source.id.0].as_ref().is_ok_and(|code| {
                                     code.literal().is_some()
                                         || code.projection().is_some_and(|s| {
@@ -57,11 +56,9 @@ impl Resolved {
                         _ => false,
                     }
             });
-        let parent = plan.slots.scope();
         Ok(Self {
             source,
             plan,
-            parent,
             pure,
             projections,
         })
@@ -193,9 +190,12 @@ impl Frame<'_> {
             cx.observe(|d| d.gathered += rows.len());
         };
         bind(node.each.unwrap_or(node.arg), Slot::ROOT);
-        if g.history {
-            bind(node.history, child.parent)
-        }
+        let parent = cx.history.filter(|_| g.history).map(|view| history::Rows {
+            last: Default::default(),
+            view,
+            data: &self.data,
+            rows,
+        });
         if let Some(d) = &mut cx.metrics {
             d.dynamic_widths.push(rows.len());
             d.records += rows.len()
@@ -204,10 +204,11 @@ impl Frame<'_> {
         let opened = cx.enter(!child.pure);
         let mut realm = None;
         let mut inner = Context {
+            history: parent.as_ref().map(|h| h as &dyn history::History),
             code: &plan.code,
             mutable: plan.isolate,
             host: plan.host.as_ref(),
-            request: cx.request.as_ref().map(|req| NodeHandlerExtensions {
+            request: &mut cx.request.as_ref().map(|req| NodeHandlerExtensions {
                 function_runtime: req.function_runtime.clone(),
                 ..plan.host.as_ref().expect("child extensions").clone()
             }),
@@ -215,7 +216,7 @@ impl Frame<'_> {
             realm: &mut realm,
             metrics: cx.metrics.as_deref_mut(),
         };
-        Box::pin(f.graph(g, &domain, depth + 1, Some(child.parent), &mut inner)).await;
+        Box::pin(f.graph(g, &domain, depth + 1, &mut inner)).await;
         drop(inner);
         cx.leave(opened);
         let mut out = self.buffer();

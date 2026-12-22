@@ -10,11 +10,28 @@ enum Source<'p, 'a> {
     Linked(&'p Storage<'a>, &'p Mapping, Selection<'p>),
 }
 
+/// Optional projections on a record supplied by the caller. A provider can
+/// answer a field or keys request without constructing the complete record.
+/// Returning None defers to normal slot access and the ordinary kernel.
+#[derive(Clone, Copy)]
+pub enum Projection<'k> {
+    Value,
+    Field(&'k str),
+    Keys,
+}
+
+pub trait Records {
+    /// True only when the provider can guarantee a non-null record.
+    fn is_record(&self, slot: Slot, row: usize) -> bool;
+    fn project(&self, slot: Slot, row: usize, request: Projection<'_>) -> Option<Variable>;
+}
+
 /// Direct columns are resolved once per binding. A missing direct route means
 /// "check the parent at this row", never an inferred type or shape promise.
 pub struct Bound<'p, 'a> {
     pub(super) program: &'p Program,
     source: Source<'p, 'a>,
+    pub(super) records: Option<&'p dyn Records>,
     pub(super) root: Slot,
     columns: SmallVec<[Option<Column<'a>>; 8]>,
 }
@@ -30,6 +47,7 @@ impl Program {
         );
         Bound {
             program: self,
+            records: None,
             source: Source::Linked(storage, map, Selection::All),
             root: Slot::ROOT,
             columns: SmallVec::new(),
@@ -68,6 +86,7 @@ impl<'p, 'a> Bound<'p, 'a> {
         Self {
             program,
             root,
+            records: None,
             source: Source::Input(view),
             columns,
         }
@@ -75,10 +94,36 @@ impl<'p, 'a> Bound<'p, 'a> {
     pub(super) fn items(program: &'p Program, rows: &'p [Cell<'a>], root: Slot) -> Self {
         Self {
             program,
+            records: None,
             source: Source::Items(rows),
             root,
             columns: SmallVec::new(),
         }
+    }
+    /// The provider receives expression-local slots and physical storage rows.
+    pub fn with_records(mut self, records: &'p dyn Records) -> Self {
+        self.records = Some(records);
+        self
+    }
+    fn physical(&self, row: usize) -> usize {
+        match self.source {
+            Source::Linked(_, _, Selection::Indices(rows)) => rows[row],
+            _ => row,
+        }
+    }
+    pub(super) fn known_record(&self, s: Slot, row: usize) -> bool {
+        self.records
+            .is_some_and(|p| p.is_record(s, self.physical(row)))
+    }
+    pub(super) fn projection(
+        &self,
+        s: Slot,
+        row: usize,
+        request: Projection<'_>,
+    ) -> Option<Cell<'a>> {
+        self.records?
+            .project(s, self.physical(row), request)
+            .map(Into::into)
     }
     /// Selection is in caller slot order, independent of input view layout.
     pub fn select(mut self, indices: &'p [usize]) -> Self {
@@ -103,6 +148,9 @@ impl<'p, 'a> Bound<'p, 'a> {
         self.len() == 0
     }
     pub(super) fn column(&self, s: Slot) -> Option<Column<'_>> {
+        if self.records.is_some() && s == self.root {
+            return None;
+        }
         match self.source {
             Source::Input(v) if matches!(v.selection(), Selection::All) => {
                 self.columns.get(s.index()).copied().flatten()
@@ -154,11 +202,8 @@ impl<'p, 'a> Bound<'p, 'a> {
     #[inline]
     pub(super) fn load(&self, s: Slot, mode: Lookup, row: usize) -> Option<Result<Cell<'a>>> {
         let Source::Input(view) = self.source else {
-            if let Source::Linked(storage, map, _) = self.source {
-                if mode == Lookup::Identifier
-                    && storage.layout()[map[s]].parent == map[self.root]
-                    && !self.record(row)
-                {
+            if let Source::Linked(..) = self.source {
+                if mode == Lookup::Identifier && self.in_input(s) && !self.record(row) {
                     return Some(Err(Kernel::unsupported("FetchEnv")));
                 }
             }
@@ -283,6 +328,9 @@ impl<'p, 'a> Bound<'p, 'a> {
         Some((indices, *values, outer, inner))
     }
     pub(super) fn gather(&self, s: Slot, out: &mut Output<'a>) -> bool {
+        if self.records.is_some() && s == self.root {
+            return false;
+        }
         let (indices, column, len) = match self.source {
             Source::Input(view) => {
                 let Selection::Indices(rows) = view.selection() else {
@@ -345,6 +393,11 @@ impl<'p, 'a> Bound<'p, 'a> {
         }
     }
     pub(super) fn direct(&self, s: Slot, row: usize) -> Option<Cell<'a>> {
+        if self.records.is_some() {
+            if let Some(v) = self.projection(s, row, Projection::Value) {
+                return Some(v);
+            }
+        }
         match self.source {
             Source::Items(rows) => (s == self.root).then(|| rows[row].clone()),
             Source::Input(v) if self.columns.is_empty() => (s == self.root).then(|| v.at(row)),
@@ -359,6 +412,15 @@ impl<'p, 'a> Bound<'p, 'a> {
             )),
         }
     }
+    pub(super) fn in_input(&self, s: Slot) -> bool {
+        match self.source {
+            Source::Linked(data, map, _) => {
+                let path = &data.layout()[map[s]];
+                path.parent == map[self.root] && !matches!(path.step, Step::Scope)
+            }
+            _ => true,
+        }
+    }
     pub(super) fn check_records(&self, s: Slot, mode: Lookup, domain: Domain, faults: &mut Faults) {
         if mode != Lookup::Identifier {
             return;
@@ -366,8 +428,7 @@ impl<'p, 'a> Bound<'p, 'a> {
         let Source::Linked(storage, map, _) = self.source else {
             return;
         };
-        if storage.layout()[map[s]].parent != map[self.root] || storage.record_scope(map[self.root])
-        {
+        if !self.in_input(s) || storage.record_scope(map[self.root]) {
             return;
         }
         for i in 0..domain.len {
@@ -384,7 +445,7 @@ impl<'p, 'a> Bound<'p, 'a> {
                 if storage.record_scope(map[self.root]) {
                     return true;
                 }
-                let root = self.direct(self.root, row).unwrap_or_default();
+                let root = storage.at(map[self.root], self.physical(row));
                 root.is_record() || root.is_null()
             }
         }

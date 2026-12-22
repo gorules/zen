@@ -77,6 +77,21 @@ impl<'a> ValueRef<'a> {
             _ => None,
         }
     }
+    /// Enumerate present fields without materializing their values.
+    pub fn for_each_key(&self, mut visit: impl FnMut(&str)) {
+        match self {
+            Self::Record(c, row) => {
+                for (name, field) in &c.fields {
+                    if !matches!(field.at(*row), Self::Missing) {
+                        visit(name)
+                    }
+                }
+            }
+            Self::Json(Value::Object(map)) => map.keys().for_each(|k| visit(k)),
+            Self::Owned(Variable::Object(map)) => map.borrow().keys().for_each(|k| visit(k)),
+            _ => {}
+        }
+    }
     pub fn field(&self, key: &str) -> Self {
         match self {
             Self::Record(c, row) => c.get(key).map(|v| v.at(*row)),

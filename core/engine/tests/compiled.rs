@@ -1757,3 +1757,201 @@ async fn missed_table_normalizes_the_next_input_but_keeps_history() {
         }
     }
 }
+
+#[tokio::test]
+async fn scoped_history_projects_only_visible_rows() {
+    let switch = json!({"id":"s","name":"s","type":"switchNode","content":{"hitPolicy":"first","statements":[{"id":"p","condition":"price>2"},{"id":"n","condition":""}]}});
+    let d=chain(vec![input_node(),switch,calc("a","price+2"),calc("b","price-1"),
+        calc("end","[$nodes[$nodes.input.key].cost, $nodes.a.cost, $nodes.b.cost, len(keys($nodes)), $nodes.input.price]"),output_node()],
+        &[("i","s",None),("s","a",Some("p")),("s","b",Some("n")),("a","end",None),("b","end",None),("end","o",None)]);
+    let p = d.prepare().await.unwrap();
+    let raw = vec![
+        json!({"price":1,"key":"a"}),
+        json!({"price":4,"key":"a"}),
+        json!({"price":0,"key":"b"}),
+    ];
+    let mut run = p.session();
+    run.enable_diagnostics(true);
+    for opts in [Default::default(), traced(), Default::default()] {
+        run.run(View::from(raw.as_slice()).select(&[2, 0, 1, 2]), opts)
+            .await;
+        for (i, r) in [2, 0, 1, 2].into_iter().enumerate() {
+            let v = d.evaluate((&raw[r]).into()).await.unwrap();
+            assert_eq!(json!(run.result(i).unwrap()), json!(v.result));
+            if opts.trace {
+                Trace::validate(&run.trace(i).unwrap().document(false)).unwrap();
+            }
+        }
+        let m = run.diagnostics().unwrap();
+        if !opts.trace {
+            assert_eq!((m.histories, m.history_keys), (0, 4));
+            assert!(m.history_fields >= 12);
+        }
+    }
+}
+
+#[tokio::test]
+async fn local_and_history_bindings_are_independent() {
+    let d = Decision::from(graph(
+        "expressionNode",
+        json!({"expressions":[
+            {"id":"a","key":"first","value":"$nodes.input.price"},
+            {"id":"b","key":"second","value":"$.first + $nodes.input.price"},
+            {"id":"c","key":"seen","value":"[$root.$.first, '$nodes' in keys($root), '$' in keys($root)]"},
+            {"id":"d","key":"all","value":"$nodes"}
+        ]}),
+    ));
+    let rows = vec![
+        json!({"price":2,"$nodes":{"input":{"price":-1}}}),
+        json!({"price":8}),
+    ];
+    let plan = d.prepare().await.unwrap();
+    let mut run = plan.session();
+    run.enable_diagnostics(true);
+    for opts in [Default::default(), traced()] {
+        run.run(&rows, opts).await;
+        for (i, input) in rows.iter().enumerate() {
+            let v = d.evaluate(input.into()).await.unwrap();
+            assert_eq!(json!(run.result(i).unwrap()), json!(v.result));
+        }
+        if !opts.trace {
+            assert_eq!(run.diagnostics().unwrap().histories, 2);
+        }
+    }
+}
+
+#[tokio::test]
+async fn table_history_is_not_the_last_unary_input() {
+    for (field, test, output, indexed) in [
+        ("$nodes.input.price", "1", "$nodes.input.price + 1", true),
+        ("price", "> 0", "$ + $nodes.input.price", false),
+    ] {
+        let decision = Decision::from(graph(
+            "decisionTableNode",
+            json!({"inputs":[{"id":"i","field":field}],
+            "outputs":[{"id":"o","field":"answer"}],"hitPolicy":"first",
+            "rules":[{"_id":"a","i":test,"o":output},{"_id":"b","i":"2","o":"10"}]}),
+        ));
+        let plan = decision.prepare().await.unwrap();
+        let data = Columns::new(3).with("price", Column::I64(&[1, 2, 3]));
+        let mut run = plan.session();
+        run.enable_diagnostics(true);
+        for opts in [traced(), Default::default()] {
+            run.run(&data, opts).await;
+            for i in 0..3 {
+                let v = decision
+                    .evaluate(json!({"price":i+1}).into())
+                    .await
+                    .unwrap();
+                assert_eq!(json!(run.result(i).unwrap()), json!(v.result));
+            }
+            let d = run.diagnostics().unwrap();
+            assert_eq!(d.histories, 0);
+            assert_eq!(d.lookups > 0, indexed);
+        }
+    }
+}
+
+#[tokio::test]
+async fn looped_child_history_maps_back_to_each_parent() {
+    let loader = Arc::new(MemoryLoader::default());
+    loader.add(
+        "child",
+        expression("$nodes.input.price + $nodes.input.$nodes.input.fee"),
+    );
+    loader.add(
+        "main",
+        graph(
+            "decisionNode",
+            json!({"key":"child","executionMode":"loop","inputField":"items","outputPath":"lines"}),
+        ),
+    );
+    let engine = DecisionEngine::default().with_loader(loader);
+    let plan = engine.prepare("main", &[]).await.unwrap();
+    let rows = vec![
+        json!({"fee":10,"items":[{"price":3},{"price":5}]}),
+        json!({"fee":1,"items":[]}),
+        json!({"fee":100,"items":[{"price":6}]}),
+    ];
+    let mut run = plan.session();
+    run.enable_diagnostics(true);
+    for opts in [Default::default(), traced()] {
+        run.run(View::from(rows.as_slice()).select(&[2, 1, 0, 2]), opts)
+            .await;
+        for (i, r) in [2, 1, 0, 2].into_iter().enumerate() {
+            let v = engine.evaluate("main", (&rows[r]).into()).await.unwrap();
+            assert_eq!(json!(run.result(i).unwrap()), json!(v.result));
+        }
+        let m = run.diagnostics().unwrap();
+        assert_eq!(m.histories, 0);
+        assert_eq!(m.widths, [4]);
+    }
+}
+
+#[tokio::test]
+async fn history_is_lazy_on_skipped_reads_and_duplicate_names() {
+    let mut a = calc("a", "price + 1");
+    let mut b = calc("b", "cost * 2");
+    a["name"] = json!("quote");
+    b["name"] = json!("quote");
+    let d = chain(
+        vec![
+            input_node(),
+            a,
+            b,
+            calc(
+                "c",
+                "[false ? $nodes : null, $nodes.quote.cost, len(keys($nodes))]",
+            ),
+            output_node(),
+        ],
+        &[
+            ("i", "a", None),
+            ("a", "b", None),
+            ("b", "c", None),
+            ("c", "o", None),
+        ],
+    );
+    let plan = d.prepare().await.unwrap();
+    let rows = vec![json!({"price":2}), json!({"price":4})];
+    let mut run = plan.session();
+    run.enable_diagnostics(true);
+    run.run(&rows, Default::default()).await;
+    assert_eq!(run.diagnostics().unwrap().histories, 0);
+    for (i, x) in [6, 10].into_iter().enumerate() {
+        assert_eq!(json!(run.result(i).unwrap()), json!({"cost":[null,x,2]}));
+    }
+}
+
+#[tokio::test]
+async fn record_shape_queries_keep_nested_scopes_lazy() {
+    let loader = Arc::new(MemoryLoader::default());
+    loader.add(
+        "child",
+        expression("[len(keys($root ?? {})), type($root), type($nodes)]"),
+    );
+    loader.add(
+        "main",
+        graph(
+            "decisionNode",
+            json!({"key":"child","executionMode":"loop","inputField":"items","outputPath":"lines"}),
+        ),
+    );
+    let engine = DecisionEngine::default().with_loader(loader);
+    let plan = engine.prepare("main", &[]).await.unwrap();
+    let rows = vec![
+        json!({"items":[{"x":1},{"x":2}]}),
+        json!({"items":[]}),
+        json!({"items":[{"x":null}]}),
+    ];
+    let mut run = plan.session();
+    run.enable_diagnostics(true);
+    for opts in [traced(), Default::default()] {
+        run.run(&rows, opts).await;
+        for (i, row) in rows.iter().enumerate() {
+            let old = engine.evaluate("main", row.into()).await.unwrap();
+            assert_eq!(json!(run.result(i).unwrap()), json!(old.result));
+        }
+        assert_eq!(run.diagnostics().unwrap().histories, 0);
+    }
+}

@@ -1,5 +1,107 @@
 use super::*;
 
+struct Links {
+    mapping: Mapping,
+    dollar: bool,
+    context: bool,
+    records: Option<Box<Bindings>>,
+}
+
+type Aliases = smallvec::SmallVec<[(Slot, Slot); 4]>;
+
+impl Published<'_> {
+    fn bind(self, history: Slot, local: &Slots, slots: &mut Slots, aliases: &mut Aliases) {
+        aliases.push((history, self.slot));
+        if self.items {
+            return; // Item rows need the parent mapping.
+        }
+        for &name in local.children(history) {
+            let Step::Field(k) = &local[name].step else {
+                continue;
+            };
+            let Some(&target) = self.names.get(k.as_str()) else {
+                continue;
+            };
+            if self.nested_input != Some(target) {
+                aliases.push((name, target));
+                continue;
+            }
+            // The child input has a virtual field for its parent's history.
+            for &field in local.children(name) {
+                if let Step::Field(key) = &local[field].step {
+                    if key.as_str() != "$nodes" {
+                        aliases.push((field, slots.field(target, key)));
+                    }
+                }
+            }
+        }
+    }
+
+    fn path(self, slots: &Slots, mut target: Slot) -> Option<Box<[Step]>> {
+        if target != self.slot && !slots.ancestors(target).any(|s| s == self.slot) {
+            return None;
+        }
+        let mut path = Vec::new();
+        while target != self.slot {
+            let step = &slots[target];
+            path.push(step.step.clone());
+            target = step.parent;
+        }
+        path.reverse();
+        Some(path.into_boxed_slice())
+    }
+}
+
+impl Scope<'_> {
+    fn link(self, program: &lane::Program, slots: &mut Slots) -> Links {
+        let local = program.slots();
+        let mut aliases = Aliases::new();
+        let input = local.get(Slot::ROOT, Step::Field("$".into()));
+        let history_slot = local.get(Slot::ROOT, Step::Field("$nodes".into()));
+        let mut context = input.is_some() || history_slot.is_some();
+        let mut dollar = input.is_some() && self.dollar.is_some();
+        if let Some(pair) = input.zip(self.dollar) {
+            aliases.push(pair);
+        }
+        if let Some((slot, nodes)) = history_slot.zip(self.nodes) {
+            nodes.bind(slot, local, slots, &mut aliases);
+        }
+        let mapping = slots.link_with(self.input, local, &aliases);
+        let mut root = (context && !program.local_stores() && program.writes().next().is_some())
+            .then_some(self.input);
+        let mut history = vec![];
+        if self.nodes.is_some() || self.dollar.is_some() {
+            for dep in program.reads() {
+                let lane::Access::Read(s) = dep.access else {
+                    continue;
+                };
+                if s == Slot::ROOT {
+                    root = Some(self.input);
+                    dollar |= self.dollar.is_some();
+                    context = true;
+                } else if let Some(nodes) = self.nodes.filter(|_| history_slot.is_some()) {
+                    if let Some(path) = nodes.path(slots, mapping[s]) {
+                        history.push((s, path));
+                    }
+                }
+            }
+        }
+        let records = (root.is_some() || !history.is_empty()).then(|| {
+            Box::new(Bindings {
+                root,
+                dollar: self.dollar,
+                history,
+            })
+        });
+        Links {
+            mapping,
+            dollar,
+            context,
+            records,
+        }
+    }
+}
+
 impl Compiler {
     pub fn path(&mut self, root: Slot, path: &str) -> Slot {
         path.split('.').fold(root, |p, k| self.slots.field(p, k))
@@ -26,8 +128,9 @@ impl Compiler {
         });
         let site = self.sites;
         self.sites += 1;
-        let mut uses_local = false;
-        let mut environment = None;
+        let mut uses_dollar = false;
+        let mut reads_context = false;
+        let mut records = None;
         let mut projection = None;
         let mut ordered = false;
         let linked = self.code[id.0].as_ref().map_err(Clone::clone).map(|p| {
@@ -35,97 +138,14 @@ impl Compiler {
             self.effects += usize::from(p.observable());
             self.local_effects += usize::from(ordered);
             self.isolate |= !p.local_stores() && p.writes().next().is_some();
-            let mut overrides = Vec::new();
-            for (slot, path) in p.slots().iter() {
-                if path.parent != Slot::ROOT {
-                    continue;
-                }
-                if let Step::Field(key) = &path.step {
-                    let address = match key.as_str() {
-                        "$" => {
-                            uses_local = true;
-                            scope.dollar
-                        }
-                        "$nodes" => {
-                            uses_local = true;
-                            if scope.nodes.is_some() {
-                                for dep in p.reads() {
-                                    let lane::Access::Read(mut read) = dep.access else {
-                                        continue;
-                                    };
-                                    if read == slot {
-                                        self.history = true;
-                                        continue;
-                                    }
-                                    let mut child = None;
-                                    while p.slots()[read].parent != slot
-                                        && !matches!(p.slots()[read].step, Step::Scope)
-                                    {
-                                        child = Some(read);
-                                        read = p.slots()[read].parent
-                                    }
-                                    if p.slots()[read].parent != slot {
-                                        continue;
-                                    }
-                                    let Step::Field(name) = &p.slots()[read].step else {
-                                        self.history = true;
-                                        continue;
-                                    };
-                                    if let Some(&source) = self.names.get(name.as_str()) {
-                                        // A child's input has an extra $nodes member in
-                                        // history. A static field can bypass that wrapper.
-                                        let source = if Some(source) == self.nested_input {
-                                            let Some((id, Step::Field(key))) =
-                                                child.map(|id| (id, &p.slots()[id].step))
-                                            else {
-                                                self.history = true;
-                                                continue;
-                                            };
-                                            if key.as_str() == "$nodes" {
-                                                self.history = true;
-                                                continue;
-                                            }
-                                            read = id;
-                                            self.slots.field(source, key)
-                                        } else {
-                                            source
-                                        };
-                                        overrides.push((read, source));
-                                        if self.inside_loop && !self.captures.contains(&source) {
-                                            self.captures.push(source)
-                                        }
-                                    } else {
-                                        self.history = true
-                                    }
-                                }
-                            }
-                            scope.nodes
-                        }
-                        _ => None,
-                    };
-                    if let Some(target) = address {
-                        overrides.push((slot, target))
-                    }
-                }
+            let links = scope.link(p, &mut self.slots);
+            uses_dollar = links.dollar;
+            reads_context = links.context;
+            records = links.records;
+            let mapping = links.mapping;
+            if records.is_none() {
+                projection = p.projection().map(|s| mapping[s]);
             }
-            let mut root = scope.input;
-            if let Some(nodes) = scope.nodes {
-                if p.reads()
-                    .any(|d| matches!(d.access, lane::Access::Read(Slot::ROOT)))
-                {
-                    self.history = true;
-                    uses_local = true;
-                    root = self.slots.scope();
-                    environment = Some(Environment {
-                        target: root,
-                        input: scope.input,
-                        nodes,
-                        dollar: scope.dollar,
-                    });
-                }
-            }
-            let mapping = self.slots.link_with(root, p.slots(), &overrides);
-            projection = p.projection().map(|s| mapping[s]);
             mapping
         });
         Expr {
@@ -135,8 +155,9 @@ impl Compiler {
             binding: None,
             projection,
             ordered,
-            uses_local,
-            environment,
+            uses_dollar,
+            reads_context,
+            records,
             source: source.clone(),
             linked,
         }
@@ -208,11 +229,11 @@ impl Compiler {
             inputs
                 .iter()
                 .filter_map(|f| f.source.as_ref())
-                .any(|e| e.uses_local)
+                .any(|e| e.uses_dollar)
                 || cases.iter().any(|row| {
-                    row.values.iter().flatten().any(|e| e.uses_local)
+                    row.values.iter().flatten().any(|e| e.uses_dollar)
                         || row.tests.iter().zip(&inputs).any(|(e, f)| {
-                            f.source.is_none() && e.as_ref().is_some_and(|e| e.uses_local)
+                            f.source.is_none() && e.as_ref().is_some_and(|e| e.uses_dollar)
                         })
                 })
         });
@@ -232,11 +253,7 @@ impl Compiler {
             for case in &mut cases {
                 for (j, test) in case.tests.iter_mut().enumerate() {
                     if let Some(e) = test {
-                        if seen[&(j, e.id)] > 1
-                            && e.linked.is_ok()
-                            && !e.ordered
-                            && e.environment.is_none()
-                        {
+                        if seen[&(j, e.id)] > 1 && e.linked.is_ok() && !e.ordered {
                             e.predicate = Some(*groups.entry((j, e.id)).or_insert_with(|| {
                                 predicates += 1;
                                 predicates - 1

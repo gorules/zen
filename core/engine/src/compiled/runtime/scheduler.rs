@@ -7,13 +7,21 @@ pub(super) struct Routing {
     selected: Vec<usize>,
 }
 #[derive(Default)]
-struct Route {
+pub(super) struct Route {
     all: bool,
     active: Vec<bool>,
     picks: Vec<matching::Pick>,
     selected: Vec<usize>,
 }
 impl Route {
+    pub(super) fn published(&self, node: &Node, row: usize) -> bool {
+        self.active(row)
+            && (node.connected.is_empty()
+                || self
+                    .picks
+                    .get(row)
+                    .is_some_and(|p| p.hits.iter().any(|&i| node.connected[i])))
+    }
     fn active(&self, r: usize) -> bool {
         self.all || self.active.get(r) == Some(&true)
     }
@@ -47,7 +55,6 @@ impl<'a> Frame<'a> {
         g: &Graph,
         rows: &[usize],
         depth: u8,
-        parent: Option<Slot>,
         cx: &mut Context<'_>,
     ) {
         if depth >= cx.options.max_depth {
@@ -291,41 +298,17 @@ impl<'a> Frame<'a> {
                             })
                         }
                     }
-                    if node.needs_history {
-                        cx.observe(|d| d.histories += live.len());
-                        self.write(node.history, live, cx, |data, r| {
-                            let history = Variable::empty_object();
-                            for (id, prev) in g.nodes[..index].iter().enumerate() {
-                                if !g.straight && !routes[id].active(r) {
-                                    continue;
-                                }
-                                // A switch with every outgoing edge removed has
-                                // a trace event, but the walker never publishes it.
-                                if !prev.connected.is_empty()
-                                    && !routes[id].picks[r].hits.iter().any(|&i| prev.connected[i])
-                                {
-                                    continue;
-                                }
-                                let mut value = data.at(prev.output, r).materialize();
-                                if let Some(p) = parent
-                                    .filter(|_| matches!(prev.model.kind, Kind::InputNode { .. }))
-                                {
-                                    value = value.depth_clone(1);
-                                    value.dot_insert("$nodes", data.at(p, r).materialize());
-                                }
-                                if let Some(fields) = history.as_object() {
-                                    fields
-                                        .borrow_mut()
-                                        .insert(prev.model.name.as_ref().into(), value);
-                                }
-                            }
-                            history.into()
-                        });
-                    }
+                    let view = history::Published {
+                        graph: g,
+                        routes: &routes,
+                        current: index,
+                        parent: cx.history,
+                    };
+                    let cx = &mut cx.scoped(node.needs_history.then_some(&view));
                     let start = cx.options.trace.then(Instant::now);
                     let mut events = observations.as_deref_mut();
                     if let Some(select) = &node.select {
-                        if select.projection().is_none() || select.environment.is_some() {
+                        if select.projection().is_none() {
                             let out = self.eval(select, live, Site::Node(node), cx);
                             self.scatter(node.arg, live, out, cx)
                         } else if !self.data.record_scope(node.input)
@@ -598,7 +581,7 @@ impl<'a> Frame<'a> {
                 } else {
                     vec![]
                 };
-                Box::pin(self.graph(g, rows, depth + 1, Some(node.history), cx)).await;
+                Box::pin(self.graph(g, rows, depth + 1, cx)).await;
                 let normalize = !self.data.normalized(g.result);
                 if let Some(events) = obs.as_deref_mut() {
                     for (k, &r) in rows.iter().enumerate() {
@@ -687,7 +670,6 @@ impl<'a> Frame<'a> {
         };
         let mut items = self.buffer();
         let values = items.values();
-        let history = node.needs_history || !node.captures.is_empty();
         let previous = self
             .data
             .list(node.arg)
@@ -708,7 +690,7 @@ impl<'a> Frame<'a> {
                 values.len()
             };
             offsets.push(end);
-            if history {
+            if node.needs_history {
                 parents.resize(end, r)
             }
         }
@@ -725,21 +707,20 @@ impl<'a> Frame<'a> {
             cx.observe(|d| d.gathered += len);
             frame.publish(item, items)
         }
-        for slot in node
-            .captures
-            .iter()
-            .copied()
-            .chain(node.needs_history.then_some(node.history))
-        {
-            let mut h = frame.buffer();
-            h.values()
-                .extend(parents.iter().map(|&r| self.data.at(slot, r)));
-            frame.publish(slot, h)
-        }
         let mut details = events
             .is_some()
             .then(|| (0..len).map(|_| Observation::default()).collect::<Vec<_>>());
         if len > 0 {
+            let parent = cx
+                .history
+                .filter(|_| node.needs_history)
+                .map(|view| history::Rows {
+                    last: Default::default(),
+                    view,
+                    data: &self.data,
+                    rows: &parents,
+                });
+            let cx = &mut cx.scoped(parent.as_ref().map(|v| v as &dyn history::History));
             let domain: Vec<_> = (0..len).collect();
             if let Op::Call(Child::Dynamic(key)) = &node.op {
                 frame

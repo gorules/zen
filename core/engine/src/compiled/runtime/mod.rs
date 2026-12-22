@@ -4,6 +4,7 @@ mod demand;
 mod dispatch;
 mod dynamic;
 mod execution;
+mod history;
 mod host;
 mod javascript;
 mod matching;
@@ -24,11 +25,12 @@ pub struct Session<'a> {
 }
 
 struct Context<'s> {
+    history: Option<&'s dyn history::History>,
     code: &'s [Result<lane::Program, IsolateError>],
     mutable: bool,
     options: EvaluationOptions,
     host: Option<&'s NodeHandlerExtensions>,
-    request: Option<NodeHandlerExtensions>,
+    request: &'s mut Option<NodeHandlerExtensions>,
     realm: &'s mut Option<javascript::Realm>,
     metrics: Option<&'s mut Diagnostics>,
 }
@@ -72,11 +74,12 @@ impl<'a> Session<'a> {
         let input = input.into();
         let n = input.len();
         let mut cx = Context {
+            history: None,
             code: &self.plan.code,
             mutable: self.plan.isolate,
             options,
             host: self.plan.host.as_ref(),
-            request: None,
+            request: &mut None,
             realm: &mut self.realm,
             metrics: self.diagnostics.as_mut(),
         };
@@ -109,7 +112,7 @@ impl<'a> Session<'a> {
             return;
         }
         match &self.plan.body {
-            Body::Graph(g) => f.graph(g, &self.rows, 0, None, &mut cx).await,
+            Body::Graph(g) => f.graph(g, &self.rows, 0, &mut cx).await,
             Body::Policy(p) => f.policy(p, &self.rows, &mut cx),
         }
     }
@@ -128,12 +131,12 @@ impl Context<'_> {
         if !serial || self.request.is_some() {
             return false;
         }
-        self.request = Some(self.fresh());
+        *self.request = Some(self.fresh());
         true
     }
     fn leave(&mut self, opened: bool) {
         if opened {
-            self.request = None
+            *self.request = None
         }
     }
 }

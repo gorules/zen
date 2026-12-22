@@ -35,21 +35,24 @@ struct Compiler {
     js_compiler: Option<rquickjs::Context>,
     shared_state: bool,
     isolate: bool,
-    history: bool,
-    names: HashMap<Name, Slot>,
-    nested_input: Option<Slot>,
-    captures: Vec<Slot>,
-    inside_loop: bool,
 }
 
 #[derive(Clone, Copy)]
-struct Scope {
+struct Scope<'g> {
     input: Slot,
     dollar: Option<Slot>,
-    nodes: Option<Slot>,
+    nodes: Option<Published<'g>>,
 }
 
-impl Scope {
+#[derive(Clone, Copy)]
+struct Published<'g> {
+    slot: Slot,
+    names: &'g HashMap<Name, Slot>,
+    nested_input: Option<Slot>,
+    items: bool,
+}
+
+impl Scope<'_> {
     fn new(input: Slot) -> Self {
         Self {
             input,

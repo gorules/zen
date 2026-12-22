@@ -1,12 +1,13 @@
 use super::transform::Item;
 use crate::compiled::{
-    compiler::graph::{Program, Step},
+    compiler::graph::{GraphPlan as Program, Stage as Step},
     engine::Caches,
 };
 use crate::{
+    compiled::program::{Instruction, Port},
     decision_graph::schema_dict,
     loader::DynamicLoader,
-    model::{DecisionNodeKind as Node, InputNodeContent, OutputNodeContent},
+    model::{CustomNodeContent, FunctionNodeContent, InputNodeContent, OutputNodeContent},
     nodes::{
         custom::{CustomNodeHandler, DynamicCustomNode},
         function::http_handler::DynamicHttpHandler,
@@ -21,6 +22,10 @@ use std::{cell::OnceCell, sync::Arc};
 use zen_expression::{context::EvaluationContext, Variable};
 #[path = "javascript.rs"]
 mod javascript;
+pub(crate) enum HostCall {
+    Custom(CustomNodeContent),
+    JavaScript(FunctionNodeContent),
+}
 pub(super) struct Schema {
     value: Arc<Value>,
     salt: u64,
@@ -42,7 +47,7 @@ impl Host {
         physical: bool,
     ) -> Result<Option<Schema>, String> {
         let bind = |value: Arc<Value>, salt| Schema {
-            path_order: !physical || converts_dates(&value),
+            path_order: !physical || Self::converts_dates(&value),
             value,
             salt,
         };
@@ -50,7 +55,7 @@ impl Host {
             return Ok(None);
         };
         if let Some(resolved) = &p.content.resolved_schemas {
-            if let Some(entry) = resolved.get(&step.node.id) {
+            if let Some(entry) = resolved.get(&step.binding.id) {
                 return Ok(Some(bind(entry.0.clone(), entry.1)));
             }
         }
@@ -73,7 +78,7 @@ impl Host {
         depth: u8,
         schema: Option<&Schema>,
     ) -> Item {
-        let node = &step.node;
+        let node = &step.binding;
         let extensions = NodeHandlerExtensions {
             loader: self.loader.clone(),
             custom_node: self.adapter.clone(),
@@ -98,8 +103,8 @@ impl Host {
             config,
             trace: None,
         };
-        let result = match &node.kind {
-            Node::InputNode { .. } => {
+        let result = match &step.op {
+            Instruction::Bind(Port::Input) => {
                 InputNodeHandler
                     .handle(NodeContext::from_base(
                         base.clone(),
@@ -109,7 +114,7 @@ impl Host {
                     ))
                     .await
             }
-            Node::OutputNode { .. } => {
+            Instruction::Bind(Port::Output) => {
                 OutputNodeHandler
                     .handle(NodeContext::from_base(
                         base.clone(),
@@ -119,26 +124,26 @@ impl Host {
                     ))
                     .await
             }
-            Node::CustomNode { content } => {
+            Instruction::Host(HostCall::Custom(content)) => {
                 CustomNodeHandler
                     .handle(NodeContext::from_base(base.clone(), content.clone()))
                     .await
             }
-            Node::FunctionNode { content } => {
-                return Box::pin(javascript::invoke(self, base, content, cx)).await
+            Instruction::Host(HostCall::JavaScript(content)) => {
+                return Box::pin(javascript::JavaScript::invoke(self, base, content, cx)).await
             }
             _ => unreachable!(),
         };
         match result {
             Ok(r) => {
-                let mut item = Item::new(if matches!(node.kind, Node::InputNode { .. }) {
-                    super::zoned(&r.output, cx).unwrap_or(r.output)
+                let mut item = Item::new(if matches!(step.op, Instruction::Bind(Port::Input)) {
+                    crate::compiled::access::Isolation::zoned(&r.output, cx).unwrap_or(r.output)
                 } else {
                     r.output
                 });
                 if options.trace {
                     if let Some(data) = r.trace_data.filter(|v| !matches!(v, Variable::Null)) {
-                        item.facts["data"] = data.to_value();
+                        item.facts = crate::compiled::trace::Facts::Data(data.to_value());
                     }
                 }
                 item
@@ -155,7 +160,7 @@ impl Host {
                             schema: Some(schema.clone()),
                         },
                     );
-                    if let Err(sorted) = context.validate(schema, &ordered(&base.input)) {
+                    if let Err(sorted) = context.validate(schema, &Self::ordered(&base.input)) {
                         return Item::fail(sorted);
                     }
                 }
@@ -163,38 +168,39 @@ impl Host {
             }
         }
     }
-}
-
-fn converts_dates(schema: &Value) -> bool {
-    use crate::nodes::input::dates::DeclaredDates;
-    match schema {
-        Value::Object(fields) => {
-            DeclaredDates::declared_map(fields)
-                || fields
-                    .get("properties")
-                    .and_then(Value::as_object)
-                    .is_some_and(|props| props.values().any(converts_dates))
-                || ["items", "anyOf", "oneOf", "allOf"]
-                    .iter()
-                    .any(|key| fields.get(*key).is_some_and(converts_dates))
-        }
-        Value::Array(variants) => variants.iter().any(converts_dates),
-        _ => false,
-    }
-}
-fn ordered(input: &Variable) -> Variable {
-    match input {
-        Variable::Object(o) => {
-            let o = o.borrow();
-            let mut entries: Vec<_> = o.iter().collect();
-            entries.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
-            let mut sorted = zen_types::variable::VariableMap::with_capacity(entries.len());
-            for (k, v) in entries {
-                sorted.insert(k.clone(), ordered(v));
+    fn converts_dates(schema: &Value) -> bool {
+        use crate::nodes::input::dates::DeclaredDates;
+        match schema {
+            Value::Object(fields) => {
+                DeclaredDates::declared_map(fields)
+                    || fields
+                        .get("properties")
+                        .and_then(Value::as_object)
+                        .is_some_and(|props| props.values().any(Self::converts_dates))
+                    || ["items", "anyOf", "oneOf", "allOf"]
+                        .iter()
+                        .any(|key| fields.get(*key).is_some_and(Self::converts_dates))
             }
-            Variable::from_object(sorted)
+            Value::Array(variants) => variants.iter().any(Self::converts_dates),
+            _ => false,
         }
-        Variable::Array(a) => Variable::from_array(a.borrow().iter().map(ordered).collect()),
-        _ => input.clone(),
+    }
+    fn ordered(input: &Variable) -> Variable {
+        match input {
+            Variable::Object(o) => {
+                let o = o.borrow();
+                let mut entries: Vec<_> = o.iter().collect();
+                entries.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+                let mut sorted = zen_types::variable::VariableMap::with_capacity(entries.len());
+                for (k, v) in entries {
+                    sorted.insert(k.clone(), Self::ordered(v));
+                }
+                Variable::from_object(sorted)
+            }
+            Variable::Array(a) => {
+                Variable::from_array(a.borrow().iter().map(Self::ordered).collect())
+            }
+            _ => input.clone(),
+        }
     }
 }

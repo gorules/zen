@@ -1,10 +1,11 @@
 use super::{
-    compiler::graph::{Op, Program},
+    compiler::graph::GraphPlan as Program,
     diagnostics::Paths,
     engine::Caches,
     pinning,
-    runtime::{self, host::Host, Graph, Input},
-    trace::api::testing,
+    program::Instruction,
+    runtime::{host::Host, Graph, Input},
+    trace::api::counters as testing,
     ColumnarOutput, Outcome,
 };
 use crate::{
@@ -23,7 +24,7 @@ pub(crate) struct CompiledDecision {
 impl std::fmt::Debug for CompiledDecision {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CompiledDecision")
-            .field("steps", &self.program.steps.len())
+            .field("steps", &self.program.code.steps.len())
             .finish()
     }
 }
@@ -48,32 +49,32 @@ impl CompiledDecision {
     pub fn compile(&self) {
         // Construction lowers the graph eagerly. Preload synchronous children
         // without retaining an evaluation snapshot of a mutable loader.
-        for step in &self.program.steps {
-            if let crate::model::DecisionNodeKind::DecisionNode { content } = &step.node.kind {
-                if let Some(Ok(doc)) = self.host.loader.load_sync(&content.key) {
+        for step in &self.program.code.steps {
+            if let Instruction::Call(key) = &step.op {
+                if let Some(Ok(doc)) = self.host.loader.load_sync(key.as_ref()) {
                     if let Some(graph) = doc.into_graph_arc() {
-                        self.host.cache.graph(&content.key, graph);
+                        self.host.cache.graph(key.as_ref(), graph);
                     }
                 }
             }
         }
     }
     pub async fn evaluate_pinned(&self, input: Variable, options: EvaluationOptions) -> Outcome {
-        self.evaluate(
-            Input::Records(&[input]),
-            options,
-            &pinning::single(&options),
-        )
-        .await
-        .remove(0)
+        self.evaluate(Input::from(&input), options, &options.single())
+            .await
+            .remove(0)
     }
     pub async fn evaluate_batch_pinned(
         &self,
         inputs: &[Variable],
         options: EvaluationOptions,
     ) -> Vec<Outcome> {
-        self.evaluate(Input::Records(inputs), options, &pinning::batch(&options))
-            .await
+        self.evaluate(
+            Input::from(inputs),
+            options,
+            &pinning::Batch::from(&options),
+        )
+        .await
     }
     async fn evaluate(
         &self,
@@ -90,14 +91,13 @@ impl CompiledDecision {
             physical: matches!(input, Input::Columns(_)),
         };
         let mut results = Vec::with_capacity(input.len());
-        for range in runtime::windows(input.len()) {
-            let context = runtime::window_context(cx, &range);
-            if let Input::Records(rows) = input {
+        for range in input.windows() {
+            let context = crate::compiled::Selection::from(range.clone()).context(cx);
+            if !matches!(input, Input::Columns(_) | Input::Intermediate(_)) {
                 let start = std::time::Instant::now();
-                if let Some(mut out) = graph.fields(
-                    Input::Records(&rows[range.clone()]),
-                    &pinning::Batch::ready(&context),
-                ) {
+                if let Some(mut out) =
+                    graph.fields(input.slice(range.clone()), &pinning::Batch::ready(&context))
+                {
                     let performance = format!("{:.1?}", start.elapsed());
                     for i in 0..out.rows {
                         results.push(match out.errors[i].take() {
@@ -118,8 +118,7 @@ impl CompiledDecision {
                     continue;
                 }
             }
-            let values = range.map(|i| input.private(i)).collect();
-            results.append(&mut Box::pin(graph.run(values, Vec::new(), &context)).await);
+            results.append(&mut Box::pin(graph.run(input.slice(range), &context)).await);
         }
         results
     }
@@ -128,27 +127,52 @@ impl CompiledDecision {
         input: &'a Columns<'a>,
         options: EvaluationOptions,
     ) -> ColumnarOutput<'a> {
-        let cx = pinning::batch(&options);
+        self.execute(Input::from(input), options).await
+    }
+    async fn execute<'a>(
+        &self,
+        input: Input<'a>,
+        options: EvaluationOptions,
+    ) -> ColumnarOutput<'a> {
+        let cx = pinning::Batch::from(&options);
         if options.trace {
-            testing::PLANNED.set(testing::PLANNED.get() + input.rows);
+            testing::PLANNED.set(testing::PLANNED.get() + input.len());
         }
         let graph = Graph {
             program: &self.program,
             host: &self.host,
             options,
             depth: 0,
-            physical: true,
+            physical: matches!(input, Input::Columns(_)),
         };
-        if let Some(out) = graph.fields(Input::Columns(input), &cx) {
+        if let Some(out) = graph.fields(input, &cx) {
             testing::GRAPHS.set(testing::GRAPHS.get() + 1);
             return out;
         }
-        let results = self.evaluate(Input::Columns(input), options, &cx).await;
-        let host = self.program.steps.iter().any(|s| matches!(s.op, Op::Host));
+        let results = self.evaluate(input, options, &cx).await;
+        let host = self.program.hosted;
         let paths = Paths {
-            laned: input.rows,
-            hosted: if host { input.rows } else { 0 },
+            laned: input.len(),
+            hosted: if host { input.len() } else { 0 },
         };
         ColumnarOutput::from_results(results, options.trace, paths)
+    }
+}
+
+impl crate::Decision {
+    /// Evaluate a borrowed batch. The returned columns can borrow its buffers.
+    pub async fn evaluate_view<'a>(
+        &self,
+        input: super::View<'a, 'a>,
+        options: EvaluationOptions,
+    ) -> ColumnarOutput<'a> {
+        if self.version() == super::EngineVersion::V2 {
+            return self.compiled().execute(input, options).await;
+        }
+        let mut results = Vec::with_capacity(input.len());
+        for i in 0..input.len() {
+            results.push(self.evaluate_with_opts(input.materialize(i), options).await)
+        }
+        ColumnarOutput::interpreted(results, options.trace)
     }
 }

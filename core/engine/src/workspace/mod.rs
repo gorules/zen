@@ -99,7 +99,7 @@ impl Workspace {
         options: &crate::EvaluationOptions,
     ) -> Result<EvaluationResult, EvaluationError> {
         if self.engine.compiled() {
-            let context = crate::compiled::pinning::single(options);
+            let context = options.single();
             return crate::compiled::policy::artifact::Runtime::evaluate(
                 &self.db,
                 &self.compiled,
@@ -123,7 +123,7 @@ impl Workspace {
         options: &crate::EvaluationOptions,
     ) -> Result<EvaluationResult, EvaluationError> {
         if self.engine.compiled() {
-            let context = crate::compiled::pinning::single(options);
+            let context = options.single();
             return crate::compiled::policy::artifact::Runtime::enhance_trace(
                 &self.db,
                 &self.compiled,
@@ -162,7 +162,7 @@ impl Workspace {
             &self.db,
             &self.compiled,
             requests,
-            &crate::compiled::pinning::batch(options),
+            &crate::compiled::pinning::Batch::from(options),
         )
     }
 
@@ -182,6 +182,17 @@ impl Workspace {
         columns: &'a crate::columns::Columns<'a>,
         options: &crate::EvaluationOptions,
     ) -> Result<crate::ColumnarOutput<'a>, EvaluationError> {
+        self.evaluate_view(policy_path, goals, crate::View::from(columns), options)
+    }
+
+    /// Evaluate policy goals against a borrowed batch, respecting the workspace engine version.
+    pub fn evaluate_view<'a>(
+        &self,
+        policy_path: &Arc<str>,
+        goals: &[Arc<str>],
+        view: crate::View<'a, 'a>,
+        options: &crate::EvaluationOptions,
+    ) -> Result<crate::ColumnarOutput<'a>, EvaluationError> {
         if !self.engine.compiled() {
             let mut request = EvaluateRequest {
                 policy_path: policy_path.clone(),
@@ -190,9 +201,9 @@ impl Workspace {
                 trace: options.trace,
             };
             crate::compiled::policy::artifact::Runtime::check_evaluable(&self.db, &request)?;
-            let results = (0..columns.rows)
+            let results = (0..view.len())
                 .map(|row| {
-                    request.input = columns.row(row);
+                    request.input = view.materialize(row);
                     self.evaluate_with_driver(&request, options.now)
                         .map(crate::DecisionGraphResponse::from)
                         .map_err(|e| Box::new(crate::EvaluationError::Policy(e)))
@@ -200,13 +211,13 @@ impl Workspace {
                 .collect();
             return Ok(crate::ColumnarOutput::interpreted(results, options.trace));
         }
-        crate::compiled::policy::artifact::Runtime::evaluate_columns(
+        crate::compiled::policy::artifact::Runtime::evaluate_view(
             &self.db,
             &self.compiled,
             policy_path,
             goals,
-            columns,
-            &crate::compiled::pinning::batch(options),
+            view,
+            &crate::compiled::pinning::Batch::from(options),
             options.trace,
         )
     }

@@ -1,5 +1,5 @@
 use super::{
-    compiler::graph::Program,
+    compiler::graph::GraphPlan as Program,
     decision::CompiledDecision,
     pinning,
     policy::Policy,
@@ -180,9 +180,9 @@ impl Caches {
             }
             Entry::Policy(code) => code
                 .run(
-                    Input::Records(&[input]),
+                    Input::from(&input),
                     &[],
-                    &pinning::single(&options),
+                    &options.single(),
                     options.trace,
                     false,
                 )
@@ -222,9 +222,9 @@ impl Caches {
             }
             Ok(Entry::Policy(code)) => code
                 .run(
-                    Input::Records(inputs),
+                    Input::from(inputs),
                     &[],
-                    &pinning::batch(&options),
+                    &pinning::Batch::from(&options),
                     options.trace,
                     false,
                 )

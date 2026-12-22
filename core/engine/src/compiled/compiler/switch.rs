@@ -3,25 +3,22 @@ use crate::{model::DecisionTableContent, policy::blocks::DecisionTableIr};
 use std::sync::Arc;
 use zen_expression::ExpressionKind;
 
-pub(crate) struct Table {
-    pub index: Option<crate::nodes::decision_table::index::TableIndex>,
-    pub slots: Vec<usize>,
-    pub fields: Vec<Option<Expr>>,
-    pub columns: Vec<Target>,
-    pub rules: Vec<Rule>,
-    pub collect: bool,
-}
-pub(crate) struct Target {
-    pub id: Arc<str>,
-    pub path: Arc<str>,
-    pub collect: bool,
-}
-pub(crate) struct Rule {
-    pub id: Option<Arc<str>>,
-    pub tests: Vec<(usize, Expr)>,
-    pub writes: Vec<(usize, Expr)>,
-}
-impl Table {
+use crate::compiled::{
+    access::Write,
+    program::{Dispatch, FieldId, Rule, Slot, Switch, Target},
+};
+impl Switch {
+    pub fn branches(mode: Dispatch, columns: Vec<Target>, rules: Vec<Rule>) -> Self {
+        Self {
+            mode,
+            columns,
+            rules,
+            fields: vec![None],
+            slots: vec![Slot(0)],
+            index: vec![],
+            collect: false,
+        }
+    }
     pub fn graph(id: &str, t: &DecisionTableContent) -> Self {
         let targets = t
             .outputs
@@ -30,12 +27,16 @@ impl Table {
                 let (path, collect) = c.write_path();
                 Target {
                     id: c.id.clone(),
-                    path: path.into(),
-                    collect,
+                    path: Write::compile(&path.into()),
+                    list: collect.then_some(Slot(0)),
                 }
             })
             .collect();
-        Self::compile(id, &t.inputs, targets, &t.rules)
+        let mut branch = Self::compile(id, &t.inputs, targets, &t.rules);
+        branch.mode = Dispatch::Object {
+            all: t.hit_policy == crate::model::DecisionTableHitPolicy::Collect,
+        };
+        branch
     }
     pub fn policy(id: &str, t: &DecisionTableIr) -> Self {
         let targets = t
@@ -43,8 +44,8 @@ impl Table {
             .iter()
             .map(|c| Target {
                 id: c.id.clone(),
-                path: c.field.clone(),
-                collect: c.collect && !c.field.is_empty(),
+                path: Write::compile(&c.field),
+                list: (c.collect && !c.field.is_empty()).then_some(Slot(0)),
             })
             .collect();
         let mut rules = t.rules.clone();
@@ -52,13 +53,20 @@ impl Table {
             rule.retain(|_, s| !s.trim().is_empty());
         }
         let mut table = Self::compile(id, &t.inputs, targets, &rules);
-        table.index = t.table_index().cloned();
+        if let Some(index) = t.table_index() {
+            table.index = index
+                .columns
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| Some((FieldId(i), c.clone()?)))
+                .collect();
+        }
         table
     }
     fn compile(
         id: &str,
         inputs: &[zen_types::decision::DecisionTableInputField],
-        columns: Vec<Target>,
+        mut columns: Vec<Target>,
         rules: &[ahash::HashMap<Arc<str>, Arc<str>>],
     ) -> Self {
         let slots = inputs
@@ -70,12 +78,22 @@ impl Table {
                     .position(|x| x.field == f.field)
                     .unwrap_or(i)
             })
+            .map(Slot)
             .collect();
         let fields = inputs
             .iter()
             .map(|c| c.field.as_ref().map(|f| Expr::new(f, &[id, &c.id])))
             .collect();
-        let collect = columns.iter().any(|c| c.collect);
+        let collect = columns.iter().any(|c| c.list.is_some());
+        for i in 0..columns.len() {
+            if columns[i].list.is_some() {
+                let j = columns[..i]
+                    .iter()
+                    .position(|c| c.list.is_some() && c.path.key == columns[i].path.key)
+                    .unwrap_or(i);
+                columns[i].list = Some(Slot(j));
+            }
+        }
         let rules = rules
             .iter()
             .enumerate()
@@ -93,7 +111,7 @@ impl Table {
                         } else {
                             ExpressionKind::Standard
                         };
-                        Some((i, Expr::compile(text, &[id, label, &c.id], kind)))
+                        Some((FieldId(i), Expr::compile(text, &[id, label, &c.id], kind)))
                     })
                     .collect();
                 let writes = columns
@@ -103,7 +121,7 @@ impl Table {
                         let text = r
                             .get(&c.id)
                             .filter(|x| !x.is_empty() && !c.path.is_empty())?;
-                        Some((i, Expr::new(text, &[id, label, &c.id])))
+                        Some((FieldId(i), Expr::new(text, &[id, label, &c.id])))
                     })
                     .collect();
                 Rule {
@@ -114,7 +132,8 @@ impl Table {
             })
             .collect();
         Self {
-            index: None,
+            mode: Dispatch::PerField,
+            index: vec![],
             slots,
             fields,
             columns,

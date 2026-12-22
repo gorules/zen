@@ -1,17 +1,16 @@
 use super::{
+    frame::{Destination, Frame},
     host::Host,
     schedule::Cursor,
-    transform::{scope, Item},
+    transform::Item,
 };
 use crate::compiled::{
-    compiler::{
-        graph::{Op, Program, Step},
-        Expr,
-    },
-    diagnostics, trace, Outcome,
+    compiler::graph::{GraphPlan as Program, Stage as Step},
+    diagnostics,
+    program::{HostCall, Instruction, Port},
+    trace, Outcome,
 };
 use crate::{
-    model::{DecisionNodeKind as Node, SwitchStatementHitPolicy},
     DecisionGraphResponse, EvaluationError, EvaluationOptions, EvaluationTrace, Variable,
     ZEN_CONFIG,
 };
@@ -34,8 +33,7 @@ struct Row {
     cursor: Cursor,
     input: Variable,
     parent: Option<Variable>,
-    events: Vec<Value>,
-    pending: trace::frontier::Frontier,
+    events: Vec<trace::Event>,
     error: Option<(Arc<str>, String)>,
 }
 impl Row {
@@ -43,18 +41,18 @@ impl Row {
         if !p.history || !ZEN_CONFIG.nodes_in_context.load(Ordering::Relaxed) {
             return None;
         }
-        let mut fields = zen_types::variable::VariableMap::with_capacity(p.steps.len());
+        let mut fields = zen_types::variable::VariableMap::with_capacity(p.code.steps.len());
         for (i, v) in self.cursor.values.iter().enumerate() {
             let Some(v) = v else { continue };
             let mut value = v.clone();
-            if i == p.input {
+            if i == p.input.0 {
                 if let Some(parent) = &self.parent {
                     value = v.deep_clone();
                     value.dot_insert("$nodes", parent.clone());
                 }
             }
             fields.insert(
-                zen_types::symbol::Symbol::from(p.steps[i].node.name.as_ref()),
+                zen_types::symbol::Symbol::from(p.code.steps[i].binding.name.as_ref()),
                 value,
             );
         }
@@ -64,14 +62,12 @@ impl Row {
 impl Graph<'_> {
     pub(crate) async fn run(
         &self,
-        inputs: Vec<Variable>,
-        parents: Vec<Option<Variable>>,
+        inputs: crate::compiled::View<'_, '_>,
         cx: &EvaluationContext,
     ) -> Vec<Outcome> {
         let p = self.program;
         if p.invalid.is_some() || self.depth >= self.options.max_depth {
-            return inputs
-                .iter()
+            return (0..inputs.len())
                 .map(|_| {
                     Err(p
                         .valid()
@@ -81,39 +77,31 @@ impl Graph<'_> {
                 .collect();
         }
         let start = Instant::now();
-        let mut rows: Vec<_> = inputs
-            .into_iter()
-            .enumerate()
-            .map(|(i, input)| Row {
-                cursor: Cursor::new(p),
-                input,
-                parent: parents.get(i).cloned().flatten(),
-                error: None,
-                events: vec![],
-                pending: Default::default(),
+        let requests = inputs.bind(&p.code.inputs);
+        let mut rows: Vec<_> = (0..inputs.len())
+            .map(|i| {
+                let (input, parent) = requests.receiver(i);
+                Row {
+                    cursor: Cursor::new(p),
+                    input,
+                    parent,
+                    error: None,
+                    events: vec![],
+                }
             })
             .collect();
-        let mut active = Vec::with_capacity(rows.len());
         let mut memo = super::transform::ChildMemo::default();
         while let Some(id) = rows.iter().find_map(|r| r.cursor.next) {
-            active.clear();
-            active.extend(
-                rows.iter()
-                    .enumerate()
-                    .filter_map(|(i, r)| (r.cursor.next == Some(id)).then_some(i)),
-            );
-            let step = &p.steps[id];
+            let mut subset = crate::compiled::access::Active::new(rows.len());
+            subset.retain(|i| rows[i].cursor.next == Some(id));
+            let active = subset.selection();
+            let step = &p.code[id];
             let trace = self.options.trace;
             let since = trace.then(Instant::now);
-            let context = if active.len() == rows.len() {
-                cx.clone()
-            } else {
-                cx.rows(&active)
-            }
-            .nested(step.label);
+            let context = active.context(cx).nested(step.label);
             let inputs: Vec<_> = active
-                .iter()
-                .map(|&i| {
+                .into_iter()
+                .map(|i| {
                     if id == p.input {
                         rows[i].input.clone()
                     } else {
@@ -121,62 +109,91 @@ impl Graph<'_> {
                     }
                 })
                 .collect();
-            let mut snapshots =
-                trace.then(|| {
-                    active
-                        .iter()
-                        .zip(&inputs)
-                        .map(|(&i, input)| {
-                            let sources: Vec<_> = rows[i]
-                                .cursor
-                                .incoming(p, id)
-                                .map(|j| p.steps[j].node.id.clone())
-                                .collect();
-                            // Input aliases may have been mutated by an earlier sibling.
-                            // The trace refers to the request at the input node.
-                            let value = match (sources.as_slice(), rows[i].pending.request()) {
-                                ([id], Some((name, request)))
-                                    if id.as_ref() == name && request.is_object() =>
-                                {
-                                    request.clone()
-                                }
-                                _ => input.to_value(),
-                            };
-                            let mut value = value;
-                            if rows[i].cursor.incoming(p, id).any(|src| {
-                                matches!(p.steps[src].node.kind, Node::CustomNode { .. })
-                            }) {
-                                if let Some(obj) = value.as_object_mut() {
-                                    if obj.get("$nodes").is_some_and(Value::is_object) {
-                                        obj.remove("$nodes");
-                                    }
+            let mut snapshots = trace.then(|| {
+                active
+                    .into_iter()
+                    .zip(&inputs)
+                    .map(|(i, input)| {
+                        let sources: Vec<_> = rows[i]
+                            .cursor
+                            .incoming(p, id)
+                            .map(|j| p.code[j].binding.id.clone())
+                            .collect();
+                        // Input aliases may have been mutated by an earlier sibling.
+                        // The trace refers to the request at the input node.
+                        let value = match (
+                            sources.as_slice(),
+                            rows[i].events.first().and_then(trace::Event::request),
+                        ) {
+                            ([id], Some((name, request)))
+                                if id.as_ref() == name && request.is_object() =>
+                            {
+                                request.clone()
+                            }
+                            _ => input.to_value(),
+                        };
+                        let mut value = value;
+                        if rows[i].cursor.incoming(p, id).any(|src| {
+                            matches!(p.code[src].op, Instruction::Host(HostCall::Custom(_)))
+                        }) {
+                            if let Some(obj) = value.as_object_mut() {
+                                if obj.get("$nodes").is_some_and(Value::is_object) {
+                                    obj.remove("$nodes");
                                 }
                             }
-                            (value, sources)
-                        })
-                        .collect::<Vec<_>>()
-                        .into_iter()
-                });
-            let history: Vec<_> = active.iter().map(|&i| rows[i].history(p)).collect();
+                        }
+                        (value, sources)
+                    })
+                    .collect::<Vec<_>>()
+                    .into_iter()
+            });
+            let history: Vec<_> = active.into_iter().map(|i| rows[i].history(p)).collect();
             let results = match &step.op {
-                Op::Input | Op::Output | Op::Host => {
+                Instruction::Bind(_) | Instruction::Host(_) => {
                     self.boundary(step, &inputs, &history, &context).await
                 }
-                Op::Switch(tests) => {
-                    let (items, choices) = switch(step, tests, &inputs, &history, &context, trace);
-                    for (&row, choices) in active.iter().zip(&choices) {
-                        rows[row].cursor.branch(p, id, choices);
-                    }
-                    items
+                Instruction::Switch(switch) if step.routes() => {
+                    let mut scopes: Vec<_> = inputs
+                        .iter()
+                        .zip(&history)
+                        .map(|(v, h)| Item::scope(v.clone(), h.as_ref()))
+                        .collect();
+                    let mut routes = vec![crate::compiled::program::Routes::new(); inputs.len()];
+                    step.op.execute(
+                        &mut Frame {
+                            scopes: &mut scopes,
+                            cx: &context,
+                            trace,
+                        },
+                        Destination::Route(&mut routes),
+                    );
+                    active
+                        .into_iter()
+                        .zip(routes)
+                        .zip(inputs)
+                        .map(|((row, selected), value)| {
+                            rows[row].cursor.branch(p, id, &selected);
+                            let mut item = Item::new(value);
+                            if trace {
+                                item.facts = trace::Facts::Branches(
+                                    selected
+                                        .iter()
+                                        .filter_map(|&i| switch.rules[i].id.clone())
+                                        .collect(),
+                                );
+                            }
+                            item
+                        })
+                        .collect()
                 }
                 _ => Box::pin(self.transform(step, &mut memo, &inputs, &history, &context)).await,
             };
-            for (&i, item) in active.iter().zip(results) {
+            for (i, mut item) in active.into_iter().zip(results) {
                 let r = &mut rows[i];
                 if let Some(since) = since {
                     let (before, sources) = snapshots.as_mut().unwrap().next().unwrap();
                     let mut after = item.value.to_value();
-                    if matches!(&step.node.kind, Node::CustomNode { .. })
+                    if matches!(step.op, Instruction::Host(HostCall::Custom(_)))
                         && before.get("$nodes").is_none()
                     {
                         if let Some(obj) = after.as_object_mut() {
@@ -187,39 +204,32 @@ impl Graph<'_> {
                     }
                     let batch_input = cx.is_batch()
                         && r.events.len() == 1
-                        && step.transform.output_path != step.transform.input_field;
-                    let compact = self.depth > 0
-                        || !r.input.is_object()
-                        || r.pending.rebuilt(&sources, &before);
-                    let explicit = r.pending.input(&before, sources);
-                    let mut event = trace::graph::event(
+                        && step.binding.transform.output_path.as_ref().map(|p| &p.key)
+                            != step.binding.transform.input_field.as_ref();
+                    let compact = self.depth > 0 || !r.input.is_object();
+                    r.events.push(trace::Event::record(
                         step,
-                        &before,
-                        &after,
-                        &item,
                         since.elapsed(),
+                        std::mem::take(&mut item.facts),
+                        item.error.clone(),
+                        before,
+                        after,
+                        sources,
                         compact,
                         batch_input,
-                    );
-                    if let Some(value) = explicit {
-                        event["input"] = value;
-                    }
-                    if let Some(request) = r.pending.request().map(|(_, value)| value) {
-                        trace::graph::results(&mut event, request);
-                    }
-                    r.pending.push(step.node.id.clone(), after);
-                    r.events.push(event);
+                    ));
                 }
                 if let Some(msg) = item.error {
-                    r.error = Some((step.node.id.clone(), msg));
+                    r.error = Some((step.binding.id.clone(), msg));
                     r.cursor.next = None;
                     continue;
                 }
-                r.cursor.values[id] = Some(item.value);
+                r.cursor.values[id.0] = Some(item.value);
                 r.cursor.advance(p, id);
-                for &source in &p.versions[id].release {
-                    if p.versions[source].lifetime == crate::compiled::access::Lifetime::LastRead {
-                        r.cursor.values[source] = None;
+                for &source in &p.code[id].access.release {
+                    if p.code[source].access.lifetime == crate::compiled::access::Lifetime::LastRead
+                    {
+                        r.cursor.values[source.0] = None;
                     }
                 }
             }
@@ -231,7 +241,7 @@ impl Graph<'_> {
                 let trace = self
                     .options
                     .trace
-                    .then(|| trace::document(cx, i, "graph", r.events));
+                    .then(|| trace::api::TraceDocument::graph(cx, i, r.events));
                 if let Some((node_id, error)) = r.error {
                     return Err(Box::new(EvaluationError::NodeError {
                         node_id,
@@ -258,16 +268,12 @@ impl Graph<'_> {
         history: &[Option<Variable>],
         cx: &EvaluationContext,
     ) -> Vec<Item> {
-        let schema = match &step.node.kind {
-            Node::InputNode { content } => content.schema.as_ref(),
-            Node::OutputNode { content } => content.schema.as_ref(),
-            _ => None,
-        };
-        if schema.is_none() && !matches!(step.op, Op::Host) {
+        let schema = step.binding.schema.as_ref();
+        if schema.is_none() && !matches!(step.op, Instruction::Host(_)) {
             return inputs
                 .iter()
                 .map(|v| {
-                    let prepared = if matches!(step.op, Op::Input) {
+                    let prepared = if matches!(step.op, Instruction::Bind(Port::Input)) {
                         crate::nodes::input::dates::DeclaredDates::prepare(v, None)
                     } else {
                         None
@@ -286,7 +292,7 @@ impl Graph<'_> {
         };
         let mut out = Vec::with_capacity(inputs.len());
         for (i, v) in inputs.iter().enumerate() {
-            diagnostics::record("node boundary", 1, 0);
+            diagnostics::Diagnostics::record("node boundary", 1, 0);
             out.push(
                 self.host
                     .invoke(
@@ -304,54 +310,4 @@ impl Graph<'_> {
         }
         out
     }
-}
-fn switch(
-    step: &Step,
-    tests: &[Option<Expr>],
-    inputs: &[Variable],
-    history: &[Option<Variable>],
-    cx: &EvaluationContext,
-    trace: bool,
-) -> (Vec<Item>, Vec<Vec<Arc<str>>>) {
-    let Node::SwitchNode { content } = &step.node.kind else {
-        unreachable!()
-    };
-    let mut choices = vec![Vec::new(); inputs.len()];
-    let scopes: Vec<_> = inputs
-        .iter()
-        .zip(history)
-        .map(|(v, h)| scope(v.clone(), h.as_ref()))
-        .collect();
-    let mut live = super::indices(inputs.len());
-    for (test, statement) in tests.iter().zip(content.statements.iter()) {
-        if live.is_empty() {
-            break;
-        }
-        if let Some(test) = test {
-            super::evaluate(test, &scopes, &live, cx, |i, v| {
-                if v.ok().and_then(|v| v.as_bool()) == Some(true) {
-                    choices[i].push(statement.id.clone());
-                }
-            });
-        } else {
-            for &i in &live {
-                choices[i].push(statement.id.clone());
-            }
-        }
-        if content.hit_policy == SwitchStatementHitPolicy::First {
-            live.retain(|&i| choices[i].is_empty());
-        }
-    }
-    let items = inputs
-        .iter()
-        .enumerate()
-        .map(|(i, v)| {
-            let mut item = Item::new(v.clone());
-            if trace {
-                item.facts["branches"] = serde_json::json!(choices[i]);
-            }
-            item
-        })
-        .collect();
-    (items, choices)
 }

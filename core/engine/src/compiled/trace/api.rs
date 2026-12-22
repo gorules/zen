@@ -1,3 +1,4 @@
+use super::{Event, GraphEvents, PolicyEvents};
 use crate::{policy::Trace, EvaluationTrace};
 use serde::{Serialize, Serializer};
 use serde_json::Value;
@@ -36,8 +37,8 @@ enum Data {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Body {
-    Nodes(Vec<Value>),
-    Executions(Vec<Value>),
+    Nodes(GraphEvents),
+    Executions(Vec<PolicyEvents>),
 }
 impl TraceDocument {
     fn store(data: Data) -> Self {
@@ -49,11 +50,26 @@ impl TraceDocument {
     pub(crate) fn new(value: Value) -> Self {
         Self::store(Data::Encoded(value))
     }
-    pub(super) fn recorded(
+    pub(crate) fn graph(
+        cx: &zen_expression::context::EvaluationContext,
+        row: usize,
+        events: Vec<Event>,
+    ) -> Self {
+        let rows = events.iter().any(Event::result_rows);
+        Self::recorded(cx, row, "graph", Body::Nodes(GraphEvents(events)), rows)
+    }
+    pub(crate) fn policy(
+        cx: &zen_expression::context::EvaluationContext,
+        row: usize,
+        events: Vec<PolicyEvents>,
+    ) -> Self {
+        Self::recorded(cx, row, "policy", Body::Executions(events), false)
+    }
+    fn recorded(
         context: &zen_expression::context::EvaluationContext,
         row: usize,
         kind: &'static str,
-        events: Vec<Value>,
+        body: Body,
         rows: bool,
     ) -> Self {
         Self::store(Data::Events {
@@ -64,34 +80,20 @@ impl TraceDocument {
             timezone: context.zone(),
             seed: context.at(row).seed(),
             requires: rows.then_some(["result-rows"]),
-            body: if kind == "graph" {
-                Body::Nodes(events)
-            } else {
-                Body::Executions(events)
-            },
+            body,
         })
     }
     pub fn to_value(&self) -> Value {
         serde_json::to_value(self).expect("serializable trace")
     }
-    pub(super) fn into_nodes(self) -> Value {
-        match Arc::try_unwrap(self.0) {
-            Ok(doc) => match doc.data {
-                Data::Events {
-                    body: Body::Nodes(v),
-                    ..
-                } => Value::Array(v),
-                Data::Encoded(mut value) => value["nodes"].take(),
-                _ => Value::Null,
-            },
-            Err(doc) => match &doc.data {
-                Data::Events {
-                    body: Body::Nodes(v),
-                    ..
-                } => Value::Array(v.clone()),
-                Data::Encoded(v) => v["nodes"].clone(),
-                _ => Value::Null,
-            },
+    pub(super) fn nodes(&self) -> Value {
+        match &self.0.data {
+            Data::Events {
+                body: Body::Nodes(v),
+                ..
+            } => v.nodes(),
+            Data::Encoded(v) => v["nodes"].clone(),
+            _ => Value::Null,
         }
     }
     pub fn json(&self) -> &str {
@@ -180,17 +182,22 @@ impl Traces {
     }
 }
 #[doc(hidden)]
-pub mod testing {
+pub(crate) mod counters {
     use super::Cell;
     thread_local! {
     pub(crate) static GRAPHS:Cell<usize>=const{Cell::new(0)};
     pub(crate) static PLANNED:Cell<usize>=const{Cell::new(0)};
     pub(crate) static BATCHED:Cell<usize>=const{Cell::new(0)};
     }
-    pub fn graph_runs() -> usize {
-        GRAPHS.get()
-    }
-    pub fn columnar_traced() -> (usize, usize) {
-        (PLANNED.get(), BATCHED.get())
+    pub struct Counters;
+    impl Counters {
+        pub fn graph_runs() -> usize {
+            GRAPHS.get()
+        }
+        pub fn columnar_traced() -> (usize, usize) {
+            (PLANNED.get(), BATCHED.get())
+        }
     }
 }
+#[doc(hidden)]
+pub use counters::Counters as testing;

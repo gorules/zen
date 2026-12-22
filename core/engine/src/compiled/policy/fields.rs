@@ -1,10 +1,7 @@
-use super::{
-    compile::{Action, Plan},
-    Policy, ResultRow,
-};
+use super::{compile::Plan, Policy, ResultRow};
 use crate::compiled::{
     access::Input,
-    diagnostics, runtime,
+    diagnostics,
     trace::{self, api::PolicyTrace},
     ColumnarOutput, OutputColumn,
 };
@@ -18,14 +15,14 @@ use zen_expression::{
 
 impl Policy {
     fn fault(&self, plan: &Plan, stage: usize, fault: Fault) -> EvaluationError {
-        let step = &self.instructions[plan.order[stage.min(plan.order.len() - 1)]];
-        let Action::Write {
-            value: Some(expr), ..
-        } = &step.op
-        else {
+        let step = &self.code[plan.order[stage.min(plan.order.len() - 1)]];
+        let crate::compiled::program::Instruction::Assign(a) = &step.op else {
             unreachable!()
         };
-        step.error(&expr.source, IsolateError::VMError { source: fault.vm() })
+        step.error(
+            &a.fields[0].value,
+            IsolateError::VMError { source: fault.vm() },
+        )
     }
     fn document(
         &self,
@@ -39,19 +36,16 @@ impl Policy {
             .iter()
             .zip(fields)
             .map(|(&id, (path, col))| {
-                let step = &self.instructions[id];
-                let mut event = trace::policy::header(self, step);
-                event["kind"] = "expression".into();
-                event["writes"][trace::pointer(path)] = col.value(row).to_value();
-                trace::series::encode(event, false)
+                let step = &self.code[id];
+                trace::PolicyEvents::expression(self, step, path, col.value(row).to_value())
             })
             .collect();
-        trace::document(cx, row, "policy", events)
+        trace::api::TraceDocument::policy(cx, row, events)
     }
     pub(super) fn records(
         &self,
         plan: &Plan,
-        values: &[Variable],
+        values: Input,
         cx: &EvaluationContext,
         trace: bool,
     ) -> Option<Vec<ResultRow>> {
@@ -59,10 +53,11 @@ impl Policy {
         let start = Instant::now();
         let mut stores = Vec::with_capacity(values.len());
         let mut errors = Vec::with_capacity(values.len());
+        let requests = values.bind(&self.code.inputs);
         for i in 0..values.len() {
-            match self.prepare(Input::Records(values).private(i), plan) {
+            match self.prepare(requests.materialize(i), plan) {
                 Ok(v) => {
-                    stores.push(runtime::zoned(&v, cx).unwrap_or(v));
+                    stores.push(crate::compiled::access::Isolation::zoned(&v, cx).unwrap_or(v));
                     errors.push(None);
                 }
                 Err(e) => {
@@ -83,13 +78,8 @@ impl Policy {
                         return Err(error);
                     }
                     let trace = trace.then(|| PolicyTrace::V1(self.document(plan, cx, &fields, i)));
-                    for (path, col) in &fields {
-                        let value = col.value(i);
-                        if store.dot_insert_cycles(path, &value) {
-                            store.dot_insert(path, value.deep_clone());
-                        } else {
-                            store.dot_insert(path, value);
-                        }
+                    for (path, (_, col)) in plan.writes.iter().zip(&fields) {
+                        path.publish(&store, col.value(i))
                     }
                     Ok(EvaluationResult {
                         output: store,
@@ -102,7 +92,8 @@ impl Policy {
     }
     pub(super) fn columns<'a>(
         &self,
-        input: &'a Columns<'a>,
+        input: &Columns<'a>,
+        rows: crate::compiled::Selection<'a>,
         cx: &EvaluationContext,
         trace: bool,
     ) -> Option<ColumnarOutput<'a>> {
@@ -112,17 +103,17 @@ impl Policy {
         if layout.overlap {
             return None;
         }
-        let mut out = ColumnarOutput::empty(input.rows, trace);
+        let mut out = ColumnarOutput::empty(rows.len(), trace);
         let mut converted = vec![];
         let sites = self.validation_sites(&layout);
-        let uniform = self.checked_layout(input, &layout, sites);
+        let uniform = self.checked_layout(input, &layout, sites, rows);
         if !uniform || sites.iter().any(|&i| input[i].1.validity.is_some()) {
-            for row in 0..input.rows {
-                if uniform && sites.iter().all(|&i| input[i].1.valid(row)) {
+            for (row, source) in rows.into_iter().enumerate() {
+                if uniform && sites.iter().all(|&i| input[i].1.valid(source)) {
                     continue;
                 }
-                diagnostics::record("validate row", 1, 0);
-                let record = input.row(row);
+                diagnostics::Diagnostics::record("validate row", 1, 0);
+                let record = layout.schema.row(input, source, None);
                 if self.source.input_schema.convert_dates(&record).is_some() {
                     converted.push((row, record));
                 } else if let Err(e) = self.prepare(record, plan) {
@@ -133,21 +124,29 @@ impl Policy {
         let mut destinations = Vec::with_capacity(input.len() + projection.keys.len());
         destinations.extend(
             layout
-                .fields
+                .schema
+                .0
                 .iter()
                 .zip(input.iter())
-                .map(|((name, _), &(_, c))| (name.clone(), OutputColumn::borrow(c))),
+                .map(|((name, _), &(_, c))| (name.key.clone(), OutputColumn::borrow(c, rows))),
         );
-        out.columns = projection.columns(input, &layout, destinations, cx, |row, stage, fault| {
-            out.errors[row].get_or_insert_with(|| {
-                Rc::new(crate::EvaluationError::Policy(
-                    self.fault(plan, stage, fault),
-                ))
-            });
-        });
+        out.columns = projection.columns(
+            input,
+            &layout,
+            destinations,
+            cx,
+            rows,
+            |row, stage, fault| {
+                out.errors[row].get_or_insert_with(|| {
+                    Rc::new(crate::EvaluationError::Policy(
+                        self.fault(plan, stage, fault),
+                    ))
+                });
+            },
+        );
         let fields = &mut out.columns[input.len()..];
         if let Some(logs) = &mut out.traces {
-            logs.0.extend((0..input.rows).map(|i| {
+            logs.0.extend((0..rows.len()).map(|i| {
                 out.errors[i]
                     .is_none()
                     .then(|| self.document(plan, cx, fields, i))
@@ -155,18 +154,22 @@ impl Policy {
         }
         // A declared date may convert a string in a single row. Rebind only
         // that request. Other rows keep their native values and errors.
+        let mut corrections = Vec::new();
         for (row, record) in converted {
-            diagnostics::record("date row", 1, 0);
-            match self.records(plan, &[record], &cx.at(row), trace)?.pop()? {
+            diagnostics::Diagnostics::record("date row", 1, 0);
+            match self
+                .records(plan, Input::from(&record), &cx.at(row), trace)?
+                .pop()?
+            {
                 Ok(result) => {
                     out.errors[row] = None;
-                    for (key, col) in fields.iter_mut() {
-                        col.correct(row, result.output.dot(key).unwrap_or_default());
+                    for (key, (_, col)) in plan.writes.iter().zip(fields.iter_mut()) {
+                        col.correct(row, key.get(&result.output).unwrap_or_default());
                     }
                     if let Some(logs) = &mut out.traces {
                         logs.0[row] = result.trace.and_then(|t| t.as_v1().cloned());
                     }
-                    out.corrections.push((row, result.output));
+                    corrections.push((row, result.output));
                 }
                 Err(e) => {
                     if let Some(logs) = &mut out.traces {
@@ -177,8 +180,11 @@ impl Policy {
             }
         }
         out.paths.laned = fields.len();
-        out.inherited = input.len();
-        out.base = Some(input);
+        out.output = crate::compiled::output::Output::Overlay {
+            rows,
+            schema: layout.schema.clone(),
+            corrections,
+        };
         Some(out)
     }
 }

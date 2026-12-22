@@ -11,7 +11,7 @@ use zen_engine::{
     loader::MemoryLoader,
     model::{DecisionContent, GraphContent},
     policy::{EvaluateRequest, PolicyWorkspace},
-    Decision, EngineVersion, EvaluationOptions,
+    Decision, EngineVersion, EvaluationOptions, Selection, View,
 };
 use zen_expression::lane::{Column, Columns, Values};
 fn measure<T>(name: &str, mode: &str, rows: usize, trace: bool, mut run: impl FnMut() -> T) {
@@ -279,6 +279,19 @@ async fn nested_lists_borrow_their_offsets_and_execute_one_leaf_program() {
         result.row(1).to_value(),
         json!({"totals":[{"totals":[{"net":27},{"net":3}]},{"totals":[]},{"totals":[{"net":6}]}]})
     );
+    let view = View::from(&input);
+    let selected = view.select(Selection::Indices(&[2, 0, 2, 1])).unwrap();
+    begin();
+    let reordered = d.evaluate_view(selected, Default::default()).await;
+    diagnostics::set_census(false);
+    let calls = diagnostics::census();
+    assert_eq!((calls.len(), calls[0].1, calls[0].2), (1, 1, 9));
+    assert!(diagnostics::movement()
+        .iter()
+        .all(|m| m.operation != "input record"));
+    for (i, j) in [2, 0, 2, 1].into_iter().enumerate() {
+        assert_eq!(reordered.row(i).to_value(), result.row(j).to_value());
+    }
     for i in 0..3 {
         let interpreted = d
             .with_version(EngineVersion::V1)
@@ -489,5 +502,132 @@ async fn disjoint_branches_feed_lane_as_columns() {
             .await
             .unwrap();
         assert_eq!(expected.result.to_value(), output.row(i).to_value());
+    }
+}
+
+#[tokio::test]
+async fn borrowed_views_publish_reusable_values() {
+    let a = Decision::from(graph(
+        "expressionNode",
+        json!({"expressions":[{"id":"n","key":"n","value":"x + 1"}]}),
+    ))
+    .compiled_engine();
+    let b = Decision::from(graph(
+        "expressionNode",
+        json!({"expressions":[{"id":"z","key":"z","value":"n * 2"}]}),
+    ))
+    .compiled_engine();
+    let doc = json!({"x":4,"irrelevant":[true,{"v":2}]});
+    let var = zen_engine::Variable::from(&doc);
+    let input = Columns::new(1).column("x", Column::new(Values::I64(&[4])));
+    for view in [View::from(&doc), View::from(&var), View::from(&input)] {
+        let first = a.evaluate_view(view, Default::default()).await;
+        begin();
+        let out = b
+            .evaluate_view(View::from(&first), Default::default())
+            .await;
+        diagnostics::set_census(false);
+        let calls = diagnostics::census();
+        assert_eq!((calls.len(), calls[0].1, calls[0].2), (1, 1, 1));
+        assert!(diagnostics::movement()
+            .iter()
+            .all(|m| !m.operation.contains("record")));
+        assert_eq!(serde_json::to_value(&out).unwrap(), json!([{"z":10}]));
+        assert_eq!(out.records().into_iter().len(), 1);
+    }
+    let workspace = policies();
+    let json = json!({"a":10,"b":40,"c":55});
+    let out = workspace
+        .evaluate_view(
+            &Arc::from("imported"),
+            &[],
+            View::from(&json),
+            &Default::default(),
+        )
+        .unwrap();
+    assert_eq!(out.row(0).to_value()["eligible"], true);
+    assert_eq!(json.get("eligible"), None);
+}
+
+#[tokio::test]
+async fn selections_preserve_order_and_layout_rebinding() {
+    let calc = Decision::from(graph(
+        "expressionNode",
+        json!({"expressions":[{"id":"n","key":"n","value":"x * 3"}]}),
+    ))
+    .compiled_engine();
+    let dynamic = vec![zen_engine::Variable::Null; 4];
+    for x in [[3, 4, 5, 6], [4, 5, 6, 7]] {
+        let columns = Columns::new(x.len())
+            .column("other", Column::new(Values::Any(&dynamic)))
+            .column("x", Column::new(Values::I64(&x)));
+        let v = View::from(&columns);
+        assert!(v.select(Selection::One(4)).is_none());
+        for rows in [
+            Selection::One(3),
+            Selection::All(4),
+            Selection::from(1..3),
+            Selection::Indices(&[3, 0, 1, 3]),
+            Selection::Indices(&[]),
+        ] {
+            let selected = v.select(rows).unwrap();
+            begin();
+            let out = calc.evaluate_view(selected, Default::default()).await;
+            diagnostics::set_census(false);
+            let calls = diagnostics::census();
+            assert_eq!(calls[0].2, rows.len());
+            assert!(diagnostics::movement()
+                .iter()
+                .all(|m| !m.operation.contains("record")));
+            for (i, j) in rows.into_iter().enumerate() {
+                assert_eq!(out.row(i).to_value(), json!({"n":x[j]*3}));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn selected_outputs_feed_policy_operands() {
+    let decision = Decision::from(graph(
+        "expressionNode",
+        json!({"expressions":[
+            {"id":"a","key":"a","value":"x+1"},
+            {"id":"b","key":"b","value":"x*2"},
+            {"id":"c","key":"c","value":"x-1"}
+        ]}),
+    ))
+    .compiled_engine();
+    let policy = policies();
+    let path = Arc::from("imported");
+    let rows = Selection::Indices(&[2, 0, 2, 1]);
+    for (trace, numbers) in [(false, [2, 30, 40]), (true, [3, 12, 37])] {
+        let options = EvaluationOptions {
+            trace,
+            ..Default::default()
+        };
+        let c = Columns::new(3).column("x", Column::new(Values::I64(&numbers)));
+        let output = decision.evaluate_columns(&c, options).await;
+        let v = View::from(&output);
+        let selected = v.select(rows).unwrap();
+        let _ = policy
+            .evaluate_view(&path, &[], selected, &options)
+            .unwrap();
+        begin();
+        let out = policy
+            .evaluate_view(&path, &[], selected, &options)
+            .unwrap();
+        end(rows.len(), 0);
+        for (i, j) in rows.into_iter().enumerate() {
+            let x = numbers[j];
+            assert_eq!(
+                out.row(i).to_value(),
+                json!({"a":x+1,"b":x*2,"c":x-1,"status":4*x,"eligible":4*x>100})
+            );
+            assert_eq!(
+                out.columns[0].1.column().variable(i).to_value(),
+                json!(x + 1)
+            );
+            assert_eq!(out.trace_json(i).is_some(), trace);
+        }
     }
 }

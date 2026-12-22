@@ -1,18 +1,20 @@
 //! Compiled decision graphs and policies. Immutable code is shared across
 //! requests. Only the executing thread owns VM frames and mutable values.
 mod access;
-mod column;
+pub use access::{Selection, View};
 mod compiler;
 pub(crate) mod decision;
 pub mod diagnostics;
 pub(crate) mod engine;
+mod output;
 pub(crate) mod policy;
+mod program;
 mod runtime;
 pub mod trace;
 
 use crate::workspace::types;
 use crate::{DecisionGraphResponse, EvaluationError, EvaluationTrace};
-pub use column::{ColumnarOutput, OutputColumn, RecordsView};
+pub use output::{ColumnarOutput, OutputColumn, RecordsView};
 use serde_json::Value;
 type Outcome = Result<DecisionGraphResponse, Box<EvaluationError>>;
 
@@ -65,8 +67,10 @@ impl Engine {
 pub(crate) mod pinning {
     use crate::EvaluationOptions;
     use zen_expression::context::EvaluationContext;
-    pub fn single(options: &EvaluationOptions) -> EvaluationContext {
-        EvaluationContext::new(options.pinned())
+    impl EvaluationOptions {
+        pub(crate) fn single(&self) -> EvaluationContext {
+            EvaluationContext::new(self.pinned())
+        }
     }
     // A batch can cross several loaders before its first observable
     // clock or draw. All such reads must share one request context.
@@ -74,10 +78,12 @@ pub(crate) mod pinning {
         options: EvaluationOptions,
         active: std::cell::OnceCell<EvaluationContext>,
     }
-    pub fn batch(options: &EvaluationOptions) -> Batch {
-        Batch {
-            options: *options,
-            active: Default::default(),
+    impl From<&EvaluationOptions> for Batch {
+        fn from(options: &EvaluationOptions) -> Self {
+            Self {
+                options: *options,
+                active: Default::default(),
+            }
         }
     }
     impl std::ops::Deref for Batch {

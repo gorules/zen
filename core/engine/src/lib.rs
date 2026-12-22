@@ -154,7 +154,7 @@ pub mod columns {
 
 pub use compiled::trace::api as trace;
 pub use compiled::{
-    ColumnarOutput, EngineVersion, OutputColumn, RecordsView, UnknownEngineVersion,
+    ColumnarOutput, EngineVersion, OutputColumn, RecordsView, Selection, UnknownEngineVersion, View,
 };
 pub use config::ZEN_CONFIG;
 pub use decision::Decision;

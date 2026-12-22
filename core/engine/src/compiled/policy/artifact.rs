@@ -1,6 +1,5 @@
 use super::{Policy, ResultRow};
 use crate::{
-    columns::Columns,
     compiled::{diagnostics::Paths, runtime::Input},
     policy::{EvaluateRequest, EvaluationError, EvaluationResult},
     workspace::db::Db,
@@ -73,7 +72,7 @@ impl Runtime {
     ) -> ResultRow {
         Self::get(db, cache, req)?
             .run(
-                Input::Records(std::slice::from_ref(&req.input)),
+                Input::from(&req.input),
                 &req.goals,
                 cx,
                 req.trace || extras,
@@ -128,22 +127,16 @@ impl Runtime {
             } else {
                 cx.rows(&(start..start + group).collect::<Vec<_>>())
             };
-            results.extend(p.run(
-                Input::Records(&values),
-                &req.goals,
-                &context,
-                req.trace,
-                false,
-            ));
+            results.extend(p.run(Input::from(&values), &req.goals, &context, req.trace, false));
         }
         results
     }
-    pub fn evaluate_columns<'a>(
+    pub fn evaluate_view<'a>(
         db: &Db,
         cache: &Artifacts,
         path: &Arc<str>,
         goals: &[Arc<str>],
-        input: &'a Columns<'a>,
+        input: Input<'a>,
         cx: &crate::compiled::pinning::Batch,
         trace: bool,
     ) -> Result<ColumnarOutput<'a>, EvaluationError> {
@@ -155,21 +148,23 @@ impl Runtime {
         };
         let p = Self::get(db, cache, &req)?;
         if let Some(projection) = p.default.projection.as_ref().filter(|_| goals.is_empty()) {
-            if let Some(out) = p.columns(input, &cx.operand(projection), trace) {
-                return Ok(out);
+            if let Some((columns, rows)) = input.operands() {
+                if let Some(out) = p.columns(&columns, rows, &cx.operand(projection), trace) {
+                    return Ok(out);
+                }
             }
         }
         Ok(Self::materialized(&p, input, goals, cx, trace))
     }
     fn materialized<'a>(
         p: &Policy,
-        input: &'a Columns<'a>,
+        input: Input<'a>,
         goals: &[Arc<str>],
         cx: &EvaluationContext,
         trace: bool,
     ) -> ColumnarOutput<'a> {
         let results = p
-            .run(Input::Columns(input), goals, cx, trace, false)
+            .run(input, goals, cx, trace, false)
             .into_iter()
             .map(|r| r.map(DecisionGraphResponse::from).map_err(Into::into))
             .collect();
@@ -177,22 +172,13 @@ impl Runtime {
             results,
             trace,
             Paths {
-                laned: p.instructions.len(),
+                laned: p.code.steps.len(),
                 hosted: 0,
             },
         );
-        let mut fields = Vec::new();
-        for &id in &p.default.order {
-            let step = &p.instructions[id];
-            use super::compile::Action::*;
-            match &step.op {
-                Write { path, .. } | Assert { path, .. } | Match { path, .. } => {
-                    fields.push(path.clone())
-                }
-                Table(table) => fields.extend(table.columns.iter().map(|c| c.path.clone())),
-            }
+        if let Input::Columns(c) = input {
+            out.expose_fields(&p.code.inputs.bind(c, Clone::clone), &p.default.writes);
         }
-        out.expose_fields(input, fields);
         out
     }
 }

@@ -1,25 +1,33 @@
 use super::{
+    access::Write,
     diagnostics::{self, Paths},
     trace::api::{TraceDocument, Traces},
-    Outcome,
+    Outcome, Selection,
 };
 use crate::{EvaluationError, EvaluationTrace};
-use std::{cell::OnceCell, rc::Rc, sync::Arc};
+use std::{borrow::Cow, cell::OnceCell, rc::Rc, sync::Arc};
 use zen_expression::{
-    lane::{Column, Columns, Kind, Output, Shape, Values},
+    lane::{Column, Columns, Kind, Output as LaneOutput, Shape, Values},
     Variable,
 };
 
 #[derive(Debug)]
 enum Storage<'a> {
     Borrowed(Column<'a>),
-    Grouped(&'a [i32], Box<ColumnarOutput<'a>>),
-    Lane(Output),
-    Values(Vec<Variable>),
+    Selected(Column<'a>, Selection<'a>),
+    Grouped(Cow<'a, [i32]>, Box<ColumnarOutput<'a>>),
+    Lane(LaneOutput),
+    Values(Rc<[Variable]>),
+}
+#[derive(Debug)]
+enum Target {
+    Root,
+    Field(Write),
 }
 #[derive(Debug)]
 pub struct OutputColumn<'a> {
     data: Storage<'a>,
+    target: Target,
     converted: OnceCell<Vec<Variable>>,
     corrections: Vec<(usize, Variable)>,
 }
@@ -27,17 +35,27 @@ impl<'a> OutputColumn<'a> {
     fn new(data: Storage<'a>) -> Self {
         Self {
             data,
+            target: Target::Root,
             converted: OnceCell::new(),
             corrections: vec![],
         }
     }
+    pub(super) fn borrow(c: Column<'a>, rows: Selection<'a>) -> Self {
+        if matches!(rows, Selection::All(_)) {
+            Self::from(c)
+        } else {
+            Self::new(Storage::Selected(c, rows))
+        }
+    }
+    pub(super) fn at(mut self, write: &Write) -> (Arc<str>, Self) {
+        self.target = Target::Field(write.clone());
+        (write.key.clone(), self)
+    }
     pub(super) fn values(values: Vec<Variable>) -> Self {
-        Self::new(Storage::Values(values))
+        Self::new(Storage::Values(values.into()))
     }
-    pub(super) fn output(o: Output) -> Self {
-        Self::new(Storage::Lane(o))
-    }
-    pub(super) fn grouped(offsets: &'a [i32], child: ColumnarOutput<'a>) -> Self {
+
+    pub(super) fn grouped(offsets: Cow<'a, [i32]>, child: ColumnarOutput<'a>) -> Self {
         Self::new(Storage::Grouped(offsets, Box::new(child)))
     }
     pub fn items(&self) -> Option<(&[i32], &ColumnarOutput<'a>)> {
@@ -47,9 +65,7 @@ impl<'a> OutputColumn<'a> {
             None
         }
     }
-    pub(super) fn borrow(c: Column<'a>) -> Self {
-        Self::new(Storage::Borrowed(c))
-    }
+
     pub(super) fn correct(&mut self, row: usize, value: Variable) {
         self.corrections.push((row, value));
     }
@@ -58,6 +74,7 @@ impl<'a> OutputColumn<'a> {
             let len = match &self.data {
                 Storage::Lane(o) => o.len(),
                 Storage::Borrowed(c) => c.len(),
+                Storage::Selected(_, rows) => rows.len(),
                 _ => unreachable!(),
             };
             return Column::new(Values::Any(
@@ -67,6 +84,16 @@ impl<'a> OutputColumn<'a> {
         }
         let o = match &self.data {
             Storage::Borrowed(c) => return *c,
+            Storage::Selected(_, rows) => {
+                return Column::new(Values::Any(self.converted.get_or_init(|| {
+                    diagnostics::Diagnostics::record(
+                        "export values",
+                        rows.len(),
+                        rows.len() * size_of::<Variable>(),
+                    );
+                    (0..rows.len()).map(|i| self.value(i)).collect()
+                })))
+            }
             Storage::Grouped(offsets, _) => {
                 return Column::new(Values::Any(
                     self.converted
@@ -110,7 +137,11 @@ impl<'a> OutputColumn<'a> {
             }
         }
         let values = self.converted.get_or_init(|| {
-            diagnostics::record("export values", o.len(), o.len() * size_of::<Variable>());
+            diagnostics::Diagnostics::record(
+                "export values",
+                o.len(),
+                o.len() * size_of::<Variable>(),
+            );
             (0..o.len()).map(|i| self.value(i)).collect()
         });
         Column::new(Values::Any(values))
@@ -121,6 +152,7 @@ impl<'a> OutputColumn<'a> {
         }
         match &self.data {
             Storage::Borrowed(c) => c.variable(row).deep_clone(),
+            Storage::Selected(c, rows) => c.variable(rows.at(row)).deep_clone(),
             Storage::Grouped(offsets, child) => Variable::from_array(
                 (offsets[row] as usize..offsets[row + 1] as usize)
                     .map(|i| child.row(i))
@@ -129,8 +161,8 @@ impl<'a> OutputColumn<'a> {
             Storage::Lane(o) => {
                 let v = o.variable(row).and_then(Result::ok).unwrap_or_default();
                 if v.is_object() || v.is_array() {
-                    diagnostics::record("isolate output", 1, 0);
-                    super::runtime::isolate(&v, &mut ahash::HashMap::default())
+                    diagnostics::Diagnostics::record("isolate output", 1, 0);
+                    super::access::Isolation::default().copy(&v)
                 } else {
                     v
                 }
@@ -139,6 +171,29 @@ impl<'a> OutputColumn<'a> {
         }
     }
 }
+impl From<LaneOutput> for OutputColumn<'_> {
+    fn from(o: LaneOutput) -> Self {
+        Self::new(Storage::Lane(o))
+    }
+}
+impl<'a> From<Column<'a>> for OutputColumn<'a> {
+    fn from(c: Column<'a>) -> Self {
+        Self::new(Storage::Borrowed(c))
+    }
+}
+#[derive(Debug, Default)]
+pub(super) enum Output<'a> {
+    #[default]
+    Columns,
+    // Top-level merging removes nulls. A loop's literal item retains them.
+    Merge,
+    Records(Rc<[Variable]>),
+    Overlay {
+        rows: Selection<'a>,
+        schema: super::access::Schema,
+        corrections: Vec<(usize, Variable)>,
+    },
+}
 #[derive(Debug)]
 pub struct ColumnarOutput<'a> {
     pub rows: usize,
@@ -146,11 +201,7 @@ pub struct ColumnarOutput<'a> {
     pub errors: Vec<Option<Rc<EvaluationError>>>,
     pub(super) traces: Option<Traces>,
     pub(super) paths: Paths,
-    pub(super) graph: bool,
-    pub(super) records: Option<Vec<Variable>>,
-    pub(super) inherited: usize,
-    pub(super) corrections: Vec<(usize, Variable)>,
-    pub(super) base: Option<&'a Columns<'a>>,
+    pub(super) output: Output<'a>,
 }
 pub struct RecordsView<'a>(&'a ColumnarOutput<'a>);
 impl RecordsView<'_> {
@@ -172,11 +223,7 @@ impl<'a> ColumnarOutput<'a> {
             errors: vec![None; rows],
             traces: trace.then(Traces::default),
             paths: Paths::default(),
-            graph: false,
-            records: None,
-            base: None,
-            inherited: 0,
-            corrections: vec![],
+            output: Output::Columns,
         }
     }
     pub fn paths(&self) -> Paths {
@@ -196,30 +243,56 @@ impl<'a> ColumnarOutput<'a> {
             return Variable::Null;
         }
 
-        if let Ok(i) = self.corrections.binary_search_by_key(&row, |p| p.0) {
-            return self.corrections[i].1.clone();
-        }
-        if let Some(records) = &self.records {
-            return records[row].clone();
-        }
-        diagnostics::record("result record", 1, 0);
-        let record = self
-            .base
-            .map_or_else(Variable::empty_object, |base| base.row(row));
-        for (path, col) in self.columns.iter().skip(self.inherited) {
-            let value = col.value(row);
-            if path.is_empty() {
-                return value;
+        let (record, skip) = match &self.output {
+            Output::Records(rows) => return rows[row].clone(),
+            Output::Columns | Output::Merge => (Variable::empty_object(), 0),
+            Output::Overlay {
+                rows,
+                schema,
+                corrections,
+            } => {
+                if let Ok(i) = corrections.binary_search_by_key(&row, |p| p.0) {
+                    return corrections[i].1.clone();
+                }
+                (
+                    schema.assemble(rows.at(row), None, |j| match self.columns[j].1.data {
+                        Storage::Borrowed(c) | Storage::Selected(c, _) => c,
+                        _ => unreachable!("bound input column"),
+                    }),
+                    schema.0.len(),
+                )
             }
-            record.dot_insert(path, value);
+        };
+        diagnostics::Diagnostics::record("result record", 1, 0);
+        for (_, col) in self.columns.iter().skip(skip) {
+            let value = col.value(row);
+            match &col.target {
+                Target::Root => return value,
+                Target::Field(path) => path.insert(&record, value),
+            }
         }
-        if self.graph {
+        if matches!(self.output, Output::Merge) {
             let result = Variable::empty_object().merge(&record);
             crate::decision_graph::cleaner::VariableCleaner::new().clean(&result);
             result
         } else {
             record
         }
+    }
+    pub(super) fn can_borrow(&self) -> bool {
+        (matches!(self.output, Output::Columns | Output::Merge)
+            || matches!(&self.output,Output::Overlay{corrections,..} if corrections.is_empty()))
+            && self.errors.iter().all(Option::is_none)
+            && self
+                .columns
+                .iter()
+                .all(|(k, c)| !k.is_empty() && c.items().is_none())
+    }
+    pub(super) fn as_columns(&self) -> Columns<'_> {
+        self.columns.iter().fold(
+            Columns::with_capacity(self.rows, self.columns.len()),
+            |c, (k, v)| c.column(k, v.column()),
+        )
     }
     pub fn write_rows(&self, out: &mut String) -> Vec<usize> {
         (0..self.rows)
@@ -233,30 +306,23 @@ impl<'a> ColumnarOutput<'a> {
             })
             .collect()
     }
-    pub(super) fn expose_fields(&mut self, input: &Columns, writes: Vec<Arc<str>>) {
-        let Some((
-            _,
-            OutputColumn {
-                data: Storage::Values(records),
-                ..
-            },
-        )) = self.columns.pop()
-        else {
+    pub(super) fn expose_fields(&mut self, input: &super::access::Schema, writes: &[Write]) {
+        let Output::Records(records) = &self.output else {
             return;
         };
-        for path in input.iter().map(|(p, _)| Arc::from(*p)).chain(writes) {
-            if self.columns.iter().any(|(key, _)| key == &path) {
+        self.columns.clear();
+        for path in input.0.iter().map(|(path, _)| path).chain(writes) {
+            if self.columns.iter().any(|(key, _)| key == &path.key) {
                 continue;
             }
             let column = OutputColumn::values(
                 records
                     .iter()
-                    .map(|row| row.dot(&path).unwrap_or_default())
+                    .map(|row| path.get(row).unwrap_or_default())
                     .collect(),
             );
-            self.columns.push((path, column));
+            self.columns.push((path.key.clone(), column));
         }
-        self.records = Some(records)
     }
     pub(crate) fn interpreted(results: Vec<Outcome>, trace: bool) -> Self {
         let paths = Paths {
@@ -302,8 +368,40 @@ impl<'a> ColumnarOutput<'a> {
                 traces.0.push(doc);
             }
         }
+        let records: Rc<[Variable]> = records.into();
+        out.output = Output::Records(records.clone());
         out.columns
             .push((Arc::from(""), OutputColumn::new(Storage::Values(records))));
         out
     }
 }
+
+impl serde::Serialize for ColumnarOutput<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.records())
+    }
+}
+impl<'a> IntoIterator for RecordsView<'a> {
+    type Item = Variable;
+    type IntoIter = Records<'a>;
+    fn into_iter(self) -> Self::IntoIter {
+        Records {
+            range: 0..self.len(),
+            view: self,
+        }
+    }
+}
+pub struct Records<'a> {
+    range: std::ops::Range<usize>,
+    view: RecordsView<'a>,
+}
+impl Iterator for Records<'_> {
+    type Item = Variable;
+    fn next(&mut self) -> Option<Variable> {
+        self.range.next().map(|i| self.view.row(i))
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.range.size_hint()
+    }
+}
+impl ExactSizeIterator for Records<'_> {}

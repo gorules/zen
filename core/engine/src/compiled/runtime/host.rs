@@ -15,12 +15,13 @@ impl<'a> Frame<'a> {
         mut obs: Option<&mut [Observation]>,
         cx: &mut Context<'_>,
     ) {
-        let schema = match &node.op {
-            Op::Schema(schema) => Some(schema),
-            _ => None,
+        let (schema, script) = match &node.op {
+            Op::Input(schema) | Op::Output(schema) => (schema.as_ref(), None),
+            Op::Function(script) => (None, Some(script)),
+            _ => (None, None),
         };
         let exceptions = if let Some(plan) = schema.and_then(|s| s.validation.as_ref()) {
-            let input = matches!(node.model.kind, Kind::InputNode { .. });
+            let input = matches!(node.op, Op::Input(_));
             let fallback = plan.exceptions(&self.data, node.input, input, rows);
             if input && fallback.len() != rows.len() {
                 if let Some(c) = self.data.input(node.input) {
@@ -30,10 +31,8 @@ impl<'a> Frame<'a> {
                 }
             }
             Some(fallback)
-        } else if let Op::Function(script) = &node.op {
-            self.javascript(node, script, rows, obs.as_deref_mut(), cx)
         } else {
-            None
+            script.and_then(|s| self.javascript(node, s, rows, obs.as_deref_mut(), cx))
         };
         let rows = exceptions.as_deref().unwrap_or(rows);
         if rows.is_empty() {
@@ -44,7 +43,7 @@ impl<'a> Frame<'a> {
         let dst = out.values();
 
         for &r in rows {
-            let arg = node.each.unwrap_or(node.arg);
+            let arg = node.each.map_or(node.arg, |e| e.item);
             let detach = matches!(node.op, Op::Custom);
             let input = if detach {
                 self.data.detached(arg, r)
@@ -102,10 +101,7 @@ impl<'a> Frame<'a> {
                     let result = crate::nodes::function::v2::FunctionV2NodeHandler
                         .execute(
                             crate::nodes::NodeContext::from_base(ctx, content.clone()),
-                            match &node.op {
-                                Op::Function(script) => script.bytecode.as_deref(),
-                                _ => None,
-                            },
+                            script.and_then(|s| s.bytecode.as_deref()),
                             &mut loaded,
                         )
                         .await;

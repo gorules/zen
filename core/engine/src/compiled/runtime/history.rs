@@ -84,10 +84,7 @@ impl Published<'_> {
             }
         }
         let mut value = data.observe(node.output, row);
-        if let Some(parent) = self
-            .parent
-            .filter(|_| matches!(node.model.kind, Kind::InputNode { .. }))
-        {
+        if let Some(parent) = self.parent.filter(|_| matches!(node.op, Op::Input(_))) {
             if path.is_empty() {
                 let v = value.materialize().depth_clone(1);
                 if v.is_object() {

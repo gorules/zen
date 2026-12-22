@@ -117,12 +117,12 @@ pub(super) struct Assignment {
     pub source: Expr,
 }
 pub(super) enum Op {
-    Bind,
+    Input(Option<Box<Schema>>),
+    Output(Option<Box<Schema>>),
     Assign(Assign),
     Switch(Switch),
     Assert(Target, Vec<Condition>),
     Call(Child),
-    Schema(Box<Schema>),
     Function(Script),
     Custom,
 }
@@ -207,10 +207,30 @@ pub(super) struct Edge {
     pub branch: Option<usize>,
     pub branches: Vec<bool>,
 }
+pub(super) struct Join {
+    pub base: Option<Slot>,
+    pub fields: Vec<JoinField>,
+}
 pub(super) struct JoinField {
     pub prior: Option<Slot>,
     pub target: Slot,
     pub sources: Vec<(usize, Slot)>,
+}
+#[derive(Clone, Copy)]
+pub(super) struct Each {
+    pub item: Slot,
+    pub list: Option<Slot>,
+}
+#[derive(PartialEq)]
+pub(super) struct Patch {
+    pub target: Slot,
+    pub prior: Slot,
+    pub value: Slot,
+}
+pub(super) enum Publish {
+    Value,
+    Wrap(Slot),
+    Fields(Vec<Patch>),
 }
 pub(super) struct Visit {
     pub node: NodeId,
@@ -226,8 +246,11 @@ pub(super) struct Graph {
     pub history: bool,
 }
 impl Node {
+    pub fn patched(&self) -> bool {
+        matches!(self.publish, Publish::Fields(_))
+    }
     pub fn item_result(&self) -> Slot {
-        if self.each.is_some() && !self.patches.is_empty() {
+        if self.each.is_some() && self.patched() {
             self.output
         } else {
             self.value
@@ -243,17 +266,14 @@ pub(super) struct Node {
     pub input: Slot,
     pub select: Option<Expr>,
     pub arg: Slot,
-    pub each: Option<Slot>,
+    pub each: Option<Each>,
     pub attrs: TransformAttributes,
     pub op: Op,
     pub value: Slot,
     pub output: Slot,
     pub needs_history: bool,
-    pub list: Option<Slot>,
-    pub join: Vec<JoinField>,
-    pub join_base: Option<Slot>,
-    pub wrap: Option<Slot>,
-    pub patches: Vec<(Slot, Slot, Slot)>,
+    pub join: Option<Join>,
+    pub publish: Publish,
     pub retain: bool,
 }
 

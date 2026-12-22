@@ -187,17 +187,17 @@ impl<'a> ValueRef<'a> {
             Self::EmptyRecord => Variable::empty_object(),
             Self::Computed(data, s, row) => data.read(*s, *row, omit).materialize(),
             Self::Json(Value::Object(o)) if omit.is_some() => {
-                record(o.iter().map(|(k, v)| (k.as_str().into(), v.into())), omit)
+                Self::record(o.iter().map(|(k, v)| (k.as_str().into(), v.into())), omit)
             }
             Self::Json(v) if omit.is_none() || !v.is_array() => Variable::from(*v),
-            Self::Owned(Variable::Object(o)) if omit.is_some() => record(
+            Self::Owned(Variable::Object(o)) if omit.is_some() => Self::record(
                 o.borrow()
                     .iter()
                     .map(|(k, v)| (k.clone(), v.clone().into())),
                 omit,
             ),
             Self::Owned(v) if omit.is_none() || !v.is_array() => v.clone(),
-            Self::Record(c, row) => record(
+            Self::Record(c, row) => Self::record(
                 c.fields.iter().map(|(k, col)| (k.clone(), col.at(*row))),
                 omit,
             ),
@@ -207,6 +207,17 @@ impl<'a> ValueRef<'a> {
                     .collect(),
             ),
         }
+    }
+    fn record(fields: impl Iterator<Item = (Symbol, ValueRef<'a>)>, omit: Omit) -> Variable {
+        let mut map = VariableMap::with_capacity(fields.size_hint().0);
+        for (k, v) in fields {
+            if !matches!(v, ValueRef::Missing)
+                && !omit.is_some_and(|keys| keys.contains(&k.as_str()))
+            {
+                map.insert(k, v.build(omit));
+            }
+        }
+        Variable::from_object(map)
     }
     fn capture(self, omit: Omit) -> Self {
         let nested = self.is_record() || self.list_len().is_some();
@@ -219,22 +230,6 @@ impl<'a> ValueRef<'a> {
 }
 
 type Omit<'k> = Option<&'k [&'k str]>;
-
-fn record<'a>(fields: impl Iterator<Item = (Symbol, ValueRef<'a>)>, omit: Omit) -> Variable {
-    let mut map = VariableMap::with_capacity(fields.size_hint().0);
-    for (k, v) in fields {
-        if !matches!(v, ValueRef::Missing) && !omit.is_some_and(|keys| keys.contains(&k.as_str())) {
-            map.insert(k, v.build(omit));
-        }
-    }
-    Variable::from_object(map)
-}
-
-pub fn contiguous(offsets: &[usize], len: usize) -> bool {
-    offsets.first() == Some(&0)
-        && offsets.last() == Some(&len)
-        && offsets.windows(2).all(|w| w[0] <= w[1])
-}
 
 /// Offsets are absolute indices in the corresponding child or byte buffer.
 /// Malformed, truncated or out-of-range cells read as missing.
@@ -259,6 +254,11 @@ pub enum Column<'a> {
     Present(&'a Column<'a>, &'a [bool]),
 }
 impl<'a> Column<'a> {
+    pub(super) fn contiguous(offsets: &[usize], len: usize) -> bool {
+        offsets.first() == Some(&0)
+            && offsets.last() == Some(&len)
+            && offsets.windows(2).all(|w| w[0] <= w[1])
+    }
     /// Resolve a linked child column before falling back to row lookup.
     pub fn field(self, key: &str) -> Option<Self> {
         match self {
@@ -274,13 +274,13 @@ impl<'a> Column<'a> {
     /// irregular offsets use the ordinary selected cell reader.
     pub fn items(self) -> Option<(&'a [usize], &'a Column<'a>)> {
         let Self::List(o, c) = self else { return None };
-        contiguous(o, c.len()).then_some((o, c))
+        Self::contiguous(o, c.len()).then_some((o, c))
     }
     pub fn groups(self) -> Option<(&'a [usize], &'a Rc<Output<'a>>)> {
         let Self::Groups(o, c) = self else {
             return None;
         };
-        contiguous(o, c.len()).then_some((o, c))
+        Self::contiguous(o, c.len()).then_some((o, c))
     }
     pub fn primitive(self) -> bool {
         matches!(

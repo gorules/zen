@@ -68,7 +68,7 @@ impl<'a, T: Into<Json<'a>>> From<Vec<T>> for Json<'a> {
     fn from(items: Vec<T>) -> Self {
         let items: Vec<Self> = items.into_iter().map(Into::into).collect();
         Self {
-            size: list_size(items.iter().map(|v| v.size)),
+            size: Self::list_size(items.iter().map(|v| v.size)),
             kind: Kind::Array(items),
         }
     }
@@ -76,25 +76,33 @@ impl<'a, T: Into<Json<'a>>> From<Vec<T>> for Json<'a> {
 impl<'a> From<Fields<'a>> for Json<'a> {
     fn from(Fields(fields): Fields<'a>) -> Self {
         Self {
-            size: list_size(fields.iter().map(|(k, v)| text_size(k) + 1 + v.size)),
+            size: Self::list_size(fields.iter().map(|(k, v)| Self::text_size(k) + 1 + v.size)),
             kind: Kind::Object(fields),
         }
     }
 }
 
-fn list_size(items: impl Iterator<Item = usize>) -> usize {
-    items.map(|n| n + 1).sum::<usize>().max(1) + 1
-}
-fn text_size(text: &str) -> usize {
-    let escapes = text.bytes().map(|b| match b {
-        b'"' | b'\\' | 0x08 | 0x09 | 0x0a | 0x0c | 0x0d => 1,
-        0..=0x1f => 5,
-        _ => 0,
-    });
-    2 + text.len() + escapes.sum::<usize>()
-}
-
 impl<'a> Json<'a> {
+    fn list_size(items: impl Iterator<Item = usize>) -> usize {
+        items.map(|n| n + 1).sum::<usize>().max(1) + 1
+    }
+    fn text_size(text: &str) -> usize {
+        let escapes = text.bytes().map(|b| match b {
+            b'"' | b'\\' | 0x08 | 0x09 | 0x0a | 0x0c | 0x0d => 1,
+            0..=0x1f => 5,
+            _ => 0,
+        });
+        2 + text.len() + escapes.sum::<usize>()
+    }
+    fn offset(start: i64, step: i64, i: usize) -> Option<i64> {
+        i64::try_from(i128::from(start) + i as i128 * i128::from(step)).ok()
+    }
+    pub fn escape(key: &str) -> String {
+        key.replace('~', "~0").replace('/', "~1")
+    }
+    pub fn path(name: &str) -> String {
+        format!("/{}", Self::escape(name).replace('.', "/"))
+    }
     pub fn null() -> Self {
         Self::raw("null")
     }
@@ -112,7 +120,7 @@ impl<'a> Json<'a> {
     }
     fn text(text: Text<'a>) -> Self {
         Self {
-            size: text_size(&text),
+            size: Self::text_size(&text),
             kind: Kind::Text(text),
         }
     }
@@ -196,7 +204,7 @@ impl<'a> Json<'a> {
         }
         let mut set = Fields::default();
         let mut deleted = Vec::new();
-        diff("", input, output, &mut set, &mut deleted);
+        set.diff("", input, output, &mut deleted);
         let mut delta = Fields::default();
         if !set.is_empty() {
             delta.set("$set", set)
@@ -246,7 +254,9 @@ impl<'a> Json<'a> {
                         key == k
                             && match step {
                                 None => v == start,
-                                Some((start, step)) => v.integer() == offset(*start, *step, i),
+                                Some((start, step)) => {
+                                    v.integer() == Self::offset(*start, *step, i)
+                                }
                             }
                     })
         };
@@ -276,7 +286,7 @@ impl<'a> Json<'a> {
                 .iter()
                 .enumerate()
                 .take_while(|(i, v)| {
-                    v.integer().is_some() && v.integer() == offset(start, step, *i)
+                    v.integer().is_some() && v.integer() == Self::offset(start, step, *i)
                 })
                 .count();
             if len > 2 {
@@ -317,12 +327,12 @@ impl<'a> Json<'a> {
                 break;
             }
         }
-        let mut size = list_size(values.iter().map(|v| v.size));
+        let mut size = Self::list_size(values.iter().map(|v| v.size));
         let mut best = 0;
         if runs.len() < values.len() {
             let bytes = 10
-                + list_size(runs.iter().map(|(at, tail)| {
-                    list_size(std::iter::once(&values[*at]).chain(tail).map(|v| v.size))
+                + Self::list_size(runs.iter().map(|(at, tail)| {
+                    Self::list_size(std::iter::once(&values[*at]).chain(tail).map(|v| v.size))
                 }));
             if bytes + 4 < size {
                 (size, best) = (bytes, 1)
@@ -334,8 +344,8 @@ impl<'a> Json<'a> {
         {
             let digits = |i: &usize| i.checked_ilog10().unwrap_or(0) as usize + 1;
             let bytes = 16
-                + list_size(unique.iter().map(|&i| values[i].size))
-                + list_size(picks.iter().map(digits));
+                + Self::list_size(unique.iter().map(|&i| values[i].size))
+                + Self::list_size(picks.iter().map(digits));
             if bytes + 4 < size {
                 best = 2
             }
@@ -360,10 +370,6 @@ impl<'a> Json<'a> {
             _ => values.into(),
         }
     }
-}
-
-fn offset(start: i64, step: i64, i: usize) -> Option<i64> {
-    i64::try_from(i128::from(start) + i as i128 * i128::from(step)).ok()
 }
 
 #[derive(Debug, Clone, Default)]
@@ -399,52 +405,38 @@ impl<'a> Fields<'a> {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
-    fn find(&self, key: &str) -> Result<usize, usize> {
-        self.0.binary_search_by(|(k, _)| k.as_str().cmp(key))
-    }
-}
-
-pub(super) fn escape(key: &str) -> String {
-    key.replace('~', "~0").replace('/', "~1")
-}
-pub(super) fn path(name: &str) -> String {
-    format!("/{}", escape(name).replace('.', "/"))
-}
-
-fn diff<'a>(
-    path: &str,
-    from: &Variable,
-    to: &Variable,
-    set: &mut Fields<'a>,
-    deleted: &mut Vec<String>,
-) {
-    if from == to {
-        return;
-    }
-    let next = |k: &str| format!("{path}/{}", escape(k));
-    match (from, to) {
-        (Variable::Object(a), Variable::Object(b)) => {
-            let (a, b) = (a.borrow(), b.borrow());
-            let mut gone: Vec<_> = a.keys().filter(|k| !b.contains_key(k)).collect();
-            gone.sort_unstable_by_key(|k| k.as_str());
-            deleted.extend(gone.into_iter().map(|k| next(k)));
-            let mut fields: Vec<_> = b.iter().collect();
-            fields.sort_unstable_by_key(|(k, _)| k.as_str());
-            for (k, v) in fields {
-                match a.get(k) {
-                    Some(old) => diff(&next(k), old, v, set, deleted),
-                    None if v.as_object().is_some_and(|o| o.borrow().len() == 1) => {
-                        diff(&next(k), &Variable::empty_object(), v, set, deleted)
+    fn diff(&mut self, path: &str, from: &Variable, to: &Variable, deleted: &mut Vec<String>) {
+        if from == to {
+            return;
+        }
+        let next = |k: &str| format!("{path}/{}", Json::escape(k));
+        match (from, to) {
+            (Variable::Object(a), Variable::Object(b)) => {
+                let (a, b) = (a.borrow(), b.borrow());
+                let mut gone: Vec<_> = a.keys().filter(|k| !b.contains_key(k)).collect();
+                gone.sort_unstable_by_key(|k| k.as_str());
+                deleted.extend(gone.into_iter().map(|k| next(k)));
+                let mut fields: Vec<_> = b.iter().collect();
+                fields.sort_unstable_by_key(|(k, _)| k.as_str());
+                for (k, v) in fields {
+                    match a.get(k) {
+                        Some(old) => self.diff(&next(k), old, v, deleted),
+                        None if v.as_object().is_some_and(|o| o.borrow().len() == 1) => {
+                            self.diff(&next(k), &Variable::empty_object(), v, deleted)
+                        }
+                        None => self.insert(next(k).into(), Json::encoded(v)),
                     }
-                    None => set.insert(next(k).into(), Json::encoded(v)),
                 }
             }
-        }
-        (Variable::Array(a), Variable::Array(b)) if a.borrow().len() == b.borrow().len() => {
-            for (i, (a, b)) in a.borrow().iter().zip(b.borrow().iter()).enumerate() {
-                diff(&format!("{path}/{i}"), a, b, set, deleted)
+            (Variable::Array(a), Variable::Array(b)) if a.borrow().len() == b.borrow().len() => {
+                for (i, (a, b)) in a.borrow().iter().zip(b.borrow().iter()).enumerate() {
+                    self.diff(&format!("{path}/{i}"), a, b, deleted)
+                }
             }
+            _ => self.insert(path.to_owned().into(), Json::encoded(to)),
         }
-        _ => set.insert(path.to_owned().into(), Json::encoded(to)),
+    }
+    fn find(&self, key: &str) -> Result<usize, usize> {
+        self.0.binary_search_by(|(k, _)| k.as_str().cmp(key))
     }
 }

@@ -29,7 +29,7 @@ impl Cache {
         let entries = || self.0.lock().unwrap_or_else(|e| e.into_inner());
         let found = entries()
             .get(key)
-            .filter(|(source, _)| same(source, content))
+            .filter(|(source, _)| Self::same(source, content))
             .map(|(_, program)| program.clone());
         if let Some(program) = found {
             if program.links.current(loader).await {
@@ -44,13 +44,12 @@ impl Cache {
         entries.insert(key.into(), (content.clone(), program.clone()));
         Ok(program)
     }
-}
-
-fn same(a: &DecisionContent, b: &DecisionContent) -> bool {
-    match (a, b) {
-        (DecisionContent::Graph(a), DecisionContent::Graph(b)) => Arc::ptr_eq(a, b),
-        (DecisionContent::Policy(a), DecisionContent::Policy(b)) => Arc::ptr_eq(&a.0, &b.0),
-        _ => false,
+    fn same(a: &DecisionContent, b: &DecisionContent) -> bool {
+        match (a, b) {
+            (DecisionContent::Graph(a), DecisionContent::Graph(b)) => Arc::ptr_eq(a, b),
+            (DecisionContent::Policy(a), DecisionContent::Policy(b)) => Arc::ptr_eq(&a.0, &b.0),
+            _ => false,
+        }
     }
 }
 
@@ -80,7 +79,7 @@ impl Links {
                 loader.load(&link.key).await.ok()
             };
             if !match (&link.found, &found) {
-                (Some(a), Some(b)) => same(a, b),
+                (Some(a), Some(b)) => Cache::same(a, b),
                 (a, b) => a.is_none() && b.is_none(),
             } {
                 return false;

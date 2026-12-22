@@ -389,21 +389,37 @@ impl Compiler {
     }
     fn member_inputs(&self, m: &Member, op: &Op) -> Option<Vec<Slot>> {
         let mut parents = Vec::new();
-        let valid=op.operands(|e|{
-            let (Ok(map),Ok(code))=(&e.linked,&self.code[e.id.0]) else{return false};
-            if code.ordered_with_frozen_time() || code.local_stores(){return false}
-            code.reads().all(|d|{
-                let lane::Access::Read(local)=d.access else{return false};
-                let s=map[local];
-                if s==Slot::ROOT || s==m.entity || self.overlaps(s,m.source){return false}
-                let mut root=s;
-                while !matches!(self.slots[root].step,Step::Scope){
-                    if self.slots[root].parent==m.entity{
-                        return !matches!((&m.owner,&self.slots[root].step),(Some((name,_)),Step::Field(key)) if name.as_ref()==key.as_str())
-                    }
-                    root=self.slots[root].parent
+        let valid = op.operands(|e| {
+            let (Ok(map), Ok(code)) = (&e.linked, &self.code[e.id.0]) else {
+                return false;
+            };
+            if code.ordered_with_frozen_time() || code.local_stores() {
+                return false;
+            }
+            code.reads().all(|d| {
+                let lane::Access::Read(local) = d.access else {
+                    return false;
+                };
+                let s = map[local];
+                if s == Slot::ROOT || s == m.entity || self.overlaps(s, m.source) {
+                    return false;
                 }
-                if root==Slot::ROOT && !parents.contains(&s){parents.push(s)}
+                let mut root = s;
+                while !matches!(self.slots[root].step, Step::Scope) {
+                    if self.slots[root].parent == m.entity {
+                        let Step::Field(key) = &self.slots[root].step else {
+                            return true;
+                        };
+                        return m
+                            .owner
+                            .as_ref()
+                            .is_none_or(|(name, _)| name.as_ref() != key.as_str());
+                    }
+                    root = self.slots[root].parent
+                }
+                if root == Slot::ROOT && !parents.contains(&s) {
+                    parents.push(s)
+                }
                 true
             })
         });

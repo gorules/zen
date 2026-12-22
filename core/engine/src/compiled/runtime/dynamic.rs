@@ -30,10 +30,14 @@ impl Resolved {
         let Body::Graph(g) = &plan.body else {
             unreachable!()
         };
-        let pure = g
-            .nodes
-            .iter()
-            .all(|n| !n.ordered_items && matches!(n.op, Op::Bind | Op::Assign(_) | Op::Switch(_)));
+        let direct = |op: &Op| {
+            matches!(
+                op,
+                Op::Input(None) | Op::Output(None) | Op::Assign(_) | Op::Switch(_)
+            )
+        };
+        let mut nodes = g.nodes.iter();
+        let pure = nodes.all(|n| !n.ordered_items && direct(&n.op));
         // An item failure prevents loading later items of that parent.
         // Only simple direct reads on a record can continue without a barrier.
         let projections = pure
@@ -42,7 +46,7 @@ impl Resolved {
                 n.each.is_none()
                     && n.select.is_none()
                     && match &n.op {
-                        Op::Bind => true,
+                        Op::Input(None) | Op::Output(None) => true,
                         Op::Assign(list) => list.iter().all(|a| {
                             !a.source.uses_dollar
                                 && plan.code[a.source.id.0].as_ref().is_ok_and(|code| {
@@ -142,7 +146,10 @@ impl Frame<'_> {
             if !child.pure
                 || (r + 1 < end
                     && !(child.projections
-                        && self.data.at(node.each.unwrap_or(node.arg), r).is_record()))
+                        && self
+                            .data
+                            .at(node.each.map_or(node.arg, |e| e.item), r)
+                            .is_record()))
             {
                 self.invoke(node, child, &pending, depth, obs.as_deref_mut(), cx)
                     .await;
@@ -178,7 +185,7 @@ impl Frame<'_> {
         let mut f = Frame::new(&plan.slots);
         f.reset(rows.len(), cx.options.trace, false);
         f.instrument(cx);
-        let from = node.each.unwrap_or(node.arg);
+        let from = node.each.map_or(node.arg, |e| e.item);
         // Resolved plans borrow the caller's live view until this invocation
         // returns. Resolve mutable aliases before crossing a host boundary.
         if child.pure && !cx.mutable {

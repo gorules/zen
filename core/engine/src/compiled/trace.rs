@@ -1,4 +1,4 @@
-use super::wire::{self, Fields, Json};
+use super::wire::{Fields, Json};
 use super::*;
 use crate::model::{
     DecisionNode, DecisionNodeKind as Kind, DecisionTableContent, DecisionTableHitPolicy,
@@ -69,6 +69,9 @@ impl std::ops::Deref for Model {
     }
 }
 impl Model {
+    fn computed(field: &str) -> bool {
+        field.starts_with('$') || field.contains('(')
+    }
     fn labels(&self) -> &Labels {
         self.labels.get_or_init(|| {
             let fragment = |v: &str| Json::from(v).fragment();
@@ -77,7 +80,7 @@ impl Model {
             if let Kind::DecisionTableNode { content } = &self.kind {
                 rules = content.rules.len();
                 for input in content.inputs.iter() {
-                    if let Some(field) = input.field.as_deref().filter(|f| !computed(f)) {
+                    if let Some(field) = input.field.as_deref().filter(|f| !Self::computed(f)) {
                         inputs.set(&input.id, field)
                     }
                 }
@@ -101,7 +104,7 @@ impl Model {
             let mut cells = Fields::default();
             for f in table.inputs.iter() {
                 if let (Some(field), Some(value)) = (&f.field, source.get(&f.id)) {
-                    if computed(field) {
+                    if Self::computed(field) {
                         cells.insert(format!("{field}[{}]", f.id).into(), value.as_ref())
                     } else {
                         cells.set(&f.id, value.as_ref())
@@ -127,7 +130,7 @@ impl Model {
             let read = |f: &crate::model::DecisionTableInputField| {
                 f.field.as_ref() == Some(field) && source.contains_key(&f.id)
             };
-            if computed(field) && !refs.contains(field) && table.inputs.iter().any(read) {
+            if Self::computed(field) && !refs.contains(field) && table.inputs.iter().any(read) {
                 refs.set(field, Json::value(value))
             }
         }
@@ -137,10 +140,6 @@ impl Model {
         wire.into()
     }
 }
-fn computed(field: &str) -> bool {
-    field.starts_with('$') || field.contains('(')
-}
-
 #[derive(Default)]
 struct Previous<'t> {
     nodes: Vec<&'t NodeEvent>,
@@ -170,7 +169,7 @@ impl Previous<'_> {
         }
         self.scanned = self.nodes.len();
         let (i, key, _) = self.published.iter().find(|(_, _, v)| v == value)?;
-        let key = wire::escape(key);
+        let key = Json::escape(key);
         let path = match i {
             0 => format!("request/{key}"),
             _ => format!("nodes/{}/output/{key}", self.nodes[*i].model.id),
@@ -550,18 +549,18 @@ impl NodeEvent {
         let field = attrs.input_field.as_ref()?;
         let items = &self.detail.items;
         if !matches!(attrs.execution_mode, TransformExecutionMode::Loop) {
-            return Some(("scope", wire::path(field)));
+            return Some(("scope", Json::path(field)));
         }
         if self.error.is_some() && !items.is_empty()
             || matches!(self.model.kind, Kind::DecisionTableNode { .. }) && items.len() == 1
         {
             let item = items.len() - 1;
-            return Some(("scope", format!("{}/{item}", wire::path(field))));
+            return Some(("scope", format!("{}/{item}", Json::path(field))));
         }
         self.input
             .dot(field)
             .is_some()
-            .then(|| ("items", wire::path(field)))
+            .then(|| ("items", Json::path(field)))
     }
     fn wire<'t>(
         &'t self,
@@ -589,7 +588,13 @@ impl NodeEvent {
         let kind = &self.model.kind;
         // Expression results have their own wire representation. Avoid
         // building (and immediately discarding) an entire record diff.
-        let results = matches!(kind,Kind::ExpressionNode{content} if content.transform_attributes.execution_mode!=TransformExecutionMode::Loop || !detail.items.is_empty());
+        let results = match kind {
+            Kind::ExpressionNode { content } => {
+                let mode = &content.transform_attributes.execution_mode;
+                *mode != TransformExecutionMode::Loop || !detail.items.is_empty()
+            }
+            _ => false,
+        };
         if self.error.is_none()
             && !results
             && !matches!(kind, Kind::OutputNode { .. })
@@ -648,7 +653,7 @@ impl NodeEvent {
                 }
                 v.set("type", "expression");
                 if let Some(path) = &attrs.output_path {
-                    v.set("resultsAt", wire::path(path))
+                    v.set("resultsAt", Json::path(path))
                 }
                 if each {
                     let mut objects = Vec::new();
@@ -863,7 +868,7 @@ impl Execution {
     }
     pub(super) fn members(m: &Member, single: bool, mut records: Vec<Self>) -> Self {
         let mut first = records.remove(0);
-        let mut path = wire::path(&m.path);
+        let mut path = Json::path(&m.path);
         if !single && records.is_empty() {
             path.push_str("/0")
         }
@@ -894,7 +899,7 @@ impl Execution {
             (column, present)
         };
         let paths = |names: &mut dyn Iterator<Item = &Name>| {
-            names.map(|k| wire::path(k)).collect::<Vec<_>>()
+            names.map(|k| Json::path(k)).collect::<Vec<_>>()
         };
         let conditions = |e: &Self| e.detail.conditions.clone().into();
         match self.kind {
@@ -969,7 +974,7 @@ impl Execution {
         if let [(key, _)] = writes.as_slice() {
             let values = column(&|e| Json::value(&e.detail.writes[0].1).literal()).0;
             let mut write = Fields::default();
-            write.insert(wire::path(key).into(), values);
+            write.insert(Json::path(key).into(), values);
             v.set("writes", write)
         } else if !writes.is_empty() {
             let writes = writes.iter().map(|(key, _)| {
@@ -978,7 +983,7 @@ impl Execution {
                     write.map_or_else(Json::null, |(_, v)| Json::value(v).literal())
                 });
                 Fields::default()
-                    .with("path", wire::path(key))
+                    .with("path", Json::path(key))
                     .with(if many { "values" } else { "value" }, values.0)
             });
             v.set("writes", writes.collect::<Vec<_>>())

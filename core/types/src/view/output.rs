@@ -839,7 +839,7 @@ impl<'a> Storage<'a> {
         item: Slot,
     ) {
         assert!(std::ptr::eq(self.layout, child.layout));
-        assert!(offsets.len() == self.rows + 1 && super::contiguous(&offsets, child.len()));
+        assert!(offsets.len() == self.rows + 1 && Column::contiguous(&offsets, child.len()));
         let id = self.domain(self.layout);
         let domain = &mut self.domains[id];
         domain.offsets = offsets;

@@ -120,9 +120,9 @@ impl<'a> Frame<'a> {
                             && (node.edges.is_empty()
                                 || node.edges.iter().any(|e| routes[e.from.0].passes(e, r)))
                     }));
-                    if node.edges.len() > 1 && !selected.is_empty() {
+                    if let Some(join) = node.join.as_ref().filter(|_| !selected.is_empty()) {
                         let whole = !cx.mutable && !serial && all_rows.len() == n;
-                        self.join(g, node, &routes, &selected, whole, cx)
+                        self.join(join, g, node, &routes, &selected, whole, cx)
                     }
                     &selected
                 };
@@ -154,17 +154,17 @@ impl<'a> Frame<'a> {
                             .collect::<Vec<_>>();
                         &remaining
                     };
-                    if let Some(item) = node.each {
-                        self.each(node, item, active, depth, events.as_deref_mut(), cx)
+                    if let Some(each) = node.each {
+                        self.each(node, each, active, depth, events.as_deref_mut(), cx)
                             .await;
                     } else if !active.is_empty() {
                         choices = self
                             .execute(node, active, depth, events.as_deref_mut(), cx)
                             .await;
-                        if node.output != node.value &&
-                            // An ordered child invocation can normalize its result
-                            // before the next invocation writes to the same slot.
-                            ((all_rows.len()!=n || serial) && active.len()!=n || !self.forward(node,active,cx))
+                        // An ordered child invocation can normalize its result
+                        // before the next invocation writes to the same slot.
+                        let partial = (all_rows.len() != n || serial) && active.len() != n;
+                        if node.output != node.value && (partial || !self.forward(node, active, cx))
                         {
                             cx.observe(|d| d.records += active.len());
                             self.write(node.output, active, |data, r| {
@@ -193,7 +193,7 @@ impl<'a> Frame<'a> {
                         let perf = start.elapsed().as_nanos() as u64;
                         self.record(g, node, &routes, live, events, perf, cx)
                     }
-                    if !g.straight && matches!(node.model.kind, Kind::OutputNode { .. }) {
+                    if !g.straight && matches!(node.op, Op::Output(_)) {
                         for &r in live {
                             stopped[r] = true
                         }
@@ -237,6 +237,7 @@ impl<'a> Frame<'a> {
     }
     fn join(
         &mut self,
+        join: &Join,
         g: &Graph,
         node: &Node,
         routes: &[Route],
@@ -249,7 +250,7 @@ impl<'a> Frame<'a> {
             let e = &node.edges[edge];
             routes[e.from.0].passes(e, r)
         };
-        let shared = node.join_base.filter(|_| whole);
+        let shared = join.base.filter(|_| whole);
         if let Some(base) = shared {
             self.data.forward(node.input, base);
             self.changed(node.input)
@@ -265,7 +266,7 @@ impl<'a> Frame<'a> {
                     return false;
                 }
                 if !self.data.flat_row(base, r, None)
-                    || node.join.iter().any(|f| {
+                    || join.fields.iter().any(|f| {
                         f.prior
                             .is_some_and(|s| !matches!(self.data.at(s, r), Cell::Missing))
                     })
@@ -273,7 +274,7 @@ impl<'a> Frame<'a> {
                     return true;
                 }
             }
-            node.join.iter().any(|f| {
+            join.fields.iter().any(|f| {
                 f.sources.len() > 1
                     && f.sources
                         .iter()
@@ -285,9 +286,9 @@ impl<'a> Frame<'a> {
         };
         let mut normal = std::borrow::Cow::Borrowed(selected);
         let mut fallback = std::borrow::Cow::Borrowed(selected);
-        if node.join_base.is_some() && shared.is_none() {
+        if join.base.is_some() && shared.is_none() {
             normal = std::borrow::Cow::Borrowed(&[]);
-        } else if !node.join.is_empty() {
+        } else if !join.fields.is_empty() {
             let exceptions: Vec<_> = selected.iter().copied().filter(|&r| conflict(r)).collect();
             if !exceptions.is_empty() {
                 normal.to_mut().retain(|&r| !conflict(r))
@@ -312,7 +313,7 @@ impl<'a> Frame<'a> {
             })
         }
         if !normal.is_empty() {
-            for f in &node.join {
+            for f in &join.fields {
                 if let [(edge, source)] = f.sources.as_slice() {
                     if !cx.mutable
                         && normal.len() == n
@@ -346,11 +347,12 @@ impl<'a> Frame<'a> {
     }
     fn receive(&mut self, node: &Node, live: &[usize], cx: &Context) {
         if let Some(slot) = node.incoming {
+            // A direct table with no matched rule can have
+            // linked fields but no record on that row.
+            let record = |r: &usize| self.data.observe(slot, *r).is_record();
             if !cx.mutable
                 && live.len() == self.data.len()
-                // A direct table with no matched rule can have
-                // linked fields but no record on that row.
-                && (self.data.list(slot).is_some() || live.iter().all(|&r| self.data.observe(slot, r).is_record()))
+                && (self.data.list(slot).is_some() || live.iter().all(record))
             {
                 self.data.forward(node.input, slot);
                 self.changed(node.input)
@@ -400,11 +402,14 @@ impl<'a> Frame<'a> {
         perf: u64,
         cx: &Context,
     ) {
+        let stepped = |a: &Assignment| {
+            let code = cx.code[a.source.id.0].as_ref();
+            code.is_ok_and(lane::Program::has_steps)
+        };
+        let assignments = node.op.assignments();
+        let detailed = assignments.is_some_and(|list| list.iter().any(stepped));
         for &r in live {
-            if matches!(&node.op,Op::Assign(list) if list.iter().any(|a|cx.code[a.source.id.0].as_ref().is_ok_and(lane::Program::has_steps)))
-            {
-                events[r].detailed = true;
-            }
+            events[r].detailed |= detailed;
             let event = NodeEvent {
                 model: node.model.clone(),
                 incoming: node
@@ -453,29 +458,25 @@ impl<'a> Frame<'a> {
         }
     }
     fn forward(&mut self, node: &Node, rows: &[usize], cx: &mut Context) -> bool {
-        if cx.mutable || rows.len() != self.data.len() && node.patches.is_empty() {
-            return false;
-        }
-        if let Some(target) = node.wrap {
-            self.data.forward(target, node.value);
-            self.changed(target);
-        } else if !node.patches.is_empty() {
-            let input = node.each.unwrap_or(node.input);
-            if !self.data.record_scope(input)
-                && !rows
-                    .iter()
-                    .all(|&r| self.data.observe(input, r).is_record())
-            {
-                return false;
+        match &node.publish {
+            Publish::Wrap(target) if !cx.mutable && rows.len() == self.data.len() => {
+                self.data.forward(*target, node.value);
+                self.changed(*target)
             }
-            self.data.forward(node.output, input);
-            self.changed(node.output);
-            for &(target, prior, value) in &node.patches {
-                self.changed(target);
-                self.data.merge_field(target, prior, value, rows)
+            Publish::Fields(patches) if !cx.mutable => {
+                let input = node.each.map_or(node.input, |e| e.item);
+                let record = |r: &usize| self.data.observe(input, *r).is_record();
+                if !self.data.record_scope(input) && !rows.iter().all(record) {
+                    return false;
+                }
+                self.data.forward(node.output, input);
+                self.changed(node.output);
+                for p in patches {
+                    self.changed(p.target);
+                    self.data.merge_field(p.target, p.prior, p.value, rows)
+                }
             }
-        } else {
-            return false;
+            _ => return false,
         }
         true
     }
@@ -489,32 +490,28 @@ impl<'a> Frame<'a> {
     ) -> Vec<matching::Pick> {
         let site = Site::Node(node);
         match &node.op {
-            Op::Bind => {
-                if depth > 0
-                    && matches!(node.model.kind, Kind::InputNode { .. })
-                    && !self.data.record_scope(node.value)
-                {
-                    let mut changes = Vec::new();
-                    let mut out = self.data.buffer();
-                    let values = out.values();
-                    for &r in rows {
-                        let cell = self.data.at(node.value, r);
-                        if let Cell::Owned(v) = cell {
-                            if let Some(value) =
-                                crate::nodes::input::dates::DeclaredDates::prepare(&v, None)
-                            {
-                                changes.push(r);
-                                values.push(value.into())
-                            }
-                        }
-                    }
-                    if changes.is_empty() {
-                        self.data.recycle(out)
-                    } else {
-                        self.scatter(node.value, &changes, out)
+            Op::Input(None) if depth > 0 && !self.data.record_scope(node.value) => {
+                let mut changes = Vec::new();
+                let mut out = self.data.buffer();
+                let values = out.values();
+                for &r in rows {
+                    let Cell::Owned(v) = self.data.at(node.value, r) else {
+                        continue;
+                    };
+                    if let Some(value) =
+                        crate::nodes::input::dates::DeclaredDates::prepare(&v, None)
+                    {
+                        changes.push(r);
+                        values.push(value.into())
                     }
                 }
+                if changes.is_empty() {
+                    self.data.recycle(out)
+                } else {
+                    self.scatter(node.value, &changes, out)
+                }
             }
+            Op::Input(None) | Op::Output(None) => {}
             Op::Assign(list) => {
                 if list.is_empty() {
                     self.write(node.value, rows, |_, _| Cell::EmptyRecord)
@@ -576,7 +573,7 @@ impl<'a> Frame<'a> {
                     self.fail(r, node.error(message.clone()))
                 }
             }
-            Op::Schema(_) | Op::Function(_) | Op::Custom => {
+            Op::Input(_) | Op::Output(_) | Op::Function(_) | Op::Custom => {
                 self.host(node, rows, depth, obs, cx).await
             }
             Op::Assert(..) => unreachable!(),
@@ -602,17 +599,19 @@ impl<'a> Frame<'a> {
                     })
             })
         };
+        let bound = |n: &Node| matches!(n.op, Op::Input(None) | Op::Output(None));
         match &node.op {
-            Op::Call(Child::Linked(g)) if g.straight => g.nodes.iter().all(|n| {
-                n.each.is_none() && n.select.is_none() && (matches!(n.op, Op::Bind) || check(n))
-            }),
+            Op::Call(Child::Linked(g)) if g.straight => g
+                .nodes
+                .iter()
+                .all(|n| n.each.is_none() && n.select.is_none() && (bound(n) || check(n))),
             _ => check(node),
         }
     }
     async fn each(
         &mut self,
         node: &Node,
-        item: Slot,
+        Each { item, list }: Each,
         rows: &[usize],
         depth: u8,
         mut events: Option<&mut [Observation]>,
@@ -717,40 +716,35 @@ impl<'a> Frame<'a> {
                 }
             }
         }
+        for (&r, range) in rows.iter().zip(offsets.windows(2)) {
+            for i in range[0]..range[1] {
+                if let (Some(events), Some(details)) =
+                    (events.as_deref_mut(), details.as_deref_mut())
+                {
+                    events[r].items.push(std::mem::take(&mut details[i]))
+                }
+                if let Some(error) = frame.errors[i].take() {
+                    self.fail(r, *error);
+                    break;
+                }
+            }
+        }
+        let attrs = &node.attrs;
         let result = node.item_result();
-        if let Some(target) = node.list.filter(|&target| {
-            (rows.len() == self.data.len()
-                || !node.attrs.pass_through
-                    && self.data.vacant(target)
-                    && rows.windows(2).all(|r| r[0] < r[1]))
-                && (!node.attrs.pass_through
-                    || !cx.mutable
-                        && rows
-                            .iter()
-                            .all(|&r| self.data.observe(node.input, r).is_record())
-                        && (if node.patches.is_empty() {
-                            (0..len).all(|i| frame.data.flat_row(node.value, i, Some(item)))
-                        } else {
-                            frame.forward(node, &domain, cx)
-                        }))
-        }) {
-            if node.attrs.pass_through && target != node.output {
+        let record = |r: &usize| self.data.observe(node.input, *r).is_record();
+        let list = list.filter(|&target| {
+            let ordered = || rows.windows(2).all(|r| r[0] < r[1]);
+            if !attrs.pass_through {
+                return full || self.data.vacant(target) && ordered();
+            }
+            let flat = |i| frame.data.flat_row(node.value, i, Some(item));
+            full && !cx.mutable && rows.iter().all(record) && (node.patched() || (0..len).all(flat))
+        });
+        let list = list.filter(|_| !node.patched() || frame.forward(node, &domain, cx));
+        if let Some(target) = list {
+            if attrs.pass_through && target != node.output {
                 self.data.forward(node.output, node.input);
                 self.changed(node.output);
-            }
-            if frame.failed > 0 || events.is_some() {
-                for (k, &r) in rows.iter().enumerate() {
-                    for i in offsets[k]..offsets[k + 1] {
-                        if let (Some(e), Some(d)) = (events.as_deref_mut(), details.as_deref_mut())
-                        {
-                            e[r].items.push(std::mem::take(&mut d[i]))
-                        }
-                        if let Some(error) = frame.errors[i].take() {
-                            self.fail(r, *error);
-                            break;
-                        }
-                    }
-                }
             }
             if chained {
                 self.data.exchange_list(node.arg, &mut frame.data);
@@ -760,40 +754,31 @@ impl<'a> Frame<'a> {
                     .publish_items(target, rows, offsets, &mut frame.data, result)
             }
             self.changed(target);
-            frame.indices = domain;
-            self.children.push(frame);
-            return;
-        }
-        cx.observe(|d| d.records += len);
-        let mut output = self.data.buffer();
-        let dst = output.values();
-        for (k, &r) in rows.iter().enumerate() {
-            let mut list = Vec::with_capacity(offsets[k + 1] - offsets[k]);
-            for i in offsets[k]..offsets[k + 1] {
-                if let (Some(events), Some(details)) =
-                    (events.as_deref_mut(), details.as_deref_mut())
-                {
-                    events[r].items.push(std::mem::take(&mut details[i]));
+        } else {
+            cx.observe(|d| d.records += len);
+            let mut output = self.data.buffer();
+            let dst = output.values();
+            for (&r, range) in rows.iter().zip(offsets.windows(2)) {
+                if !self.live(r) {
+                    dst.push(Cell::Missing);
+                    continue;
                 }
-                if let Some(error) = frame.errors[i].take() {
-                    self.fail(r, *error);
-                    break;
-                }
-                let mut v = frame.data.at(node.value, i).materialize();
-                if node.attrs.pass_through {
-                    v = frame.data.at(item, i).materialize().merge_clone(&v)
-                }
-                list.push(v)
+                let values = (range[0]..range[1]).map(|i| {
+                    let v = frame.data.at(node.value, i).materialize();
+                    if attrs.pass_through {
+                        frame.data.at(item, i).materialize().merge_clone(&v)
+                    } else {
+                        v
+                    }
+                });
+                let list = Variable::from_array(values.collect());
+                dst.push(node.transform(&self.data, r, list).into())
             }
-            dst.push(
-                node.transform(&self.data, r, Variable::from_array(list))
-                    .into(),
-            )
+            if chained {
+                self.data.exchange_list(node.arg, &mut frame.data)
+            }
+            self.scatter(node.output, rows, output);
         }
-        if chained {
-            self.data.exchange_list(node.arg, &mut frame.data)
-        }
-        self.scatter(node.output, rows, output);
         frame.indices = domain;
         self.children.push(frame)
     }

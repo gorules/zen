@@ -449,7 +449,7 @@ impl Compiler {
                 let (Ok(map), Ok(code)) = (&e.linked, &self.code[e.id.0]) else {
                     return false;
                 };
-                code.facts.reduction
+                code.facts.reduction || code.facts.fresh && !code.local_stores()
                 || code.reads().all(
                     |d| matches!(d.access,lane::Access::Read(s) if !self.overlaps(map[s],source)),
                 )

@@ -425,16 +425,6 @@ impl<'a> View<'a> {
             ..self
         }
     }
-    /// Select positions in this view, including an earlier selection.
-    pub fn select_relative<'b>(self, positions: &[usize], scratch: &'b mut Vec<usize>) -> View<'b>
-    where
-        'a: 'b,
-    {
-        View {
-            column: self.column,
-            selection: self.selection.compose(positions, scratch),
-        }
-    }
     pub fn selection(self) -> Selection<'a> {
         self.selection
     }

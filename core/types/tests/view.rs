@@ -57,8 +57,8 @@ fn exceptions_are_logical_cells_and_reset_on_reuse() {
     assert_eq!(selected.at(2).text(), Some("other"));
     assert_eq!(selected.at(3).number(), Some(4.into()));
     assert!(matches!(selected.at(4), ValueRef::Missing));
-    out.mask(|i| i != 3);
-    assert!(matches!(out.cells()[3], ValueRef::Missing));
+    out.replace(3, ValueRef::Missing);
+    assert!(matches!(out.at(3), ValueRef::Missing));
     out.collect_integers(2, |i| Ok(i as i64));
     assert!(matches!(out.column(), Column::I64([0, 1])));
     assert!(matches!(out.at(3), ValueRef::Missing));

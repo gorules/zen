@@ -56,9 +56,8 @@ fn composed_selection_and_dictionary_predicates() {
     let dict = Column::Utf8(&[0, 2, 4, 5], b"okno\xff");
     let c = Columns::new(6).with("state", Column::Dictionary(&[1, 1, 0, 2, 99, 0], &dict));
     let mut scratch = Vec::new();
-    let view = View::from(&c)
-        .select(&[5, 3, 4, 1, 2])
-        .select_relative(&[4, 0, 2, 3, 1, 4], &mut scratch);
+    Selection::Indices(&[5, 3, 4, 1, 2]).compose(&[4, 0, 2, 3, 1, 4], &mut scratch);
+    let view = View::from(&c).select(&scratch);
     let mut vm = Runner::new();
     vm.enable_diagnostics(true);
     let mut out = Output::new();
@@ -138,7 +137,7 @@ fn unary_context_faults_precede_predicate_faults() {
     let mut vm = Runner::new();
     vm.enable_diagnostics(true);
     let mut out = Output::new();
-    vm.run_unary(&p.bind(View::from(&c).select(&[3, 1, 2, 0, 1])), &mut out);
+    vm.run(&p.bind(View::from(&c).select(&[3, 1, 2, 0, 1])), &mut out);
     assert!(matches!(out.base(), Column::Bool(_)));
     for (i, expected) in [Some(true), None, Some(true), Some(false), None]
         .into_iter()
@@ -159,7 +158,7 @@ fn unary_context_faults_precede_predicate_faults() {
     let mut out = Output::new();
     for src in ["$ + 1", "$ > 1", "$ == null"] {
         let p = Program::unary(src).unwrap();
-        vm.run_unary(&p.bind(&rows[..]), &mut out);
+        vm.run(&p.bind(&rows[..]), &mut out);
         for (i, row) in rows.iter().enumerate() {
             let expected = p
                 .evaluate(row)

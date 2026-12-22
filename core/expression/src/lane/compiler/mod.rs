@@ -278,9 +278,6 @@ impl Program {
             _ => false,
         }
     }
-    pub fn registers(&self) -> usize {
-        self.count
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

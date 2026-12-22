@@ -271,8 +271,6 @@ impl<'a> Frame<'a> {
                         || matches!(site,Site::Node(n) if matches!(n.op,Op::Assign(_))))
                 {
                     self.vm.run_with_steps(&bound, &mut out)
-                } else if code.is_unary() {
-                    self.vm.run_unary(&bound, &mut out)
                 } else {
                     self.vm.run(&bound, &mut out)
                 }

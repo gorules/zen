@@ -322,33 +322,6 @@ impl<'a> Output<'a> {
         self.reset(Kind::Values);
         &mut self.values
     }
-    pub fn integer_buffer(&mut self) -> Option<&mut [i64]> {
-        (self.exceptions.is_empty() && matches!(self.kind, Kind::I64)).then_some(&mut self.ints)
-    }
-    /// Widen the current buffer for heterogeneous updates.
-    pub fn cells(&mut self) -> &mut [ValueRef<'a>] {
-        if !matches!(self.kind, Kind::Values) {
-            if self.exceptions.is_empty() {
-                for i in 0..self.len() {
-                    self.values.push(self.at(i))
-                }
-            } else {
-                self.values = (0..self.len()).map(|i| self.at(i)).collect();
-                self.exceptions.clear();
-            }
-            self.kind = Kind::Values;
-            self.lists = None;
-        }
-        &mut self.values
-    }
-    /// Keep the logical row positions when a consumer rejects some results.
-    pub fn mask(&mut self, valid: impl Fn(usize) -> bool) {
-        for i in 0..self.len() {
-            if !valid(i) {
-                self.replace(i, ValueRef::Missing)
-            }
-        }
-    }
     pub fn clear(&mut self) {
         self.values();
     }
@@ -446,12 +419,6 @@ impl<'a> Storage<'a> {
             used: 0,
         }
     }
-    /// Reset a reusable frame and return calculated buffers to its scratch pool.
-    pub fn reset(&mut self, rows: usize, pool: &mut Vec<Output<'a>>) {
-        self.clear(rows);
-        pool.append(&mut self.buffers);
-    }
-
     pub fn clear(&mut self, rows: usize) {
         self.rows = rows;
         for slot in self.written.drain(..) {
@@ -509,9 +476,10 @@ impl<'a> Storage<'a> {
             visits
         }
     }
+    /// Publish atomically after execution, even when the destination is an operand.
     pub fn set(&mut self, slot: Slot, out: Output<'a>) {
-        let old = self.publish(slot, out);
-        if !old.is_empty() {
+        assert_eq!(self.rows, out.len());
+        if let Binding::Calculated(old) = self.replace(slot, Binding::Calculated(out)) {
             self.recycle(old)
         }
     }
@@ -1092,14 +1060,6 @@ impl<'a> Storage<'a> {
                 }
             }
             _ => None,
-        }
-    }
-    /// Publish atomically after execution, even when the destination is an operand.
-    pub fn publish(&mut self, slot: Slot, out: Output<'a>) -> Output<'a> {
-        assert_eq!(self.rows, out.len());
-        match self.replace(slot, Binding::Calculated(out)) {
-            Binding::Calculated(old) => old,
-            _ => Output::new(),
         }
     }
     fn replace(&mut self, slot: Slot, next: Binding<'a>) -> Binding<'a> {

@@ -623,7 +623,11 @@ pub(crate) mod imp {
 
     pub fn rand(args: Arguments) -> anyhow::Result<V> {
         let a = args.number(0)?;
-        let upper_range = a.round().to_i64().context("Invalid upper range")?;
+        let upper_range = a
+            .round()
+            .to_i64()
+            .filter(|n| *n >= 0)
+            .context("Invalid upper range")?;
 
         let random_number = fastrand::i64(0..=upper_range);
         Ok(V::Number(Decimal::from(random_number)))
@@ -712,15 +716,12 @@ pub(crate) mod imp {
         a.sort();
 
         let center = a.len() / 2;
+        let right = *a.get(center).context("Index out of bounds")?;
         if a.len() % 2 == 1 {
-            let center_num = a.get(center).context("Index out of bounds")?;
-            Ok(V::Number(*center_num))
+            Ok(V::Number(right))
         } else {
-            let center_left = a.get(center - 1).context("Index out of bounds")?;
-            let center_right = a.get(center).context("Index out of bounds")?;
-
-            let median = center_left
-                .checked_add(*center_right)
+            let median = a[center - 1]
+                .checked_add(right)
                 .context("Number overflow")?
                 / dec!(2);
             Ok(V::Number(median))

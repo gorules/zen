@@ -2,7 +2,7 @@ use crate::variable::DynamicVariable;
 pub(crate) use crate::vm::date::duration::Duration;
 pub(crate) use crate::vm::date::duration_unit::DurationUnit;
 use crate::Variable;
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Offset, SecondsFormat, Utc};
 use chrono_tz::Tz;
 use serde_json::Value;
 use std::any::Any;
@@ -55,10 +55,11 @@ impl DynamicVariable for VmDate {
 
     fn as_text(&self) -> Option<&str> {
         let date_time = self.0?;
-        Some(self.1.as_deref().unwrap_or_else(|| {
-            self.2
-                .get_or_init(|| date_time.to_rfc3339_opts(SecondsFormat::Secs, true).into())
-        }))
+        Some(
+            self.1
+                .as_deref()
+                .unwrap_or_else(|| self.2.get_or_init(|| Self::rfc3339(&date_time).into())),
+        )
     }
 }
 
@@ -67,7 +68,7 @@ impl Display for VmDate {
         match (&self.0, &self.1) {
             (None, _) => write!(f, "Invalid date"),
             (Some(_), Some(text)) => write!(f, "{text}"),
-            (Some(d), None) => write!(f, "{}", d.to_rfc3339_opts(SecondsFormat::Secs, true)),
+            (Some(d), None) => f.write_str(&Self::rfc3339(d)),
         }
     }
 }
@@ -142,15 +143,30 @@ impl VmDate {
         Self::from(Some(date_time.with_timezone(&timezone)))
     }
 
-    pub fn format(&self, format: Option<&str>) -> String {
+    fn rfc3339(date: &DateTime<Tz>) -> String {
+        // Chrono's RFC 3339 options require a representable local date. Its
+        // formatter also handles the extra day at either end of the UTC range.
+        if date
+            .naive_utc()
+            .checked_add_offset(date.offset().fix())
+            .is_none()
+        {
+            return date.format("%Y-%m-%dT%H:%M:%S%:z").to_string();
+        }
+        date.to_rfc3339_opts(SecondsFormat::Secs, true)
+    }
+
+    pub fn format(&self, format: Option<&str>) -> Result<String, std::fmt::Error> {
         let Some(date_time) = &self.0 else {
-            return self.to_string();
+            return Ok(self.to_string());
+        };
+        let Some(fmt) = format else {
+            return Ok(date_time.to_string());
         };
 
-        match format {
-            None => date_time.to_string(),
-            Some(fmt) => date_time.format(fmt).to_string(),
-        }
+        let mut text = String::new();
+        date_time.format(fmt).write_to(&mut text)?;
+        Ok(text)
     }
 
     pub fn add(&self, duration: Duration) -> Self {

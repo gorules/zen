@@ -296,6 +296,96 @@ fn ordered_draws_and_repeated_rows() {
 }
 
 #[test]
+fn invalid_builtin_arguments_are_row_errors() {
+    for (src, inputs, message, expected) in [
+        (
+            "median(x)",
+            [json!([]), json!([1, 5]), json!([2])],
+            "Index out of bounds",
+            json!(3),
+        ),
+        (
+            "rand(x)",
+            [json!(-1), json!(-0.4), json!(0)],
+            "Invalid upper range",
+            json!(0),
+        ),
+        (
+            "d('2024-02-29').format(x)",
+            [json!("%Q"), json!("%Y-%%"), json!("%")],
+            "Invalid date format",
+            json!("2024-%"),
+        ),
+    ] {
+        let values = inputs.iter().map(Variable::from).collect::<Vec<_>>();
+        let cols = Columns::new(3).with("x", Column::Any(&values));
+        let view = View::from(&cols).select(&[0, 1, 0, 2]);
+        let lane = Program::standard(src).unwrap();
+        let v1 = compile_expression(src).unwrap();
+        let mut runner = Runner::new();
+        let mut out = Output::new();
+        runner.run(&lane.bind(view), &mut out);
+        for i in 0..view.len() {
+            let row = view.at(i).materialize();
+            let want = v1
+                .evaluate(row.clone())
+                .map(|v| v.to_value())
+                .map_err(|e| e.to_string());
+            if i == 0 {
+                assert!(want.as_ref().unwrap_err().contains(message), "{want:?}");
+            }
+            if i == 1 {
+                assert_eq!(want, Ok(expected.clone()));
+            }
+            assert_eq!(
+                lane.evaluate(&row)
+                    .map(|v| v.to_value())
+                    .map_err(|e| e.to_string()),
+                want
+            );
+            let actual = match runner.error(i) {
+                Some(e) => Err(e.to_string()),
+                None => Ok(out.at(i).materialize().to_value()),
+            };
+            assert_eq!(actual, want, "{src} at {i}");
+        }
+    }
+    let invalid = Program::standard("rand(-1)").unwrap();
+    fastrand::seed(71);
+    let seed = fastrand::get_seed();
+    assert!(invalid.evaluate(&Variable::Null).is_err());
+    assert_eq!(fastrand::get_seed(), seed);
+}
+
+#[test]
+fn zoned_date_at_utc_boundary_remains_valid_and_renderable() {
+    let src = "d(-8334601228800000, 'Pacific/Kiritimati')";
+    let date = Program::standard(src)
+        .unwrap()
+        .evaluate(&Variable::Null)
+        .unwrap();
+    let rendered = date.to_value();
+    assert!(rendered.as_str().unwrap().starts_with("-262144-12-31T"));
+    let Variable::Dynamic(value) = &date else {
+        panic!("expected a date")
+    };
+    assert_eq!(value.as_text(), rendered.as_str());
+    assert_eq!(
+        compile_expression(src)
+            .unwrap()
+            .evaluate(Variable::Null)
+            .unwrap()
+            .to_value(),
+        rendered
+    );
+    let fields = Program::standard(&format!("x = {src}; [x.isValid(), x.year()]")).unwrap();
+    assert_eq!(
+        fields.evaluate(&json!({})).unwrap().to_value(),
+        json!([true, -262144])
+    );
+}
+
+#[test]
 fn csv_oracle() {
     let mut count = 0;
     for (unary, csv) in [

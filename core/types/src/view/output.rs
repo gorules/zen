@@ -612,7 +612,6 @@ impl<'a> Storage<'a> {
             .map(View::column)
     }
 
-    /// Copy only selected cells on subsequent updates.
     pub fn publish_selected(&mut self, slot: Slot, rows: &[usize], out: &Output<'a>) {
         assert_eq!(rows.len(), out.len());
         if rows.is_empty() {
@@ -926,6 +925,12 @@ impl<'a> Storage<'a> {
     pub fn omit_null_fields(&mut self, record: Slot, rows: &[usize]) -> bool {
         if !matches!(self.bindings[record.index()], Binding::Unbound)
             || !self.patched[record.index()]
+            || self.children[record.index()].iter().any(|&field| {
+                matches!(
+                    self.bindings[field.index()],
+                    Binding::Forward(_) | Binding::Input(_)
+                ) && !self.present_field(field)
+            })
         {
             return false;
         }

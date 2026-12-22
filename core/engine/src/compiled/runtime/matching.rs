@@ -119,8 +119,7 @@ impl<'a> Frame<'a> {
         site: Site,
         cx: &mut Context,
     ) -> Vec<Pick> {
-        let n = self.data.len();
-        let mut picks: Vec<Pick> = (0..n).map(|_| Pick::default()).collect();
+        let mut picks = vec![];
         let mut lists = Collections::default();
         self.dispatch(s, rows, &mut picks, site, cx, &mut lists);
         if let Site::Node(node) = site {
@@ -130,7 +129,7 @@ impl<'a> Frame<'a> {
                     let missing: Vec<_> = rows
                         .iter()
                         .copied()
-                        .filter(|&r| picks[r].hits.is_empty())
+                        .filter(|&r| picks.get(r).is_some_and(|p: &Pick| p.hits.is_empty()))
                         .collect();
                     if !missing.is_empty() {
                         self.write(node.value, &missing, |_, _| Cell::Null)
@@ -139,7 +138,7 @@ impl<'a> Frame<'a> {
                         let live: Vec<_> = rows
                             .iter()
                             .copied()
-                            .filter(|&r| !picks[r].hits.is_empty())
+                            .filter(|&r| picks.get(r).is_some_and(|p| !p.hits.is_empty()))
                             .collect();
                         std::mem::take(lists.field(j)).publish(
                             self,
@@ -149,7 +148,10 @@ impl<'a> Frame<'a> {
                         )
                     }
                 }
-                _ => {}
+                _ => return picks,
+            }
+            if !cx.options.trace {
+                picks.clear()
             }
         }
         picks
@@ -469,7 +471,8 @@ impl<'a> Frame<'a> {
             if field.collect {
                 std::mem::take(collected.field(j)).publish(self, field.target.slot, &active, false)
             } else {
-                self.constants(s, field, &active, |r| written(r, j), Some(Cell::Null), cx)
+                let case = |k: usize| written(active[k], j).map(|(i, _)| i);
+                self.constants(s, j, &active, case, Some(Cell::Null), cx)
             }
             if noted {
                 for &r in &active {

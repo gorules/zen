@@ -1,12 +1,97 @@
 use super::*;
 use rust_decimal::{prelude::ToPrimitive, Decimal};
+use std::borrow::Cow;
 
 pub(in crate::compiled) struct Dispatch {
     pub addresses: Vec<Address>,
-    pub width: usize,
     pub residual: Vec<u64>,
     pub settled: Vec<bool>,
     pub lazy: bool,
+    pub single: bool,
+    grid: Option<Verdicts>,
+}
+#[derive(Clone)]
+pub(in crate::compiled) struct Verdicts {
+    width: usize,
+    words: Vec<(u64, u64)>,
+    pub hits: Vec<Hit>,
+}
+#[derive(Clone, Copy, PartialEq)]
+pub(in crate::compiled) enum Hit {
+    Miss,
+    Case(usize),
+    Undecided,
+}
+impl Hit {
+    pub fn case(self) -> Option<usize> {
+        match self {
+            Self::Case(i) => Some(i),
+            _ => None,
+        }
+    }
+}
+impl Verdicts {
+    pub fn words(&self, i: usize) -> &[(u64, u64)] {
+        &self.words[i * self.width..(i + 1) * self.width]
+    }
+    pub fn exact(&self, i: usize) -> bool {
+        self.words(i).iter().all(|(_, open)| *open == 0)
+    }
+}
+impl Dispatch {
+    const GRID: usize = 4096;
+
+    fn tabulate(&mut self) {
+        let mut size = 1usize;
+        for address in &mut self.addresses {
+            address.stride = size;
+            size = size.saturating_mul(address.marks.len())
+        }
+        if size.saturating_mul(self.residual.len()) <= Self::GRID {
+            let classes = |a: &Address| (0..size).map(|i| i / a.stride % a.marks.len()).collect();
+            self.grid = Some(self.combine(&self.addresses.iter().map(classes).collect::<Vec<_>>()))
+        }
+    }
+    fn combine(&self, found: &[Vec<usize>]) -> Verdicts {
+        let width = self.residual.len();
+        let mut words = vec![(!0, 0); found[0].len() * width];
+        for (address, classes) in self.addresses.iter().zip(found) {
+            for (words, &class) in words.chunks_exact_mut(width).zip(classes) {
+                for ((live, open), (pass, unknown)) in words.iter_mut().zip(address.sets(class)) {
+                    *live &= pass | unknown | *open;
+                    *open |= unknown;
+                }
+            }
+        }
+        let hits = words.chunks_exact(width).map(|row| self.hit(row)).collect();
+        Verdicts { width, words, hits }
+    }
+    fn hit(&self, words: &[(u64, u64)]) -> Hit {
+        let Some(w) = words.iter().position(|(live, _)| *live != 0) else {
+            return Hit::Miss;
+        };
+        let (live, open) = words[w];
+        let bit = live.trailing_zeros() as usize;
+        let case = w * 64 + bit;
+        let sure = (open | self.residual[w]) >> bit & 1 == 0;
+        match sure && self.single && self.settled[case] {
+            true => Hit::Case(case),
+            false => Hit::Undecided,
+        }
+    }
+    pub fn resolve(&self, found: &[Vec<usize>]) -> (Cow<'_, Verdicts>, Vec<usize>) {
+        let n = found[0].len();
+        let Some(grid) = &self.grid else {
+            return (Cow::Owned(self.combine(found)), (0..n).collect());
+        };
+        let mut cells = vec![0; n];
+        for (address, classes) in self.addresses.iter().zip(found) {
+            for (cell, class) in cells.iter_mut().zip(classes) {
+                *cell += class * address.stride
+            }
+        }
+        (Cow::Borrowed(grid), cells)
+    }
 }
 #[derive(Clone, Copy, PartialEq)]
 pub(in crate::compiled) enum Source {
@@ -17,6 +102,7 @@ pub(in crate::compiled) struct Address {
     pub source: Source,
     pub column: usize,
     pub classes: Classes,
+    stride: usize,
     untested: Vec<u64>,
     marks: Vec<Vec<Mark>>,
 }
@@ -56,6 +142,9 @@ impl Classes {
             None => self.numbers.binary_search(&n.into()),
         })
     }
+    pub fn text(&self, text: &str) -> usize {
+        self.texts.get(text).copied().unwrap_or(Self::TEXT)
+    }
     pub fn find(&self, v: &Cell) -> usize {
         match v {
             Cell::Missing | Cell::Null => Self::NULL,
@@ -63,7 +152,7 @@ impl Classes {
             Cell::Number(n) => self.rank(self.numbers.binary_search(n)),
             Cell::Owned(Variable::Dynamic(_)) => Self::OPEN,
             v => match v.text() {
-                Some(text) => self.texts.get(text).copied().unwrap_or(Self::TEXT),
+                Some(text) => self.text(text),
                 None if v.is_record() || v.list_len().is_some() => Self::RECORD,
                 None => Self::OPEN,
             },
@@ -109,7 +198,7 @@ impl Address {
             mark.map_or((*untested, 0), |mark| (mark.pass, mark.open))
         })
     }
-    fn build(source: Source, column: usize, rules: &[Rule], width: usize) -> Self {
+    fn build(source: Source, column: usize, rules: &[Rule], cases: usize) -> Self {
         let mut classes = Classes::default();
         for rule in rules {
             rule.test.constants(&mut |v| {
@@ -126,7 +215,9 @@ impl Address {
         classes.integers = (classes.numbers.iter())
             .map(|n| n.to_i64().filter(|_| n.is_integer()))
             .collect();
-        let mut untested = vec![!0; width];
+        let mut untested: Vec<_> = (0..cases.div_ceil(64))
+            .map(|w| !0 >> (64 - (cases - w * 64).min(64)))
+            .collect();
         for rule in rules {
             untested[rule.case / 64] &= !(1 << (rule.case % 64))
         }
@@ -172,6 +263,7 @@ impl Address {
             source,
             column,
             classes,
+            stride: 1,
             untested,
             marks,
         }
@@ -188,10 +280,9 @@ impl Compiler {
         {
             return;
         }
-        let width = s.cases.len().div_ceil(64);
         let strict = matches!(s.mode, Mode::Fields | Mode::Match);
         let mut addresses: Vec<(Source, usize, Vec<Rule>)> = vec![];
-        let mut residual = vec![0; width];
+        let mut residual = vec![0; s.cases.len().div_ceil(64)];
         for (case, c) in s.cases.iter().enumerate() {
             let (mut last, mut open) = (0, false);
             for (column, test) in c.tests.iter().enumerate() {
@@ -233,16 +324,21 @@ impl Compiler {
             let tests = s.cases.first().map(|c| &c.tests[..=j]);
             tests.is_some_and(|t| t[j].is_some() && t[..j].iter().all(Option::is_none))
         };
-        s.dispatch = Some(Box::new(Dispatch {
+        let mut dispatch = Dispatch {
             settled: s.cases.iter().map(settled).collect(),
             lazy: (s.inputs.iter().enumerate()).any(|(j, f)| f.traced().is_some() && !reached(j)),
             addresses: addresses
                 .iter()
-                .map(|(source, column, rules)| Address::build(*source, *column, rules, width))
+                .map(|(source, column, rules)| {
+                    Address::build(*source, *column, rules, s.cases.len())
+                })
                 .collect(),
             residual,
-            width,
-        }));
+            single: matches!(s.mode, Mode::First | Mode::Route | Mode::Match),
+            grid: None,
+        };
+        dispatch.tabulate();
+        s.dispatch = Some(Box::new(dispatch));
     }
     fn isolate_outputs(&self, s: &mut Switch) {
         let computed = |e: &&Expr| e.literal(&self.code).is_none();

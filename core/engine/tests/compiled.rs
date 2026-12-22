@@ -785,6 +785,62 @@ async fn indexed_ranges_follow_lane_for_endpoints_and_overlaps() {
     }
 }
 #[tokio::test]
+async fn table_outcomes_agree_at_every_size() {
+    let scalars = [json!(null), json!(true), json!(4), json!(4.5), json!("a")];
+    let others = [json!("unlisted"), json!([1]), json!({"k": 1}), json!(99)];
+    let values: Vec<_> = scalars.into_iter().chain(others).collect();
+    let mut rows: Vec<_> = (values.iter())
+        .flat_map(|a| values.iter().map(move |b| json!({"a": a, "b": b})))
+        .collect();
+    rows.extend([json!({}), json!({"b": 4}), json!({"a": "a"})]);
+    for (policy, width, catch, extra) in [
+        ("first", 5, true, None),
+        ("first", 5, false, None),
+        ("first", 90, false, None),
+        ("first", 5, true, Some("$ == b")),
+        ("first", 5, false, Some("1 +")),
+        ("collect", 5, true, None),
+    ] {
+        let mut rules = vec![
+            json!({"_id":"r0","a":"'a','b'","b":"> 4","p":"1.50","q":"'a long enough text to live on the heap'"}),
+            json!({"_id":"r1","a":"'a'","p":"true"}),
+            json!({"_id":"r2","a":"4","b":"4"}),
+            json!({"_id":"r3","a":"[4..5]","b":"'a'","q":"null"}),
+        ];
+        rules.extend(extra.map(|test| json!({"_id":"extra","a":test,"p":"7"})));
+        rules.extend((5..width).map(|i| {
+            json!({"_id":format!("n{i}"),"a":i.to_string(),"b":format!("'t{i}'"),"q":i.to_string()})
+        }));
+        rules.extend(catch.then(|| json!({"_id":"last","p":"0"})));
+        let decision = Decision::from(graph(
+            "decisionTableNode",
+            json!({"inputs":[{"id":"a","field":"a"},{"id":"b","field":"b"}],
+            "outputs":[{"id":"p","field":"out.p"},{"id":"q","field":"q"}],
+            "hitPolicy":policy,"rules":rules}),
+        ));
+        let plan = decision.prepare().await.unwrap();
+        let mut run = plan.session();
+        for opts in [Default::default(), traced()] {
+            run.run(&rows, opts).await;
+            let batch: Vec<_> = (0..rows.len())
+                .map(|i| json!(run.result(i).unwrap()))
+                .collect();
+            for (row, found) in rows.iter().zip(&batch) {
+                let expected = decision.evaluate(row.into()).await.unwrap();
+                assert_eq!(*found, json!(expected.result), "{policy} {width} {row}");
+                run.run(std::slice::from_ref(row), opts).await;
+                assert_eq!(
+                    json!(run.result(0).unwrap()),
+                    *found,
+                    "{policy} {width} {row}"
+                );
+            }
+            run.run(&rows[..0], opts).await;
+            assert_eq!(run.len(), 0);
+        }
+    }
+}
+#[tokio::test]
 async fn one_exception_does_not_split_the_regular_domain() {
     let d = dispatch_table(
         (0..16)

@@ -1,6 +1,6 @@
 use super::matching::Pick;
 use super::*;
-use compiler::{Address, Classes, Source};
+use compiler::{Address, Classes, Hit, Source};
 
 #[derive(Default)]
 pub(super) struct Candidates {
@@ -16,10 +16,6 @@ impl Classes {
         out: &mut Vec<usize>,
     ) {
         match reader.direct() {
-            Some(Column::I64(v)) => out.extend(rows.map(|r| match v.get(r) {
-                Some(&n) => self.integer(n),
-                None => self.find(&Cell::Missing),
-            })),
             Some(Column::Dictionary(ids, values)) if values.len() <= ids.len() => {
                 let mut known = vec![None; values.len()];
                 out.extend(rows.map(|r| {
@@ -30,7 +26,22 @@ impl Classes {
                     }
                 }))
             }
-            _ => out.extend(rows.map(|r| self.find(&reader.at(r)))),
+            Some(column) => out.extend(rows.map(|r| self.of(column, r))),
+            None => out.extend(rows.map(|r| self.find(&reader.at(r)))),
+        }
+    }
+    fn of(&self, column: Column, row: usize) -> usize {
+        match column {
+            Column::I64(v) if row < v.len() => self.integer(v[row]),
+            Column::Refs(v) if row < v.len() => self.find(&v[row]),
+            Column::Utf8(ends, data) if row + 1 < ends.len() => {
+                match data.get(ends[row]..ends[row + 1]) {
+                    Some(text) => self.text(text),
+                    None => self.find(&Cell::Missing),
+                }
+            }
+            Column::Present(v, present) if present.get(row) == Some(&true) => self.of(*v, row),
+            _ => self.find(&column.at(row)),
         }
     }
 }
@@ -80,7 +91,7 @@ impl<'a> Frame<'a> {
         &mut self,
         s: &Switch,
         rows: &[usize],
-        picks: &mut [Pick],
+        picks: &mut Vec<Pick>,
         site: Site,
         cx: &mut Context,
         lists: &mut matching::Collections<'a>,
@@ -93,6 +104,7 @@ impl<'a> Frame<'a> {
             false => !cx.options.trace || !p.lazy,
         });
         let Some(plan) = plan else {
+            picks.resize_with(self.data.len(), Pick::default);
             return self.evaluate_cases(s, rows, picks, site, cx, lists, None, &mut ready);
         };
         if cx.options.trace {
@@ -105,42 +117,32 @@ impl<'a> Frame<'a> {
                 }
             }
         }
-        let width = plan.width;
-        let mut live = vec![!0u64; rows.len() * width];
-        let mut open = vec![0u64; rows.len() * width];
-        let mut missed: Vec<Vec<(usize, usize)>> = vec![];
-        if traced {
-            missed.resize_with(rows.len(), Vec::new)
-        }
-        for address in &plan.addresses {
-            let found = self.classes(s, address, rows, &mut ready, cx);
-            for (k, class) in found.into_iter().enumerate() {
-                for (w, (pass, unknown)) in address.sets(class).enumerate() {
-                    let i = k * width + w;
-                    live[i] &= pass | unknown | open[i];
-                    open[i] |= unknown;
-                    if traced {
-                        let cases = Bits(!pass).filter(|bit| w * 64 + bit < s.cases.len());
-                        missed[k].extend(cases.map(|bit| (w * 64 + bit, address.column)))
-                    }
-                }
-            }
+        let found: Vec<_> = (plan.addresses.iter())
+            .map(|address| self.classes(s, address, rows, &mut ready, cx))
+            .collect();
+        let (verdicts, cells) = plan.resolve(&found);
+        cx.observe(|d| d.lookups += cells.iter().filter(|&&i| verdicts.exact(i)).count());
+        let hits: Vec<_> = cells.iter().map(|&i| verdicts.hits[i]).collect();
+        let picked = s.mode != Mode::First || cx.options.trace || hits.contains(&Hit::Undecided);
+        if picked {
+            picks.resize_with(self.data.len(), Pick::default)
         }
         let mut groups: Vec<Candidates> = vec![];
         let mut fallback = vec![];
-        let graph = matches!(s.mode, Mode::First | Mode::Collect);
-        let mut settled = vec![];
-        let mut lookups = 0;
-        for (k, &r) in rows.iter().enumerate() {
-            let words = k * width..(k + 1) * width;
-            let exact = open[words.clone()].iter().all(|set| *set == 0);
-            lookups += usize::from(exact);
+        for (k, (&r, &i)) in rows.iter().zip(&cells).enumerate().filter(|_| picked) {
             if traced {
-                if !exact {
+                if !verdicts.exact(i) {
                     fallback.push(r);
                     continue;
                 }
-                let mut failed = std::mem::take(&mut missed[k]);
+                let mut failed = vec![];
+                for (address, classes) in plan.addresses.iter().zip(&found) {
+                    for (w, (pass, _)) in address.sets(classes[k]).enumerate() {
+                        let cases = Bits(!pass).map(|bit| w * 64 + bit);
+                        let cases = cases.take_while(|case| *case < s.cases.len());
+                        failed.extend(cases.map(|case| (case, address.column)))
+                    }
+                }
                 failed.sort_unstable();
                 failed.dedup();
                 if s.mode == Mode::Match {
@@ -149,99 +151,101 @@ impl<'a> Frame<'a> {
                 }
                 picks[r].failed = failed
             }
-            let mut direct = true;
-            let hits = words
-                .enumerate()
-                .flat_map(|(w, i)| Bits(live[i]).map(move |b| (w, i, b)));
-            for (w, i, bit) in hits {
-                let case = w * 64 + bit;
-                if case >= s.cases.len() {
-                    break;
-                }
-                let sure = (open[i] | plan.residual[w]) >> bit & 1 == 0;
-                let last = sure && plan.settled[case];
-                if direct && last {
-                    picks[r].accept(s, case);
-                    if s.satisfied(&picks[r]) {
-                        break;
+            match hits[k] {
+                Hit::Miss => {}
+                Hit::Case(case) => picks[r].accept(s, case),
+                Hit::Undecided => {
+                    let mut direct = true;
+                    let words = verdicts.words(i).iter().zip(&plan.residual).enumerate();
+                    let live = words.flat_map(|(w, (&(live, open), residual))| {
+                        Bits(live).map(move |bit| (w * 64 + bit, (open | residual) >> bit & 1 == 0))
+                    });
+                    for (case, sure) in live {
+                        let last = sure && plan.settled[case];
+                        if direct && last {
+                            picks[r].accept(s, case);
+                            if s.satisfied(&picks[r]) {
+                                break;
+                            }
+                            continue;
+                        }
+                        direct = false;
+                        if groups.is_empty() {
+                            groups.resize_with(s.cases.len(), Candidates::default)
+                        }
+                        groups[case].rows.push(r);
+                        if !sure {
+                            groups[case].open.push(r)
+                        }
+                        if last && plan.single {
+                            break;
+                        }
                     }
-                    continue;
                 }
-                direct = false;
-                if groups.is_empty() {
-                    groups.resize_with(s.cases.len(), Candidates::default)
-                }
-                groups[case].rows.push(r);
-                if !sure {
-                    groups[case].open.push(r)
-                }
-                if last && matches!(s.mode, Mode::First | Mode::Route | Mode::Match) {
-                    break;
-                }
-            }
-            if direct && graph && !picks[r].hits.is_empty() {
-                settled.push(r)
             }
         }
-        cx.observe(|d| d.lookups += lookups);
         if !groups.is_empty() {
             self.evaluate_cases(s, rows, picks, site, cx, lists, Some(groups), &mut ready)
         }
         if !fallback.is_empty() {
             self.evaluate_cases(s, &fallback, picks, site, cx, lists, None, &mut ready)
         }
-        if let (false, Site::Node(node)) = (settled.is_empty(), site) {
-            for (j, field) in s.outputs.iter().enumerate() {
-                self.constants(
-                    s,
-                    field,
-                    &settled,
-                    |r| Some((picks[r].hits[0], j)),
-                    None,
-                    cx,
-                )
+        let (Site::Node(node), Mode::First) = (site, s.mode) else {
+            return;
+        };
+        for j in 0..s.outputs.len() {
+            self.constants(s, j, rows, |k| hits[k].case(), None, cx)
+        }
+        let bare = |hit: Hit| match hit {
+            Hit::Miss if !picked => Some(Cell::Null),
+            Hit::Case(i) if s.cases[i].values.iter().all(Option::is_none) => {
+                Some(Cell::EmptyRecord)
             }
-            settled.retain(|&r| s.cases[picks[r].hits[0]].values.iter().all(Option::is_none));
-            if !settled.is_empty() {
-                self.write(node.value, &settled, |_, _| Cell::EmptyRecord)
-            }
+            _ => None,
+        };
+        let chosen = rows.iter().zip(&hits);
+        let (chosen, mut values): (Vec<_>, Vec<_>) = chosen
+            .filter_map(|(&r, &hit)| Some((r, bare(hit)?)))
+            .unzip();
+        if !chosen.is_empty() {
+            let mut out = self.data.buffer();
+            out.values().append(&mut values);
+            self.scatter(node.value, &chosen, out)
         }
     }
 
     pub(super) fn constants(
         &mut self,
         s: &Switch,
-        field: &Field,
+        j: usize,
         rows: &[usize],
-        cell: impl Fn(usize) -> Option<(usize, usize)>,
+        case: impl Fn(usize) -> Option<usize>,
         absent: Option<Cell<'a>>,
         cx: &Context,
     ) {
         let mut known = vec![None; s.cases.len()];
-        let mut value = |r: usize| {
-            let (i, j) = cell(r)?;
+        let mut value = |k: usize| {
+            let i = case(k)?;
             let e = s.cases[i].values[j].as_ref()?;
             Some(Cell::clone(known[i].get_or_insert_with(|| {
                 e.literal(cx.code).expect("constant").cell()
             })))
         };
-        let mut active = std::borrow::Cow::Borrowed(rows);
-        if absent.is_none() {
-            let covered = |r: &usize| cell(*r).is_some_and(|(i, j)| s.cases[i].values[j].is_some());
-            if !rows.iter().all(covered) {
-                active.to_mut().retain(covered)
-            }
-        }
-        if active.is_empty() {
-            return;
-        }
+        let slot = s.outputs[j].target.slot;
         let mut out = self.data.buffer();
-        out.collect_typed(active.len(), |k| {
-            value(active[k])
-                .or_else(|| absent.clone())
-                .unwrap_or_default()
-        });
-        self.scatter(field.target.slot, &active, out)
+        let covered = |k: &usize| case(*k).is_some_and(|i| s.cases[i].values[j].is_some());
+        if absent.is_some() || (0..rows.len()).all(|k| covered(&k)) {
+            out.collect_typed(rows.len(), |k| {
+                value(k).or_else(|| absent.clone()).unwrap_or_default()
+            });
+            return self.scatter(slot, rows, out);
+        }
+        let active: Vec<_> = (0..rows.len()).filter(covered).collect();
+        if !active.is_empty() {
+            out.collect_typed(active.len(), |k| value(active[k]).unwrap_or_default());
+            let rows: Vec<_> = active.iter().map(|&k| rows[k]).collect();
+            self.scatter(slot, &rows, out)
+        }
     }
 }
 

@@ -1,0 +1,31 @@
+//! Compiled graph and goal-directed policy execution. Plans own code and
+//! addresses. A session owns the scratch and borrows the program and inputs.
+mod compiler;
+mod output;
+mod program;
+mod runtime;
+mod trace;
+
+pub use program::{ExprId, Program};
+pub use runtime::{Diagnostics, Session, Submission};
+pub use trace::Trace;
+pub use zen_expression::lane::{Column, Columns, ValueRef, View};
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Version {
+    #[default]
+    V1,
+    V2,
+}
+
+use crate::nodes::function::v2::function::Bytecode;
+use crate::{EvaluationError, EvaluationOptions, Variable};
+use program::*;
+use std::sync::Arc;
+use zen_expression::{
+    lane::{self, Mapping, Output, Slot, Slots, Step, Storage},
+    IsolateError,
+};
+type Name = Arc<str>;
+type Failure = Box<EvaluationError>;
+type Cell<'a> = ValueRef<'a>;

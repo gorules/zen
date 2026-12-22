@@ -5963,6 +5963,7 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "sha2 0.10.9",
+ "smallvec",
  "strum 0.27.2",
  "swc_common",
  "swc_ecma_ast",
@@ -5972,10 +5973,18 @@ dependencies = [
  "tokio",
  "toml",
  "typed-arena",
+ "zen-engine-bytecode",
  "zen-expression",
  "zen-tmpl",
  "zen-types",
  "zip",
+]
+
+[[package]]
+name = "zen-engine-bytecode"
+version = "2.1.8"
+dependencies = [
+ "rquickjs",
 ]
 
 [[package]]

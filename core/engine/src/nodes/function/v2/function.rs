@@ -12,6 +12,7 @@ use rquickjs::{async_with, AsyncContext, AsyncRuntime, CatchResultExt, Ctx, Modu
 use serde::{Deserialize, Serialize};
 use zen_expression::variable::{ToVariable, Variable};
 
+pub(crate) use zen_engine_bytecode::Bytecode;
 pub struct FunctionConfig {
     pub(crate) listeners: Option<Vec<Box<dyn RuntimeListener>>>,
 }
@@ -85,20 +86,33 @@ impl Function {
         }
     }
 
-    pub async fn register_module(&self, name: &str, source: &str) -> FunctionResult {
+    pub async fn register_module(
+        &self,
+        name: &str,
+        source: &str,
+        code: Option<&Bytecode>,
+    ) -> FunctionResult<bool> {
+        // The bytecode embeds its original module name. QuickJS may assign
+        // a different one for later registrations in the same request.
+        let code = code.filter(|m| m.name() == name);
         let maybe_error: Option<FunctionError> = async_with!(&self.ctx => |ctx| {
-            if let Err(err) = Module::declare(ctx.clone(), name.as_bytes().to_vec(), source.as_bytes().to_vec()).catch(&ctx) {
+            let module=match code {
+                Some(bytes)=>bytes.load(ctx.clone()),
+                None=>Module::declare(ctx.clone(),name.as_bytes(),source.as_bytes())
+            };
+            if let Err(err) = module.catch(&ctx) {
                 return Some(err.into())
             }
 
             return None;
-        }).await;
+        })
+        .await;
         if let Some(err) = maybe_error {
             return Err(err);
         }
 
         self.module_loader.add_module(name.to_string());
-        Ok(())
+        Ok(code.is_some())
     }
 
     pub(crate) async fn call_handler(

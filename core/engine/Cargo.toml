@@ -12,6 +12,7 @@ homepage = "https://gorules.io"
 doctest = false
 
 [dependencies]
+zen-engine-bytecode = { path = "src/compiled/bytecode", version = "2.1.8" }
 ahash = { workspace = true }
 anyhow = { workspace = true }
 base64 = "0.22"
@@ -40,6 +41,7 @@ swc_common = "23"
 swc_ecma_parser = "41"
 swc_ecma_ast = "25"
 typed-arena = "2"
+smallvec = { version = "1", features = ["union"] }
 self_cell = "1"
 
 [dev-dependencies]
@@ -69,3 +71,6 @@ name = "engine"
 default = []
 bindgen = ["rquickjs/bindgen"]
 arbitrary_precision = ["serde_json/arbitrary_precision", "zen-expression/arbitrary_precision", "zen-types/arbitrary_precision", "zen-tmpl/arbitrary_precision"]
+[[bench]]
+harness = false
+name = "compiled"

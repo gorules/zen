@@ -1,4 +1,4 @@
-mod assertion;
+pub(crate) mod assertion;
 mod context;
 mod decision_table;
 mod expression;

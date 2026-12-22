@@ -1,13 +1,13 @@
+use super::ValueRef as Cell;
 use super::compiler::Reg;
 use super::kernels::{Kernel, Result};
-use super::ValueRef as Cell;
+use crate::Variable;
 use crate::compiler::CompilerError;
 use crate::functions::internal::imp::NumberSum;
 use crate::functions::{
-    arguments::Arguments, defs::FunctionDefinition, FunctionKind, FunctionRegistry,
-    InternalFunction as F, MethodKind, MethodRegistry,
+    FunctionKind, FunctionRegistry, InternalFunction as F, MethodKind, MethodRegistry,
+    arguments::Arguments, defs::FunctionDefinition,
 };
-use crate::Variable;
 use smallvec::SmallVec;
 use std::rc::Rc;
 
@@ -22,6 +22,9 @@ enum Kind {
 }
 
 impl Call {
+    pub(super) fn is_draw(&self) -> bool {
+        matches!(self.kind, Kind::Function(FunctionKind::Internal(F::Rand)))
+    }
     pub fn function(kind: &FunctionKind, count: usize) -> std::result::Result<Self, CompilerError> {
         let definition = FunctionRegistry::get_definition(kind).ok_or_else(|| {
             CompilerError::UnknownFunction {
@@ -76,7 +79,7 @@ impl Call {
                 (F::Type, Some(v)) if v.is_record() => return Ok(Cell::Text("object")),
                 (F::Type, Some(v)) if v.list_len().is_some() => return Ok(Cell::Text("array")),
                 (F::Bool | F::IsNumeric, Some(v)) if v.is_record() || v.list_len().is_some() => {
-                    return Ok(Cell::Bool(matches!(f, F::Bool)))
+                    return Ok(Cell::Bool(matches!(f, F::Bool)));
                 }
                 (F::Keys, Some(v)) if v.list_len().is_some() => {
                     let indices = (0..v.list_len().unwrap())

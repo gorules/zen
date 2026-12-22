@@ -163,6 +163,8 @@ impl<'a> ValueRef<'a> {
 #[derive(Clone, Copy, Debug)]
 pub enum Column<'a> {
     I64(&'a [i64]),
+    /// Indices into a shared column. Invalid indices represent missing cells.
+    Dictionary(&'a [usize], &'a Column<'a>),
     Decimal(&'a [Decimal]),
     Bool(&'a [bool]),
     Text(&'a [&'a str]),
@@ -177,9 +179,28 @@ pub enum Column<'a> {
     Present(&'a Column<'a>, &'a [bool]),
 }
 impl<'a> Column<'a> {
+    /// True when a record has no nested values whose identity can be
+    /// observed through multiple paths within one request.
+    pub fn flat_record(self) -> bool {
+        fn scalar(c: Column<'_>) -> bool {
+            match c {
+                Column::I64(_)
+                | Column::Decimal(_)
+                | Column::Bool(_)
+                | Column::Text(_)
+                | Column::Utf8(..) => true,
+                Column::Dictionary(_, v) | Column::Nullable(v, _) | Column::Present(v, _) => {
+                    scalar(*v)
+                }
+                _ => false,
+            }
+        }
+        matches!(self,Self::Struct(c) if c.fields.iter().all(|(_,v)| scalar(*v)))
+    }
     pub fn len(self) -> usize {
         match self {
             Self::I64(v) => v.len(),
+            Self::Dictionary(ids, _) => ids.len(),
             Self::Decimal(v) => v.len(),
             Self::Bool(v) => v.len(),
             Self::Text(v) => v.len(),
@@ -201,6 +222,7 @@ impl<'a> Column<'a> {
         }
         match self {
             Self::I64(v) => ValueRef::Number(v[i].into()),
+            Self::Dictionary(ids, entries) => entries.at(ids[i]),
             Self::Decimal(v) => ValueRef::Number(v[i]),
             Self::Bool(v) => ValueRef::Bool(v[i]),
             Self::Text(v) => ValueRef::Text(v[i]),

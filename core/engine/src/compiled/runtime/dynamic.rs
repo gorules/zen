@@ -1,0 +1,245 @@
+use super::*;
+use crate::model::GraphContent;
+
+// The loader is observable. Coalesce a run only after each logical call
+// returned the same immutable graph. No key cache crosses loader calls.
+struct Resolved {
+    source: Arc<GraphContent>,
+    plan: Program,
+    parent: Slot,
+    pure: bool,
+    projections: bool,
+}
+impl Resolved {
+    async fn prepare(
+        source: Arc<GraphContent>,
+        key: &Name,
+        cx: &mut Context<'_>,
+    ) -> Result<Self, String> {
+        let host = cx.host.expect("graph extensions");
+        if let Some(d) = &mut cx.metrics {
+            d.child_preparations += 1
+        }
+        let mut plan = Program::link_graph(
+            source.clone(),
+            host.loader.clone(),
+            host.custom_node.clone(),
+            host.http_handler.clone(),
+            cx.code.iter().flatten().any(lane::Program::has_steps),
+            Some(key.clone()),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let Body::Graph(g) = &plan.body else {
+            unreachable!()
+        };
+        let pure = g
+            .nodes
+            .iter()
+            .all(|n| !n.ordered_items && matches!(n.op, Op::Bind | Op::Assign(_) | Op::Switch(_)));
+        // An item failure prevents loading later items of that parent.
+        // Only simple direct reads on a record can continue without a barrier.
+        let projections = pure
+            && g.straight
+            && g.nodes.iter().all(|n| {
+                n.each.is_none()
+                    && n.select.is_none()
+                    && match &n.op {
+                        Op::Bind => true,
+                        Op::Assign(list) => list.iter().all(|a| {
+                            !a.source.uses_local
+                                && plan.code[a.source.id.0].as_ref().is_ok_and(|code| {
+                                    code.literal().is_some()
+                                        || code.projection().is_some_and(|s| {
+                                            code.slots()[s].parent == Slot::ROOT
+                                                && matches!(code.slots()[s].step, Step::Field(_))
+                                        })
+                                })
+                        }),
+                        _ => false,
+                    }
+            });
+        let parent = plan.slots.scope();
+        Ok(Self {
+            source,
+            plan,
+            parent,
+            pure,
+            projections,
+        })
+    }
+}
+
+impl Frame<'_> {
+    pub(super) async fn dynamic(
+        &mut self,
+        node: &Node,
+        key: &Name,
+        rows: &[usize],
+        offsets: Option<&[usize]>,
+        depth: u8,
+        mut obs: Option<&mut [Observation]>,
+        cx: &mut Context<'_>,
+    ) {
+        let loader = &cx.host.expect("graph extensions").loader;
+        let mut pending = Vec::new();
+        let mut current: Option<Resolved> = None;
+        let mut end = 0;
+        let mut skip = 0;
+        let mut opened = false;
+        for &r in rows {
+            if r < skip {
+                continue;
+            }
+            if let Some(o) = offsets {
+                if r >= end {
+                    cx.leave(opened);
+                    opened = false;
+                    end = o[o.partition_point(|&i| i <= r)]
+                }
+            }
+            if depth + 1 >= cx.options.max_depth {
+                self.fail(
+                    r,
+                    node.error(EvaluationError::DepthLimitExceeded.to_string()),
+                );
+                skip = end;
+                continue;
+            }
+            if let Some(d) = &mut cx.metrics {
+                d.child_loads += 1
+            }
+            let result = loader
+                .load(key)
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|m| {
+                    m.into_graph_arc()
+                        .ok_or_else(|| format!("sub-decision '{key}' is a policy, expected graph"))
+                });
+            let same = matches!((&current,&result),(Some(child),Ok(source)) if Arc::ptr_eq(&child.source,source));
+            if !same {
+                if let Some(child) = &current {
+                    self.invoke(node, child, &pending, depth, obs.as_deref_mut(), cx)
+                        .await;
+                    pending.clear();
+                }
+                let prepared = match result {
+                    Ok(source) => Resolved::prepare(source, key, cx).await,
+                    Err(err) => Err(err),
+                };
+                match prepared {
+                    Ok(child) => current = Some(child),
+                    Err(err) => {
+                        self.fail(r, node.error(err));
+                        skip = end;
+                        continue;
+                    }
+                }
+            }
+            let child = current.as_ref().expect("resolved graph");
+            if !child.pure && offsets.is_some() && !opened {
+                opened = cx.enter(true)
+            }
+            pending.push(r);
+            if !child.pure
+                || (r + 1 < end
+                    && !(child.projections
+                        && self.data.at(node.each.unwrap_or(node.arg), r).is_record()))
+            {
+                self.invoke(node, child, &pending, depth, obs.as_deref_mut(), cx)
+                    .await;
+                pending.clear();
+                if !self.live(r) {
+                    skip = end
+                }
+                if !child.pure {
+                    current = None
+                }
+            }
+        }
+        if let Some(child) = current {
+            self.invoke(node, &child, &pending, depth, obs, cx).await
+        }
+        cx.leave(opened);
+    }
+
+    async fn invoke(
+        &mut self,
+        node: &Node,
+        child: &Resolved,
+        rows: &[usize],
+        depth: u8,
+        mut obs: Option<&mut [Observation]>,
+        cx: &mut Context<'_>,
+    ) {
+        if rows.is_empty() {
+            return;
+        }
+        let plan = &child.plan;
+        let Body::Graph(g) = &plan.body else {
+            unreachable!()
+        };
+        let mut f = Frame::new(&plan.slots);
+        f.reset(rows.len(), cx.options.trace, false);
+        f.instrument(cx);
+        let mut bind = |from, to| {
+            if rows.len() == self.data.len() {
+                if let Some(c) = self.data.input(from) {
+                    f.data.bind(to, c);
+                    return;
+                }
+            }
+            let mut out = f.buffer();
+            out.values()
+                .extend(rows.iter().map(|&r| self.data.at(from, r)));
+            f.publish(to, out);
+            if let Some(d) = &mut cx.metrics {
+                d.gathered += rows.len()
+            }
+        };
+        bind(node.each.unwrap_or(node.arg), Slot::ROOT);
+        if g.history {
+            bind(node.history, child.parent)
+        }
+        if let Some(d) = &mut cx.metrics {
+            d.dynamic_widths.push(rows.len());
+            d.records += rows.len()
+        }
+        let domain: Vec<_> = (0..rows.len()).collect();
+        let opened = cx.enter(!child.pure);
+        let mut realm = None;
+        let mut inner = Context {
+            code: &plan.code,
+            host: plan.host.as_ref(),
+            request: cx.request.as_ref().map(|req| NodeHandlerExtensions {
+                function_runtime: req.function_runtime.clone(),
+                ..plan.host.as_ref().expect("child extensions").clone()
+            }),
+            options: cx.options,
+            realm: &mut realm,
+            metrics: cx.metrics.as_deref_mut(),
+        };
+        Box::pin(f.graph(g, &domain, depth + 1, Some(child.parent), &mut inner)).await;
+        drop(inner);
+        cx.leave(opened);
+        let mut out = self.buffer();
+        let dst = out.values();
+        for (i, &r) in rows.iter().enumerate() {
+            if let Some(events) = obs.as_deref_mut() {
+                events[r].sub = Some(f.traces[i].split(0))
+            }
+            if let Some(err) = f.errors[i].take() {
+                self.fail(r, node.error(err.to_string()));
+                dst.push(Cell::Missing)
+            } else {
+                dst.push(
+                    Variable::empty_object()
+                        .merge_clone(&f.data.at(g.result, i).materialize())
+                        .into(),
+                )
+            }
+        }
+        self.scatter(node.value, rows, out, cx)
+    }
+}

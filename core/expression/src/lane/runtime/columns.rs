@@ -145,7 +145,8 @@ impl<'a> Runner<'a> {
                     self.vectors[d].literal = value.as_ref().clone().into();
                     continue;
                 }
-                Op::Read(slot, _) if b.addressed(*slot) => {
+                Op::Read(slot, mode) if b.addressed(*slot) => {
+                    b.check_records(*slot, *mode, domain, &mut self.faults);
                     if !b.gather(*slot, &mut self.vectors[d].output) {
                         self.vectors[d].location = Location::Input(*slot);
                     }
@@ -161,7 +162,7 @@ impl<'a> Runner<'a> {
                         &mut self.prefixes,
                     ) =>
                 {
-                    continue
+                    continue;
                 }
                 Op::Binary(kind, x, y) => {
                     let (dst, src) = self.vectors.split_at_mut(d + 1);

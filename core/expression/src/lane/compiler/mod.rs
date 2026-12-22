@@ -6,7 +6,9 @@ use crate::lexer::{ArithmeticOperator as A, Bracket, Lexer, LogicalOperator as L
 use crate::parser::{Node, Parser};
 use crate::{ExpressionKind, IsolateError, Variable};
 use bumpalo::Bump;
-use rust_decimal::prelude::ToPrimitive;
+use rust_decimal::{Decimal, prelude::ToPrimitive};
+use std::ops::Bound;
+pub type DecimalRange = (Bound<Decimal>, Bound<Decimal>);
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Access {
@@ -27,11 +29,21 @@ pub struct Dependency {
     pub original: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct ExpressionStep {
+    pub expression: std::sync::Arc<str>,
+    pub repeated: bool,
+    pub values: Vec<Variable>,
+    pub(super) id: u32,
+}
+
 pub struct Program {
+    pub(super) steps: Vec<ExpressionStep>,
     pub(super) body: Block,
     pub(super) count: usize,
     pub(super) dollar: Option<Slot>,
     pub(super) ordered: bool,
+    observable: bool,
     pub(super) mutable_aliases: bool,
     slots: Slots,
     dependencies: Vec<Dependency>,
@@ -45,16 +57,36 @@ impl Program {
         Self::compile(source, ExpressionKind::Unary)
     }
     pub fn compile(source: &str, kind: ExpressionKind) -> Result<Self, IsolateError> {
+        Self::build(source, kind, false)
+    }
+    /// Preserve instruction locations for optional observation of the
+    /// intermediate results actually produced by a graph assignment.
+    pub fn standard_with_steps(source: &str) -> Result<Self, IsolateError> {
+        Self::build(source, ExpressionKind::Standard, true)
+    }
+    pub fn has_steps(&self) -> bool {
+        !self.steps.is_empty()
+    }
+    fn build(source: &str, kind: ExpressionKind, steps: bool) -> Result<Self, IsolateError> {
         let arena = Bump::new();
         let mut lexer = Lexer::new();
         let tokens = lexer.tokenize(&arena, source)?;
         let parser = Parser::try_new(&tokens, &arena)?;
+        let parser = if steps {
+            parser.with_metadata()
+        } else {
+            parser
+        };
         let parsed = match kind {
             ExpressionKind::Standard => parser.standard().parse(),
             ExpressionKind::Unary => parser.unary().parse(),
         };
         parsed.error()?;
-        let mut c = Compiler::default();
+        let mut c = Compiler {
+            source,
+            metadata: parsed.metadata,
+            ..Default::default()
+        };
         let dollar = if kind == ExpressionKind::Unary {
             let slot = c.slots.intern("$");
             c.note(Access::Read(slot), false);
@@ -62,14 +94,19 @@ impl Program {
         } else {
             None
         };
-        let body = c.block(parsed.root)?;
+        let mut body = c.block(parsed.root)?;
+        if let Some(last) = body.code.last_mut() {
+            last.step = 0
+        }
         Ok(Self {
+            steps: c.steps,
             body,
             dollar,
             count: c.peak,
             slots: c.slots,
             dependencies: c.dependencies,
             ordered: c.ordered,
+            observable: c.observable,
             mutable_aliases: c.mutable_aliases,
         })
     }
@@ -89,6 +126,94 @@ impl Program {
             .iter()
             .filter(|d| matches!(d.access, Access::Write(_)))
     }
+    pub fn ordered(&self) -> bool {
+        self.ordered
+    }
+    /// Reads an external clock or random source. Assignment alone needs
+    /// ordered evaluation inside Lane but has no cross-request effect.
+    pub fn observable(&self) -> bool {
+        self.observable
+    }
+    /// A compiled scalar literal, with no reads or effects.
+    pub fn literal(&self) -> Option<&Variable> {
+        match self.body.code.as_slice() {
+            [
+                Instruction {
+                    op: Op::Literal(v), ..
+                },
+            ] if self.dollar.is_none() => Some(v),
+            _ => None,
+        }
+    }
+    /// A single exact comparison against a static address, including unary $.
+    pub fn equality(&self) -> Option<(Slot, &Variable)> {
+        use crate::lexer::ComparisonOperator::Equal;
+        let [a, b, cmp] = self.body.code.as_slice() else {
+            return None;
+        };
+        if !matches!(cmp.op, Op::Binary(Operator::Comparison(Equal), _, _)) {
+            return None;
+        }
+        match (&a.op, &b.op) {
+            (Op::Read(s, _), Op::Literal(v)) | (Op::Literal(v), Op::Read(s, _)) => Some((*s, v)),
+            _ => None,
+        }
+    }
+    /// Extract a comparison only when the entire instruction sequence is
+    /// a static numeric test. Other cell types must still go through Lane.
+    pub fn numeric_range(&self) -> Option<(Slot, DecimalRange)> {
+        Block::range(&self.body.code)
+    }
+    pub fn projection(&self) -> Option<Slot> {
+        match self.body.code.as_slice() {
+            [
+                Instruction {
+                    op: Op::Read(slot, _),
+                    ..
+                },
+            ] if self.dollar.is_none() => Some(*slot),
+            _ => None,
+        }
+    }
+    /// A closed expression guaranteed to complete without observing or
+    /// mutating its input. A bounded draw still requires ordered execution.
+    pub fn unconditional(&self) -> bool {
+        if self.literal().is_some() {
+            return true;
+        }
+        let [a, b] = self.body.code.as_slice() else {
+            return false;
+        };
+        matches!((&a.op,&b.op),(Op::Literal(v),Op::Call(call,_)) if call.is_draw() &&
+            matches!(v.as_ref(),Variable::Number(n) if n.round().to_i64().is_some_and(|max|max>=0)))
+    }
+    /// A single field whose successful integer read proves the whole
+    /// expression can run without a row fault. Integer addition/subtraction
+    /// with an i64 literal and multiplication by a small integer fit Decimal.
+    pub fn total_integer_input(&self) -> Option<Slot> {
+        let [a, b, c] = self.body.code.as_slice() else {
+            return None;
+        };
+        let (s, n) = match (&a.op, &b.op) {
+            (Op::Read(s, _), Op::Literal(n)) | (Op::Literal(n), Op::Read(s, _)) => (*s, n),
+            _ => return None,
+        };
+        let Variable::Number(n) = n.as_ref() else {
+            return None;
+        };
+        if !n.is_integer() {
+            return None;
+        }
+        match c.op {
+            Op::Binary(Operator::Arithmetic(A::Add | A::Subtract), _, _)
+                if n.to_i64().is_some() =>
+            {
+                Some(s)
+            }
+            Op::Binary(Operator::Arithmetic(A::Multiply), _, _) if n.to_i32().is_some() => Some(s),
+            _ => None,
+        }
+    }
     pub fn registers(&self) -> usize {
         self.count
     }
@@ -106,7 +231,104 @@ pub(super) struct Block {
     pub code: Vec<Instruction>,
     pub result: Reg,
 }
+impl Block {
+    fn number(code: &mut &[Instruction]) -> Option<Decimal> {
+        let (head, rest) = code.split_first()?;
+        let Op::Literal(v) = &head.op else {
+            return None;
+        };
+        let Variable::Number(n) = **v else {
+            return None;
+        };
+        *code = rest;
+        if let [Instruction { op: Op::Neg(_), .. }, tail @ ..] = rest {
+            *code = tail;
+            Some(-n)
+        } else {
+            Some(n)
+        }
+    }
+    fn range(mut code: &[Instruction]) -> Option<(Slot, DecimalRange)> {
+        use crate::lexer::ComparisonOperator as C;
+        use Bound::{Excluded as E, Included as I, Unbounded as U};
+        let (last, prefix) = code.split_last()?;
+        if let Op::Branch(_, branch) = &last.op {
+            let Branch::Short(L::And, rhs) = branch.as_ref() else {
+                return None;
+            };
+            let (a, left) = Self::range(prefix)?;
+            let (b, right) = Self::range(&rhs.code)?;
+            if a != b {
+                return None;
+            }
+            return match (left, right) {
+                ((lo, U), (U, hi)) | ((U, hi), (lo, U)) => Some((a, (lo, hi))),
+                _ => None,
+            };
+        }
+        let Op::Binary(Operator::Comparison(op), _, _) = last.op else {
+            return None;
+        };
+        code = prefix;
+        let reverse = !matches!(code.first()?.op, Op::Read(..));
+        let left = if reverse {
+            Some(Self::number(&mut code)?)
+        } else {
+            None
+        };
+        let [
+            Instruction {
+                op: Op::Read(s, _), ..
+            },
+            rest @ ..,
+        ] = code
+        else {
+            return None;
+        };
+        code = rest;
+        let n = match left {
+            Some(v) => v,
+            None => Self::number(&mut code)?,
+        };
+        if op == C::In && !reverse {
+            let high = Self::number(&mut code)?;
+            let [
+                Instruction {
+                    op: Op::Interval(l, r, _, _),
+                    ..
+                },
+            ] = code
+            else {
+                return None;
+            };
+            let lo = match l {
+                Bracket::LeftParenthesis => E(n),
+                Bracket::LeftSquareBracket => I(n),
+                _ => return None,
+            };
+            let hi = match r {
+                Bracket::RightParenthesis => E(high),
+                Bracket::RightSquareBracket => I(high),
+                _ => return None,
+            };
+            return Some((*s, (lo, hi)));
+        }
+        if !code.is_empty() {
+            return None;
+        }
+        let bounds = match (op, reverse) {
+            (C::LessThan, false) | (C::GreaterThan, true) => (U, E(n)),
+            (C::LessThanOrEqual, false) | (C::GreaterThanOrEqual, true) => (U, I(n)),
+            (C::GreaterThan, false) | (C::LessThan, true) => (E(n), U),
+            (C::GreaterThanOrEqual, false) | (C::LessThanOrEqual, true) => (I(n), U),
+            (C::Equal, _) => (I(n), I(n)),
+            _ => return None,
+        };
+        Some((*s, bounds))
+    }
+}
 pub(super) struct Instruction {
+    pub step: u32,
     pub dst: Reg,
     pub op: Op,
 }
@@ -119,6 +341,7 @@ pub(super) enum Lookup {
 }
 
 pub(super) struct Iteration {
+    pub map_step: u32,
     pub input: Reg,
     pub kind: Loop,
     pub scope: Slot,
@@ -155,6 +378,15 @@ pub(super) enum Branch {
 
 #[derive(Default)]
 struct Compiler<'a> {
+    source: &'a str,
+    metadata: Option<
+        std::collections::HashMap<
+            usize,
+            crate::parser::NodeMetadata,
+            nohash_hasher::BuildNoHashHasher<usize>,
+        >,
+    >,
+    steps: Vec<ExpressionStep>,
     slots: Slots,
     dependencies: Vec<Dependency>,
     scopes: Vec<(Slot, Option<&'a str>)>,
@@ -163,10 +395,30 @@ struct Compiler<'a> {
     next: usize,
     peak: usize,
     ordered: bool,
+    observable: bool,
     mutable_aliases: bool,
 }
 type ResultReg = Result<Reg, Error>;
 impl<'a> Compiler<'a> {
+    fn step(&mut self, n: &Node) -> u32 {
+        let Some(metadata) = &self.metadata else {
+            return 0;
+        };
+        let Some(m) = metadata.get(&(n as *const _ as usize)) else {
+            return 0;
+        };
+        let Some(text) = self.source.get(m.span.0 as usize..m.span.1 as usize) else {
+            return 0;
+        };
+        let id = self.steps.len() as u32 + 1;
+        self.steps.push(ExpressionStep {
+            expression: text.into(),
+            repeated: !self.scopes.is_empty(),
+            id,
+            values: Vec::new(),
+        });
+        id
+    }
     fn scope(&self) -> Slot {
         self.scopes.last().map_or(Slot::ROOT, |s| s.0)
     }
@@ -203,7 +455,7 @@ impl<'a> Compiler<'a> {
     }
     fn emit(&mut self, op: Op, code: &mut Vec<Instruction>) -> Reg {
         let dst = self.reserve();
-        code.push(Instruction { dst, op });
+        code.push(Instruction { dst, op, step: 0 });
         dst
     }
     #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
@@ -247,6 +499,22 @@ impl<'a> Compiler<'a> {
     fn node(&mut self, n: &'a Node<'a>, code: &mut Vec<Instruction>) -> ResultReg {
         let dst = self.reserve();
         let mark = self.next;
+        let step = if self.metadata.is_some()
+            && matches!(
+                n,
+                Node::Binary { .. }
+                    | Node::FunctionCall { .. }
+                    | Node::MethodCall { .. }
+                    | Node::Conditional { .. }
+                    | Node::Array(_)
+                    | Node::Object(_)
+                    | Node::Slice { .. }
+                    | Node::Member { .. }
+            ) {
+            self.step(n)
+        } else {
+            0
+        };
         let op = match n {
             Node::Null => Op::Literal(Box::new(Variable::Null)),
             Node::Bool(b) => Op::Literal(Box::new(Variable::Bool(*b))),
@@ -266,6 +534,7 @@ impl<'a> Compiler<'a> {
                     if let Some(Instruction {
                         dst: prev,
                         op: Op::Read(slot, lookup),
+                        ..
                     }) = code.last()
                     {
                         if prev.index() + 1 == dst.index() && *slot == s && *lookup == mode {
@@ -300,7 +569,7 @@ impl<'a> Compiler<'a> {
                     _ => {
                         return Err(Error::UnknownUnaryOperator {
                             operator: operator.to_string(),
-                        })
+                        });
                     }
                 }
             }
@@ -323,7 +592,7 @@ impl<'a> Compiler<'a> {
                     _ => {
                         return Err(Error::UnknownBinaryOperator {
                             operator: operator.to_string(),
-                        })
+                        });
                     }
                 }
             }
@@ -409,17 +678,25 @@ impl<'a> Compiler<'a> {
                     kind,
                     FunctionKind::Internal(F::Rand | F::Date) | FunctionKind::Deprecated(_)
                 ) {
+                    self.observable = true;
                     self.ordered = true
                 }
                 if let (
                     FunctionKind::Internal(F::Sum),
-                    [Node::FunctionCall {
-                        kind: FunctionKind::Closure(Loop::Map),
-                        arguments: inner,
-                    }],
+                    [
+                        Node::FunctionCall {
+                            kind: FunctionKind::Closure(Loop::Map),
+                            arguments: inner,
+                        },
+                    ],
                 ) = (kind, *arguments)
                 {
-                    self.iteration(Loop::Map, inner, true, code)?
+                    let map_step = self.step(arguments[0]);
+                    let mut op = self.iteration(Loop::Map, inner, true, code)?;
+                    if let Op::Iterate(it) = &mut op {
+                        it.map_step = map_step
+                    }
+                    op
                 } else {
                     Op::Call(Box::new(call), self.args(arguments, code)?)
                 }
@@ -438,7 +715,15 @@ impl<'a> Compiler<'a> {
             Node::Error { .. } => return Err(Error::UnexpectedErrorNode),
         };
         self.next = mark;
-        code.push(Instruction { dst, op });
+        let step = if matches!(op, Op::Read(..))
+            && step > 0
+            && !self.steps[step as usize - 1].expression.contains('[')
+        {
+            0
+        } else {
+            step
+        };
+        code.push(Instruction { dst, op, step });
         Ok(dst)
     }
     fn iteration(
@@ -476,6 +761,7 @@ impl<'a> Compiler<'a> {
             _ => false,
         });
         Ok(Op::Iterate(Box::new(Iteration {
+            map_step: 0,
             kind,
             input,
             body,

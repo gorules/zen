@@ -195,7 +195,7 @@ impl Isolate {
 }
 
 /// Errors which happen within isolate or during evaluation
-#[derive(Debug, Error)]
+#[derive(Debug, Error, Clone)]
 pub enum IsolateError {
     #[error("Lexer error: {source}")]
     LexerError { source: LexerError },

@@ -1,0 +1,1482 @@
+use serde_json::{json, Value};
+use std::sync::Arc;
+use zen_engine::{
+    compiled::{Column, Columns, Trace, Version, View},
+    loader::MemoryLoader,
+    model::{DecisionContent, GraphContent},
+    Decision, DecisionEngine, EvaluationOptions, Variable,
+};
+
+fn graph(kind: &str, content: Value) -> GraphContent {
+    serde_json::from_value(json!({"nodes":[{"id":"input","name":"input","type":"inputNode"},{"id":"calc","name":"calc","type":kind,"content":content},{"id":"output","name":"output","type":"outputNode"}],"edges":[{"id":"a","sourceId":"input","targetId":"calc"},{"id":"b","sourceId":"calc","targetId":"output"}]})).unwrap()
+}
+fn expression(value: &str) -> GraphContent {
+    graph(
+        "expressionNode",
+        json!({"expressions":[{"id":"x","key":"cost","value":value}]}),
+    )
+}
+fn traced() -> EvaluationOptions {
+    EvaluationOptions {
+        trace: true,
+        ..Default::default()
+    }
+}
+#[tokio::test]
+async fn lane_columns_and_repeated_rows() {
+    let decision = Decision::from(expression("price * count"));
+    let plan = decision.prepare().await.unwrap();
+    let data = Columns::new(3)
+        .with("price", Column::I64(&[2, 3, 4]))
+        .with("count", Column::I64(&[4, 5, 6]));
+    let mut run = plan.session();
+    run.run(&data, Default::default()).await;
+    assert!(matches!(run.column("cost"), Some(Column::I64([8, 15, 24]))));
+    run.run(View::from(&data).select(&[2, 0, 2]), traced())
+        .await;
+    for (i, cost) in [24, 8, 24].into_iter().enumerate() {
+        assert_eq!(Value::from(run.result(i).unwrap()), json!({"cost":cost}));
+        assert_eq!(
+            run.trace(i).unwrap().document(false)["nodes"][1]["results"]["cost"],
+            cost
+        );
+    }
+}
+#[tokio::test]
+async fn graph_matches_v1_and_keeps_faults_local() {
+    let data = vec![
+        json!({"v":2}),
+        json!({"v":false}),
+        json!({"v":1.25}),
+        json!({}),
+    ];
+    let decision = Decision::from(graph(
+        "expressionNode",
+        json!({"expressions":[{"id":"a","key":"x","value":"v+1"},{"id":"b","key":"y","value":"$.x*2"}]}),
+    ));
+    let plan = decision.prepare().await.unwrap();
+    let mut run = plan.session();
+    for opts in [traced(), EvaluationOptions::default()] {
+        run.run(&data, opts).await;
+        for (i, v) in data.iter().enumerate() {
+            let expected = decision
+                .evaluate(v.into())
+                .await
+                .map(|r| Value::from(r.result))
+                .map_err(|e| e.to_string());
+            let actual = run.result(i).map(Value::from).map_err(|e| e.to_string());
+            assert_eq!(actual, expected);
+        }
+    }
+    let response = decision
+        .with_version(Version::V2)
+        .evaluate_with_opts(data[0].clone().into(), traced())
+        .await
+        .unwrap();
+    assert_eq!(json!(response)["trace"]["version"], 1)
+}
+#[tokio::test]
+async fn flattened_calls_and_reuse() {
+    let loader = Arc::new(MemoryLoader::default());
+    loader.add("child", expression("price * 2"));
+    loader.add(
+        "main",
+        graph(
+            "decisionNode",
+            json!({"key":"child","executionMode":"loop","inputField":"items","outputPath":"lines"}),
+        ),
+    );
+    let engine = DecisionEngine::default().with_loader(loader);
+    let p = engine.prepare("main", &[]).await.unwrap();
+    let data = vec![
+        json!({"items":[{"price":3},{"price":4}]}),
+        json!({"items":[]}),
+        json!({"items":[{"price":5}]}),
+    ];
+    let mut run = p.session();
+    run.enable_diagnostics(true);
+    for trace in [false, true] {
+        run.run(
+            &data,
+            EvaluationOptions {
+                trace,
+                ..Default::default()
+            },
+        )
+        .await;
+        for (i, input) in data.iter().enumerate() {
+            let v1 = engine.evaluate("main", input.into()).await.unwrap().result;
+            assert_eq!(json!(run.result(i).unwrap()), json!(v1))
+        }
+        assert_eq!(run.diagnostics().unwrap().widths, [3]);
+    }
+    assert_eq!(run.diagnostics().unwrap().reused_frames, 1)
+}
+#[tokio::test]
+async fn policy_import_and_goals() {
+    let loader = Arc::new(MemoryLoader::default());
+    for (name, doc) in [
+        (
+            "base",
+            json!({"blocks":[{"id":"model","type":"dataModel","props":{"data":{"name":"person","properties":[{"id":"p","name":"age","type":"number"}]}}},{"id":"first","type":"expression","props":{"data":{"key":"person.next","value":"person.age + 1"}}}]}),
+        ),
+        (
+            "main",
+            json!({"imports":["base"],"blocks":[{"id":"second","type":"expression","props":{"data":{"key":"person.adult","value":"person.next >= 18"}}}]}),
+        ),
+    ] {
+        loader.add(
+            name,
+            serde_json::from_value::<DecisionContent>(doc).unwrap(),
+        );
+    }
+    let engine = DecisionEngine::default().with_loader(loader);
+    let plan = engine
+        .prepare("main", &["person.adult".into()])
+        .await
+        .unwrap();
+    let data = vec![
+        json!({"person":{"age":12}}),
+        json!({"person":{"age":17}}),
+        json!({"person":{}}),
+    ];
+    let mut run = plan.session();
+    run.run(&data, traced()).await;
+    for (i, v) in data.iter().enumerate() {
+        let v1 = engine.evaluate("main", Variable::from(v)).await;
+        assert_eq!(
+            v1.map(|v| json!(v.result)).map_err(|e| e.to_string()),
+            run.result(i).map(|v| json!(v)).map_err(|e| e.to_string())
+        )
+    }
+    assert_eq!(
+        run.trace(0).unwrap().document(false)["executions"][0]["policy"],
+        "base"
+    );
+}
+
+#[test]
+fn checked_envelope() {
+    let mut doc =
+        json!({"version":1,"kind":"graph","nodes":[{"id":"x","output":{"$redacted":true}}]});
+    assert!(Trace::validate(&doc).is_err());
+    doc["requires"] = json!(["redacted"]);
+    Trace::validate(&doc).unwrap();
+    doc["nodes"][0]["output"]["extra"] = json!("x");
+    assert!(Trace::validate(&doc).is_err());
+}
+
+fn chain(nodes: Vec<Value>, edges: &[(&str, &str, Option<&str>)]) -> Decision {
+    let edges: Vec<_> = edges
+        .iter()
+        .enumerate()
+        .map(
+            |(i, (s, t, h))| json!({"id":i.to_string(),"sourceId":s,"targetId":t,"sourceHandle":h}),
+        )
+        .collect();
+    Decision::from(
+        serde_json::from_value::<GraphContent>(json!({"nodes":nodes,"edges":edges})).unwrap(),
+    )
+}
+fn calc(id: &str, expression: &str) -> Value {
+    json!({"id":id,"name":id,"type":"expressionNode","content":{"expressions":[{"id":id,"key":"cost","value":expression}]}})
+}
+fn input_node() -> Value {
+    json!({"id":"i","name":"input","type":"inputNode"})
+}
+fn output_node() -> Value {
+    json!({"id":"o","name":"output","type":"outputNode"})
+}
+
+#[tokio::test]
+async fn rejoin_keeps_columns() {
+    let route = json!({"id":"s","name":"s","type":"switchNode","content":{"hitPolicy":"first","statements":[{"id":"yes","condition":"price>2"},{"id":"no","condition":""}]}});
+    let d = chain(
+        vec![
+            input_node(),
+            route,
+            calc("a", "price+1"),
+            calc("b", "price*2"),
+            calc("after", "cost+3"),
+            output_node(),
+        ],
+        &[
+            ("i", "s", None),
+            ("s", "a", Some("yes")),
+            ("s", "b", Some("no")),
+            ("a", "after", None),
+            ("b", "after", None),
+            ("after", "o", None),
+        ],
+    );
+    let plan = d.prepare().await.unwrap();
+    let data = Columns::new(4).with("price", Column::I64(&[1, 2, 3, 4]));
+    let mut run = plan.session();
+    run.enable_diagnostics(true);
+    run.run(&data, Default::default()).await;
+    let m = run.diagnostics().unwrap();
+    assert_eq!(m.widths, [2, 2, 4]);
+    assert_eq!(m.lookups, 4);
+    assert_eq!((m.joined_fields, m.records), (1, 0));
+    assert!(m.typed_reads >= 3);
+    for (i, n) in [5, 7, 7, 8].iter().enumerate() {
+        assert_eq!(json!(run.result(i).unwrap()), json!({"cost":n}))
+    }
+}
+
+#[tokio::test]
+async fn list_domains_and_outer_history() {
+    let mut a = calc("a", "price * 2");
+    let mut b = calc("b", "cost + $nodes.input.fee");
+    for node in [&mut a, &mut b] {
+        node["content"]["executionMode"] = json!("loop");
+        node["content"]["inputField"] = json!("items");
+        node["content"]["outputPath"] = json!("items");
+    }
+    let d = chain(
+        vec![input_node(), a, b, output_node()],
+        &[("i", "a", None), ("a", "b", None), ("b", "o", None)],
+    );
+    let plan = d.prepare().await.unwrap();
+    let items = Columns::new(3).with("price", Column::I64(&[3, 5, 7]));
+    let children = Column::Struct(&items);
+    let data = Columns::new(3)
+        .with("items", Column::List(&[0, 2, 2, 3], &children))
+        .with("fee", Column::I64(&[10, 20, 30]));
+    let mut run = plan.session();
+    run.enable_diagnostics(true);
+    run.run(&data, Default::default()).await;
+    let m = run.diagnostics().unwrap();
+    assert_eq!(m.widths, [3, 3]);
+    assert_eq!((m.list_domains, m.records, m.histories), (2, 0, 0));
+    for (i, list) in [
+        json!([{"cost":16},{"cost":20}]),
+        json!([]),
+        json!([{"cost":44}]),
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert_eq!(json!(run.result(i).unwrap()), json!({"items":list}))
+    }
+}
+
+#[tokio::test]
+async fn history_is_demanded_by_paths() {
+    for (source, result) in [
+        ("$nodes.input.price + 1", json!(4)),
+        ("'$nodes'", json!("$nodes")),
+    ] {
+        let plan = Decision::from(expression(source)).prepare().await.unwrap();
+        let value = json!({"price":3});
+        let mut run = plan.session();
+        run.enable_diagnostics(true);
+        run.run(&value, Default::default()).await;
+        assert_eq!(json!(run.result(0).unwrap())["cost"], result);
+        assert_eq!(run.diagnostics().unwrap().histories, 0)
+    }
+}
+#[tokio::test]
+async fn ordered_writes_scale_linearly() {
+    for n in [512, 1024] {
+        let plan = Decision::from(expression("rand(100) + price"))
+            .prepare()
+            .await
+            .unwrap();
+        let price = vec![3; n];
+        let data = Columns::new(n).with("price", Column::I64(&price));
+        let mut run = plan.session();
+        run.enable_diagnostics(true);
+        run.run(&data, Default::default()).await;
+        assert!(run.result(n - 1).is_ok());
+        let stats = run.diagnostics().unwrap();
+        assert_eq!(stats.widths.iter().sum::<usize>(), n);
+        assert!(stats.copied <= n * 2);
+    }
+}
+#[tokio::test]
+async fn shares_code_without_reusing_draws_or_local_versions() {
+    let plan=Decision::from(graph("expressionNode",json!({"expressions":[
+        {"id":"a","key":"a","value":"rand(100)"},{"id":"b","key":"b","value":"rand(100)"},
+        {"id":"c","key":"c","value":"1"},{"id":"d","key":"c","value":"$.c+1"},{"id":"e","key":"c","value":"$.c+1"}
+    ]}))).prepare().await.unwrap();
+    assert_eq!((plan.expression_sites(), plan.unique_expressions()), (5, 3));
+    let rows = vec![json!({}); 512];
+    let mut run = plan.session();
+    run.enable_diagnostics(true);
+    run.run(&rows, Default::default()).await;
+    let stats = run.diagnostics().unwrap();
+    let (ordered, pure) = stats.submissions.split_at(2 * 512);
+    assert_eq!(stats.widths[1024..], [512; 3]);
+    assert!(stats.copied <= 4 * 512);
+    for group in ordered.chunks_exact(2) {
+        assert_eq!(group[0].id, group[1].id);
+        assert!(group.iter().all(|e| e.ordered && e.width == 1));
+        assert_ne!(group[0].site, group[1].site);
+    }
+    assert_eq!(pure[1].id, pure[2].id);
+    assert_ne!(pure[1].reads, pure[2].reads);
+    assert_eq!(json!(run.result(511).unwrap())["c"], 3);
+}
+
+#[tokio::test]
+async fn stable_table_tests_reuse_only_evaluated_rows() {
+    let plan=Decision::from(graph("decisionTableNode",json!({"inputs":[{"id":"x"}],"outputs":[{"id":"v","field":"v"}],"hitPolicy":"first","rules":[
+        {"_id":"a","x":"x + 0 > 0","v":"1 +"},
+        {"_id":"b","x":"x + 0 > 0","v":"42"},
+        {"_id":"c","x":"","v":"0"}
+    ]}))).prepare().await.unwrap();
+    let rows = [json!({"x":-1}), json!({"x":1})];
+    let mut run = plan.session();
+    run.enable_diagnostics(true);
+    run.run(&rows[..], traced()).await;
+    assert_eq!(plan.expression_sites(), 5);
+    assert_eq!(plan.unique_expressions(), 4);
+    assert_eq!(run.diagnostics().unwrap().reused_tests, 2);
+    assert_eq!(json!(run.result(1).unwrap()), json!({"v":42}));
+    assert_eq!(json!(run.result(0).unwrap()), json!({"v":0}));
+}
+
+#[tokio::test]
+async fn sibling_predecessor_reached_through_a_join() {
+    let switch = json!({"id":"route","name":"route","type":"switchNode","content":{"hitPolicy":"collect","statements":[{"id":"one","condition":"left"},{"id":"two","condition":"right"}]}});
+    let d = chain(
+        vec![
+            input_node(),
+            switch,
+            calc("x", "price"),
+            calc("y", "price"),
+            calc("join", "cost+1"),
+            output_node(),
+        ],
+        &[
+            ("i", "route", None),
+            ("route", "x", Some("one")),
+            ("x", "o", None),
+            ("route", "y", Some("two")),
+            ("y", "join", None),
+            ("join", "o", None),
+            ("x", "join", None),
+        ],
+    );
+    let plan = d.prepare().await.unwrap();
+    let rows = vec![
+        json!({"left":true,"right":false,"price":1}),
+        json!({"left":false,"right":true,"price":2}),
+        json!({"left":true,"right":true,"price":3}),
+    ];
+    let mut run = plan.session();
+    run.run(&rows, Default::default()).await;
+    for (i, row) in rows.iter().enumerate() {
+        let expected = d.evaluate(row.into()).await.unwrap();
+        assert_eq!(json!(run.result(i).unwrap()), json!(expected.result));
+    }
+}
+
+fn dispatch_table(rules: Vec<Value>, mode: &str) -> Decision {
+    Decision::from(graph(
+        "decisionTableNode",
+        json!({"inputs":[{"id":"i","field":"x"}],"outputs":[{"id":"v","field":"v"}],"hitPolicy":mode,"rules":rules}),
+    ))
+}
+#[tokio::test]
+async fn dispatch_overlaps_residuals_null_and_rejected_outputs() {
+    for mode in ["first", "collect"] {
+        let mut rules = (0..12)
+            .map(|i| json!({"_id":i.to_string(),"i":format!("{i}.0"),"v":i.to_string()}))
+            .collect::<Vec<_>>();
+        rules.insert(1, json!({"_id":"bad","i":"2","v":"1 +"}));
+        rules.insert(3, json!({"_id":"positive","i":"> 2","v":"x + 100"}));
+        rules.push(json!({"_id":"again","i":"2","v":"22"}));
+        rules.push(json!({"_id":"nil","i":"null","v":"-1"}));
+        rules.push(json!({"_id":"other","i":"","v":"-2"}));
+        let decision = dispatch_table(rules, mode);
+        let plan = decision.prepare().await.unwrap();
+        let data = [
+            json!({"x":4}),
+            json!({"x":2}),
+            json!({}),
+            json!({"x":null}),
+            json!({"x":true}),
+            json!({"x":1.5}),
+        ];
+        let ids = [2, 1, 1, 0, 4, 3, 5];
+        let mut run = plan.session();
+        for options in [traced(), Default::default()] {
+            run.enable_diagnostics(true);
+            run.run(View::from(&data[..]).select(&ids), options).await;
+            assert_eq!(run.diagnostics().unwrap().lookups, ids.len());
+            for (row, &index) in ids.iter().enumerate() {
+                let expected = decision.evaluate((&data[index]).into()).await.unwrap();
+                assert_eq!(
+                    json!(run.result(row).unwrap()),
+                    json!(expected.result),
+                    "{mode} {row}"
+                );
+            }
+        }
+    }
+}
+#[tokio::test]
+async fn dispatch_reuses_dictionary_entries_and_preserves_misses() {
+    let decision = dispatch_table(
+        (0..12)
+            .map(|i| json!({"_id":i.to_string(),"i":format!("'k{i}'"),"v":i.to_string()}))
+            .collect(),
+        "first",
+    );
+    let plan = decision.prepare().await.unwrap();
+    let keys = Column::Text(&["k7", "miss", "k0"]);
+    let data = Columns::new(6).with("x", Column::Dictionary(&[0, 1, 0, 1, 2, 0], &keys));
+    let mut run = plan.session();
+    run.enable_diagnostics(true);
+    run.run(&data, Default::default()).await;
+    assert_eq!(run.diagnostics().unwrap().lookups, 3);
+    assert_eq!(run.diagnostics().unwrap().candidates, 4);
+    for (i, v) in [
+        json!({"v":7}),
+        json!({}),
+        json!({"v":7}),
+        json!({}),
+        json!({"v":0}),
+        json!({"v":7}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(json!(run.result(i).unwrap()), v)
+    }
+}
+#[tokio::test]
+async fn typed_member_domain_keeps_empty_parents() {
+    let loader = Arc::new(MemoryLoader::default());
+    loader.add("main",serde_json::from_value::<DecisionContent>(json!({"blocks":[{"id":"m","type":"dataModel","props":{"data":{"name":"customer","scope":"entity","properties":[{"id":"list","name":"companies","type":"relationship","target":"company","optional":false,"array":true}]}}},{"id":"c","type":"dataModel","props":{"data":{"name":"company","scope":"entity","properties":[{"id":"n","name":"revenue","type":"number","array":false,"optional":false}]}}},{"id":"b","type":"expression","props":{"data":{"key":"company.big","value":"company.revenue > 100"}}}]})).unwrap());
+    let engine = DecisionEngine::default().with_loader(loader);
+    let p = engine.prepare("main", &[]).await.unwrap();
+    let items = Columns::new(3).with("revenue", Column::I64(&[99, 105, 1000]));
+    let item = Column::Struct(&items);
+    let customers = Columns::new(3).with("companies", Column::List(&[0, 2, 2, 3], &item));
+    let input = Columns::new(3).with("customer", Column::Struct(&customers));
+    let mut run = p.session();
+    run.enable_diagnostics(true);
+    run.run(&input, Default::default()).await;
+    assert_eq!(
+        json!(run.result(0).unwrap())["customer"]["companies"][1]["big"],
+        true
+    );
+    assert_eq!(
+        json!(run.result(1).unwrap())["customer"]["companies"],
+        json!([])
+    );
+    assert_eq!(
+        json!(run.result(2).unwrap())["customer"]["companies"][0]["big"],
+        true
+    );
+    let d = run.diagnostics().unwrap();
+    assert_eq!((d.list_domains, d.records), (1, 0), "{d:?}");
+}
+
+#[derive(Debug, Default)]
+struct Calls(std::sync::Mutex<Vec<String>>);
+impl zen_engine::nodes::custom::CustomNodeAdapter for Calls {
+    fn handle(
+        &self,
+        req: zen_engine::nodes::custom::CustomNodeRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = zen_engine::nodes::NodeResult> + '_>>
+    {
+        Box::pin(async move {
+            let value = json!(req.input)["cost"].as_i64().unwrap();
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("{}{value}", req.node.id));
+            if value == 3 {
+                return Err(zen_engine::nodes::NodeError {
+                    node_id: req.node.id,
+                    trace: None,
+                    source: "stopped".into(),
+                });
+            }
+            Ok(zen_engine::nodes::NodeResponse {
+                output: req.input,
+                trace_data: None,
+            })
+        })
+    }
+}
+fn custom(id: &str) -> Value {
+    json!({"id":id,"name":id,"type":"customNode","content":{"kind":"echo","config":{}}})
+}
+#[tokio::test]
+async fn request_order_is_local_and_keeps_row_failures() {
+    for two in [false, true] {
+        let calls = Arc::new(Calls::default());
+        let mut nodes = vec![input_node(), calc("x", "price+1"), custom("A")];
+        if two {
+            nodes.push(custom("B"))
+        }
+        nodes.extend([calc("y", "cost*2"), output_node()]);
+        let edges = nodes
+            .windows(2)
+            .map(|w| {
+                (
+                    w[0]["id"].as_str().unwrap(),
+                    w[1]["id"].as_str().unwrap(),
+                    None,
+                )
+            })
+            .collect::<Vec<_>>();
+        let plan = chain(nodes.clone(), &edges)
+            .with_adapter(calls.clone())
+            .prepare()
+            .await
+            .unwrap();
+        let data = Columns::new(4).with("price", Column::I64(&[0, 1, 2, 3]));
+        let mut run = plan.session();
+        run.enable_diagnostics(true);
+        for opts in [traced(), Default::default()] {
+            run.run(&data, opts).await;
+            let log = std::mem::take(&mut *calls.0.lock().unwrap());
+            assert_eq!(
+                log,
+                if two {
+                    vec!["A1", "B1", "A2", "B2", "A3", "A4", "B4"]
+                } else {
+                    vec!["A1", "A2", "A3", "A4"]
+                }
+            );
+            let d = run.diagnostics().unwrap();
+            assert_eq!(d.widths, [4, 3]);
+            assert_eq!(d.hosts, log.len());
+            assert_eq!(d.records, 0);
+            assert_eq!(json!(run.result(3).unwrap())["cost"], 8);
+            assert!(run.result(2).unwrap_err().to_string().contains("stopped"));
+            if opts.trace {
+                assert_eq!(
+                    run.trace(2).unwrap().document(false)["nodes"]
+                        .as_array()
+                        .unwrap()
+                        .len(),
+                    3
+                )
+            }
+        }
+    }
+}
+#[tokio::test]
+async fn divergent_routes_preserve_order_through_the_merge() {
+    let calls = Arc::new(Calls::default());
+    let route = json!({"id":"s","name":"s","type":"switchNode","content":{"hitPolicy":"first","statements":[{"id":"pos","condition":"cost>0"},{"id":"skip","condition":""}]}});
+    let plan = chain(
+        vec![
+            input_node(),
+            calc("x", "price+1"),
+            route,
+            custom("A"),
+            calc("skip", "cost"),
+            custom("B"),
+            calc("y", "cost*2"),
+            output_node(),
+        ],
+        &[
+            ("i", "x", None),
+            ("x", "s", None),
+            ("s", "A", Some("pos")),
+            ("s", "skip", Some("skip")),
+            ("A", "B", None),
+            ("skip", "B", None),
+            ("B", "y", None),
+            ("y", "o", None),
+        ],
+    )
+    .with_adapter(calls.clone())
+    .prepare()
+    .await
+    .unwrap();
+    let data = Columns::new(4).with("price", Column::I64(&[0, -1, 2, 3]));
+    let mut run = plan.session();
+    run.enable_diagnostics(true);
+    run.run(&data, traced()).await;
+    assert_eq!(
+        *calls.0.lock().unwrap(),
+        ["A1", "B1", "B0", "A3", "A4", "B4"]
+    );
+    assert_eq!(run.diagnostics().unwrap().widths.last(), Some(&3));
+}
+fn js(id: &str, source: &str) -> Value {
+    json!({"id":id,"name":id,"type":"functionNode","content":{"source":source}})
+}
+#[tokio::test]
+async fn js_state_is_scoped_to_the_request_across_calls_and_loop_items() {
+    let source="export function handler(input) { globalThis.n=(globalThis.n||0)+1; return {cost:globalThis.n}; }";
+    let loader = Arc::new(MemoryLoader::default());
+    let nodes = vec![
+        input_node(),
+        js("one", source),
+        js("two", source),
+        output_node(),
+    ];
+    let leaf:GraphContent=serde_json::from_value(json!({"nodes":nodes,"edges":[{"id":"a","sourceId":"i","targetId":"one"},{"id":"b","sourceId":"one","targetId":"two"},{"id":"c","sourceId":"two","targetId":"o"}]})).unwrap();
+    loader.add("leaf", leaf);
+    loader.add(
+        "main",
+        graph(
+            "decisionNode",
+            json!({"key":"leaf","inputField":"items","executionMode":"loop","outputPath":"items"}),
+        ),
+    );
+    let plan = DecisionEngine::default()
+        .with_loader(loader)
+        .prepare("main", &[])
+        .await
+        .unwrap();
+    let rows = vec![
+        json!({"items":[{},{}]}),
+        json!({"items":[]}),
+        json!({"items":[{}]}),
+    ];
+    let mut run = plan.session();
+    run.enable_diagnostics(true);
+    for opts in [traced(), Default::default()] {
+        run.run(&rows, opts).await;
+        assert_eq!(
+            json!(run.result(0).unwrap()),
+            json!({"items":[{"cost":2},{"cost":4}]})
+        );
+        assert_eq!(json!(run.result(2).unwrap()), json!({"items":[{"cost":2}]}));
+        assert_eq!(run.diagnostics().unwrap().runtimes, 2);
+    }
+}
+
+#[tokio::test]
+async fn stateless_js_uses_one_wrapper_and_reuses_only_the_module() {
+    for source in [
+        "export const handler = (input: {x:number}) => ({cost: input.x + 1});",
+        "export async function handler(input){return {cost:input.x+1}}",
+    ] {
+        let plan = Decision::from(graph("functionNode", json!({"source":source})))
+            .prepare()
+            .await
+            .unwrap();
+        let data = Columns::new(3).with("x", Column::I64(&[5, 8, 7]));
+        let mut run = plan.session();
+        run.enable_diagnostics(true);
+        for (i, opts) in [traced(), Default::default()].into_iter().enumerate() {
+            run.run(View::from(&data).select(&[2, 0, 2]), opts).await;
+            assert_eq!(json!(run.result(0).unwrap()), json!({"cost":8}));
+            assert_eq!(json!(run.result(1).unwrap()), json!({"cost":6}));
+            let d = run.diagnostics().unwrap();
+            assert_eq!(
+                (
+                    d.runtimes,
+                    d.contexts,
+                    d.modules,
+                    d.handlers,
+                    d.wrappers,
+                    d.histories
+                ),
+                (1 - i, 1 - i, 1 - i, 3, 1, 0),
+                "{d:?}"
+            );
+        }
+    }
+}
+#[tokio::test]
+async fn js_log_config_history_and_prototypes_are_request_local() {
+    let source = r#"export const handler = async (input, extra) => {
+        Object.prototype.q = (Object.prototype.q || 0) + 1;
+        console.log(input.cost);
+        if(input.cost===3) throw new Error('stop');
+        return {cost:input.$nodes.input.price+extra,trace:config.trace,count:({}).q};
+    }"#;
+    let plan = chain(
+        vec![
+            input_node(),
+            calc("x", "price+1"),
+            js("js", source),
+            output_node(),
+        ],
+        &[("i", "x", None), ("x", "js", None), ("js", "o", None)],
+    )
+    .prepare()
+    .await
+    .unwrap();
+    let data = vec![json!({"price":1}), json!({"price":2}), json!({"price":4})];
+    let mut run = plan.session();
+    run.enable_diagnostics(true);
+    for opts in [traced(), Default::default()] {
+        run.run(&data, opts).await;
+        let d = run.diagnostics().unwrap();
+        assert_eq!((d.wrappers, d.handlers, d.runtimes), (0, 3, 3));
+        assert_eq!(
+            json!(run.result(2).unwrap()),
+            json!({"count":1,"trace":opts.trace,"cost":9})
+        );
+        assert!(run.result(1).unwrap_err().to_string().contains("stop"));
+        if opts.trace {
+            let doc = run.trace(0).unwrap().document(false);
+            assert_eq!(doc["nodes"][2]["log"].as_array().unwrap().len(), 1)
+        }
+    }
+}
+#[tokio::test]
+async fn stateless_conversion_failures_are_per_row() {
+    let d = Decision::from(graph(
+        "functionNode",
+        json!({"source":"export const handler = (input) => ({cost:1/input.x})"}),
+    ));
+    let plan = d.prepare().await.unwrap();
+    let batch = vec![json!({"x":2}), json!({"x":0}), json!({"x":4})];
+    let mut run = plan.session();
+    run.enable_diagnostics(true);
+    run.run(&batch, traced()).await;
+    assert_eq!(run.diagnostics().unwrap().wrappers, 1);
+    for (i, item) in batch.iter().enumerate() {
+        let v1 = d
+            .evaluate(item.into())
+            .await
+            .map(|v| json!(v.result))
+            .map_err(|e| e.to_string());
+        assert_eq!(
+            run.result(i).map(|v| json!(v)).map_err(|e| e.to_string()),
+            v1
+        );
+    }
+}
+
+#[tokio::test]
+async fn indexed_ranges_follow_lane_for_endpoints_and_overlaps() {
+    let patterns = [
+        "x + 1 == 7",
+        "< -2",
+        "<= -2",
+        "(-2..0.1]",
+        "[0.1..2)",
+        "> 0 and < 3",
+        "1.5",
+        ">= 3",
+        "> 3",
+        "",
+    ];
+    let rows: Vec<_> = [
+        json!(-5),
+        json!(-2),
+        json!(-1.01),
+        json!(0.1),
+        json!(1.5),
+        json!(2),
+        json!(3),
+        json!(6),
+        json!(null),
+        json!("oops"),
+    ]
+    .into_iter()
+    .map(|x| json!({"x":x}))
+    .collect();
+    for mode in ["collect", "first"] {
+        let rules=patterns.iter().enumerate().map(|(i,p)|json!({"_id":i.to_string(),"i":p,"v":if i==2{"1 +".to_string()}else{i.to_string()}})).collect();
+        let d = dispatch_table(rules, mode);
+        let p = d.prepare().await.unwrap();
+        let mut run = p.session();
+        run.enable_diagnostics(true);
+        for opts in [traced(), Default::default()] {
+            run.run(&rows, opts).await;
+            let stats = run.diagnostics().unwrap();
+            assert_eq!(stats.exceptional, 2);
+            for (i, v) in rows.iter().enumerate() {
+                let expected = d.evaluate(v.into()).await.unwrap();
+                assert_eq!(
+                    json!(run.result(i).unwrap()),
+                    json!(expected.result),
+                    "{mode} {v}"
+                );
+            }
+        }
+    }
+}
+#[tokio::test]
+async fn one_exception_does_not_split_the_regular_domain() {
+    let d = dispatch_table(
+        (0..16)
+            .map(|i| json!({"_id":i.to_string(),"i":format!("[{i}..{})",i+1),"v":"x+1"}))
+            .collect(),
+        "first",
+    );
+    let p = d.prepare().await.unwrap();
+    for bad in [0, 503, 1023] {
+        let mut keys: Vec<_> = (0..1024).map(|v| json!(v % 16)).collect();
+        keys[bad] = json!("irregular");
+        let data = Columns::new(1024).with("x", Column::Json(&keys));
+        let mut run = p.session();
+        run.enable_diagnostics(true);
+        run.run(&data, Default::default()).await;
+        let stats = run.diagnostics().unwrap();
+        assert_eq!(stats.exceptional, 1);
+        assert_eq!(stats.candidates, 1023 + 16);
+        assert_eq!(stats.widths.iter().filter(|&&w| w == 1023).count(), 1);
+        assert_eq!(stats.widths.iter().filter(|&&w| w == 1).count(), 17);
+        for r in 0..1024 {
+            assert_eq!(
+                json!(run.result(r).unwrap()),
+                if r == bad {
+                    json!({})
+                } else {
+                    json!({"v":r%16+1})
+                },
+                "r={r} bad={bad}"
+            );
+        }
+    }
+}
+#[tokio::test]
+async fn policy_dispatch_observes_failed_cells_after_first_hit() {
+    let loader = Arc::new(MemoryLoader::default());
+    let table = json!({"inputs":[{"id":"x","field":"order.x"}],"outputs":[{"id":"v","field":"order.v"}],"hitPolicy":"first","rules":[{"_id":"a","x":">= 0","v":"1"},{"_id":"b","x":"> 4","v":"2"},{"_id":"c","x":"","v":"3"}]});
+    loader.add("main",serde_json::from_value::<DecisionContent>(json!({"blocks":[{"id":"m","type":"dataModel","props":{"data":{"name":"order","scope":"entity","properties":[{"id":"x","name":"x","type":"number","array":false,"optional":false}]}}},{"id":"t","type":"decisionTable","props":{"data":table}}]})).unwrap());
+    let engine = DecisionEngine::default().with_loader(loader);
+    let p = engine.prepare("main", &[]).await.unwrap();
+    let data = vec![
+        json!({"order":{"x":0}}),
+        json!({"order":{"x":5}}),
+        json!({"order":{"x":-1}}),
+    ];
+    let mut run = p.session();
+    run.enable_diagnostics(true);
+    run.run(&data, traced()).await;
+    let stats = run.diagnostics().unwrap();
+    assert_eq!((stats.trace_cells, stats.widths.len()), (9, 0));
+    for (i, x) in data.iter().enumerate() {
+        assert_eq!(
+            json!(run.result(i).unwrap()),
+            json!(engine.evaluate("main", x.into()).await.unwrap().result)
+        );
+    }
+    for (i, cells) in [json!({"1":[0]}), Value::Null, json!({"0":[0],"1":[0]})]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(
+            run.trace(i).unwrap().document(false)["executions"][0]["failedCells"],
+            cells
+        );
+    }
+}
+
+#[tokio::test]
+async fn mutable_aliases_are_shared_only_within_each_selected_request() {
+    let plan=Decision::from(graph("expressionNode",json!({"passThrough":true,"expressions":[{"id":"a","key":"copy","value":"inp"},{"id":"b","key":"copy.extra","value":"1"}]}))).prepare().await.unwrap();
+    let rows = vec![json!({"inp":{"x":2}})];
+    let mut run = plan.session();
+    run.run(View::from(&rows).select(&[0, 0]), traced()).await;
+    let v = run.result(0).unwrap();
+    assert_eq!(json!(v)["inp"]["extra"], 1);
+    v.dot_insert("copy.extra", Variable::from(json!(42)));
+    assert_eq!(json!(run.result(1).unwrap())["inp"]["extra"], 1);
+    assert_eq!(rows[0], json!({"inp":{"x":2}}));
+    let decision = chain(
+        vec![
+            input_node(),
+            json!({"id":"a","name":"a","type":"expressionNode","content":{"expressions":[{"id":"x","key":"left","value":"inp"},{"id":"y","key":"right","value":"inp"}]}}),
+            js(
+                "js",
+                "export const handler = input => ({same:input.left === input.right})",
+            ),
+            output_node(),
+        ],
+        &[("i", "a", None), ("a", "js", None), ("js", "o", None)],
+    );
+    let plan = decision.prepare().await.unwrap();
+    let mut run = plan.session();
+    run.run(&rows, Default::default()).await;
+    assert_eq!(json!(run.result(0).unwrap())["same"], true);
+}
+
+#[tokio::test]
+async fn prepared_modules_are_lazy_and_respect_skipped_routes() {
+    for (source, compiled) in [
+        (
+            "throw new Error('only at runtime');export function handler(input){return input}",
+            1,
+        ),
+        ("export const handler = (bad", 0),
+    ] {
+        let route = json!({"id":"s","name":"s","type":"switchNode","content":{"hitPolicy":"first","statements":[{"id":"yes","condition":"x > 0"},{"id":"no","condition":""}]}});
+        let d = chain(
+            vec![
+                input_node(),
+                route,
+                js("bad", source),
+                calc("ok", "x+1"),
+                output_node(),
+            ],
+            &[
+                ("i", "s", None),
+                ("s", "bad", Some("yes")),
+                ("s", "ok", Some("no")),
+                ("bad", "o", None),
+                ("ok", "o", None),
+            ],
+        );
+        let p = d.prepare().await.unwrap();
+        assert_eq!(p.compiled_modules(), compiled);
+        let input = vec![json!({"x":0}), json!({"x":1})];
+        let mut run = p.session();
+        run.run(&input, traced()).await;
+        assert_eq!(json!(run.result(0).unwrap()), json!({"cost":1}));
+        assert!(run.result(1).is_err());
+    }
+}
+#[tokio::test]
+async fn scalar_js_batches_booleans_strings_and_nulls_but_isolates_objects() {
+    let source = r#"export const handler = async (i) => {
+        const text = i.text ?? 'none';
+        if (!i.enabled) return {label:'off'};
+        const score = await (i.x * 2);
+        return {label: text + (score > 1 ? '!' : '?'), score};
+    }"#;
+    let d = Decision::from(graph("functionNode", json!({"source":source})));
+    let p = d.prepare().await.unwrap();
+    assert_eq!(p.compiled_modules(), 1);
+    let input = vec![
+        json!({"enabled":true,"text":null,"x":1}),
+        json!({"enabled":false,"text":"hello","x":4}),
+        json!({"enabled":true,"text":"obj","x":[]}),
+        json!({"enabled":true,"text":"on","x":0}),
+    ];
+    let ids = [1, 0, 2, 0, 3];
+    for opts in [traced(), Default::default()] {
+        let mut run = p.session();
+        run.enable_diagnostics(true);
+        run.run(View::from(&input).select(&ids), opts).await;
+        for (r, &i) in ids.iter().enumerate() {
+            let expected = d.evaluate((&input[i]).into()).await.unwrap();
+            assert_eq!(json!(run.result(r).unwrap()), json!(expected.result));
+        }
+        let m = run.diagnostics().unwrap();
+        assert_eq!(
+            (
+                m.wrappers,
+                m.isolated_rows,
+                m.bytecode_loads,
+                m.handlers,
+                m.modules
+            ),
+            (1, 1, 2, 5, 2),
+            "{m:?}"
+        );
+    }
+}
+#[tokio::test]
+async fn mixed_loop_uses_one_bytecode_image_and_stable_positions() {
+    let loader = Arc::new(MemoryLoader::default());
+    let leaf = graph(
+        "functionNode",
+        json!({"source":"export function handler(x){const n=x.value*2;return {value:n}}" }),
+    );
+    loader.add("leaf", leaf);
+    loader.add(
+        "main",
+        graph(
+            "decisionNode",
+            json!({"key":"leaf","inputField":"items","executionMode":"loop","outputPath":"items"}),
+        ),
+    );
+    let p = DecisionEngine::default()
+        .with_loader(loader)
+        .prepare("main", &[])
+        .await
+        .unwrap();
+    let rows = vec![
+        json!({"items":[{"value":1},{"value":[]},{"value":4}]}),
+        json!({"items":[]}),
+        json!({"items":[{"value":8}]}),
+    ];
+    let mut run = p.session();
+    run.enable_diagnostics(true);
+    run.run(&rows, traced()).await;
+    assert_eq!(
+        json!(run.result(0).unwrap())["items"],
+        json!([{"value":2},{"value":0},{"value":8}])
+    );
+    assert_eq!(
+        json!(run.result(2).unwrap())["items"],
+        json!([{"value":16}])
+    );
+    let m = run.diagnostics().unwrap();
+    assert_eq!((m.wrappers, m.isolated_rows, m.handlers), (1, 1, 4));
+}
+
+#[tokio::test]
+async fn members_demand_import_once_per_selected_parent() {
+    for (kind, rule) in [
+        (
+            "match",
+            json!({"key":"company.fee","arms":[{"id":"yes","condition":"company.revenue > 0","value":"customer.factor"},{"id":"no","condition":"","value":"0"}]}),
+        ),
+        (
+            "decisionTable",
+            json!({"inputs":[{"id":"x","field":"company.revenue"}],"outputs":[{"id":"v","field":"company.fee"}],"hitPolicy":"first","rules":[{"_id":"a","x":"> 0","v":"customer.factor"},{"_id":"b","x":"","v":"0"}]}),
+        ),
+    ] {
+        let loader = Arc::new(MemoryLoader::default());
+        let base = json!({"blocks":[{"id":"m","type":"dataModel","props":{"data":{"name":"customer","scope":"entity","properties":[{"id":"list","name":"companies","type":"relationship","target":"company","optional":false,"array":true},{"id":"b","name":"base","type":"number"}]}}},{"id":"c","type":"dataModel","props":{"data":{"name":"company","scope":"entity","properties":[{"id":"n","name":"revenue","type":"number","array":false,"optional":false}]}}},{"id":"f","type":"expression","props":{"data":{"key":"customer.factor","value":"customer.base * 2"}}}]});
+        let main =
+            json!({"imports":["base"],"blocks":[{"id":"s","type":kind,"props":{"data":rule}}]});
+        for (name, doc) in [("base", base), ("main", main)] {
+            loader.add(
+                name,
+                serde_json::from_value::<DecisionContent>(doc).unwrap(),
+            )
+        }
+        let engine = DecisionEngine::default().with_loader(loader);
+        let p = engine
+            .prepare("main", &["company.fee".into()])
+            .await
+            .unwrap();
+        let data = vec![
+            json!({"customer":{"base":4,"companies":[{"revenue":2},{"revenue":1}]}}),
+            json!({"customer":{"base":5,"companies":[{"revenue":0}]}}),
+            json!({"customer":{"base":"invalid","companies":[]}}),
+            json!({"customer":{"base":6,"companies":[{"revenue":4}]}}),
+        ];
+        let mut run = p.session();
+        run.enable_diagnostics(true);
+        for opts in [traced(), Default::default()] {
+            run.run(View::from(&data).select(&[3, 0, 1, 2, 0]), opts)
+                .await;
+            let d = run.diagnostics().unwrap();
+            assert_eq!(d.dependency_widths, [3], "{kind} {d:?}");
+            assert!(d.widths.contains(&3));
+            for (i, fee) in [(0, 12), (1, 8), (2, 0), (4, 8)] {
+                assert_eq!(
+                    json!(run.result(i).unwrap())["customer"]["companies"][0]["fee"],
+                    fee
+                );
+            }
+            assert!(run.result(3).is_err());
+        }
+    }
+}
+
+fn schema_graph(input: Value, output: Value) -> GraphContent {
+    let mut model = expression("price+1");
+    if let zen_engine::model::DecisionNodeKind::InputNode { content } =
+        &mut Arc::make_mut(&mut model.nodes[0]).kind
+    {
+        content.schema = Some(Arc::new(input))
+    }
+    if let zen_engine::model::DecisionNodeKind::OutputNode { content } =
+        &mut Arc::make_mut(&mut model.nodes[2]).kind
+    {
+        content.schema = Some(Arc::new(output))
+    }
+    model
+}
+#[tokio::test]
+async fn validators_preserve_columns_and_fall_back_for_exceptions() {
+    let model = schema_graph(
+        json!({"type":"object","properties":{"price":{"type":"number","minimum":0}},"required":["price"]}),
+        json!({"type":"object","properties":{"cost":{"type":"integer","maximum":10}},"required":["cost"]}),
+    );
+    let loader = Arc::new(MemoryLoader::default());
+    loader.add("child", model);
+    loader.add("main", graph("decisionNode", json!({"key":"child"})));
+    let engine = DecisionEngine::default().with_loader(loader);
+    let plan = engine.prepare("main", &[]).await.unwrap();
+    let entries = Column::I64(&[2, -3, 12, 7]);
+    let data = Columns::new(5).with("price", Column::Dictionary(&[0, 1, 2, 3, 20], &entries));
+    let mut run = plan.session();
+    run.enable_diagnostics(true);
+    for opts in [traced(), Default::default()] {
+        run.run(&data, opts).await;
+        let d = run.diagnostics().unwrap();
+        assert_eq!(
+            (d.validated, d.validation_fallbacks, d.records),
+            (5, 3, 3),
+            "{d:?}"
+        );
+        assert_eq!(d.widths, [3]);
+        for (i, x) in [
+            json!({"price":2}),
+            json!({"price":-3}),
+            json!({"price":12}),
+            json!({"price":7}),
+            json!({}),
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert_eq!(
+                engine
+                    .evaluate("main", x.into())
+                    .await
+                    .map(|r| json!(r.result))
+                    .map_err(|e| e.to_string()),
+                run.result(i).map(|v| json!(v)).map_err(|e| e.to_string())
+            )
+        }
+    }
+    let model = schema_graph(
+        json!({"type":"object","properties":{"date":{"type":"string","format":"date"},"price":{"type":"integer"}}}),
+        json!({"anyOf":[{"type":"object"}]}),
+    );
+    let decision = Decision::from(model);
+    let plan = decision.prepare().await.unwrap();
+    let input = vec![
+        json!({"price":1,"date":"2025-01-01"}),
+        json!({"price":2,"date":null}),
+    ];
+    let mut run = plan.session();
+    run.enable_diagnostics(true);
+    run.run(&input, traced()).await;
+    assert_eq!(run.diagnostics().unwrap().validation_fallbacks, 4);
+    for i in 0..2 {
+        assert_eq!(
+            json!(run.result(i).unwrap()),
+            json!(decision.evaluate((&input[i]).into()).await.unwrap().result)
+        )
+    }
+}
+
+#[tokio::test]
+async fn dynamic_calls_follow_loaded_identity_and_item_boundaries() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use zen_engine::loader::ClosureLoader;
+    let loads = Arc::new(AtomicUsize::new(0));
+    let count = loads.clone();
+    let a = Arc::new(DecisionContent::Graph(Arc::new(expression("price+1"))));
+    let b = Arc::new(DecisionContent::Graph(Arc::new(expression("price*2"))));
+    let loader = Arc::new(ClosureLoader::new(move |_| {
+        let graph = if count.fetch_add(1, Ordering::Relaxed) % 5 < 3 {
+            a.clone()
+        } else {
+            b.clone()
+        };
+        async move { Ok(graph) }
+    }));
+    let p = Decision::from(graph("decisionNode", json!({"key":"late"})))
+        .with_loader(loader)
+        .prepare()
+        .await
+        .unwrap();
+    let data = Columns::new(5).with("price", Column::I64(&[2, 3, 4, 5, 6]));
+    let mut run = p.session();
+    run.enable_diagnostics(true);
+    for opts in [traced(), Default::default()] {
+        run.run(&data, opts).await;
+        let d = run.diagnostics().unwrap();
+        assert_eq!((d.child_loads, d.child_preparations), (5, 2));
+        assert_eq!(d.dynamic_widths, [3, 2]);
+        assert_eq!(d.widths, [3, 2]);
+        for (i, n) in [3, 4, 5, 10, 12].into_iter().enumerate() {
+            assert_eq!(json!(run.result(i).unwrap())["cost"], n)
+        }
+    }
+    run.run(
+        &data,
+        EvaluationOptions {
+            max_depth: 1,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(run.result(0).is_err());
+    assert_eq!(loads.load(Ordering::Relaxed), 10);
+    let child = Arc::new(DecisionContent::Graph(Arc::new(expression("price"))));
+    let loader = Arc::new(ClosureLoader::new(move |_| {
+        let child = child.clone();
+        async move { Ok(child) }
+    }));
+    let p = Decision::from(graph(
+        "decisionNode",
+        json!({"key":"late","inputField":"items","executionMode":"loop","outputPath":"lines"}),
+    ))
+    .with_loader(loader)
+    .prepare()
+    .await
+    .unwrap();
+    let data = vec![
+        json!({"items":[{"price":2},{"price":3}]}),
+        json!({"items":[]}),
+        json!({"items":[{"price":7}]}),
+    ];
+    let mut run = p.session();
+    run.enable_diagnostics(true);
+    run.run(&data, traced()).await;
+    let d = run.diagnostics().unwrap();
+    assert_eq!((d.child_loads, d.child_preparations), (3, 1));
+    assert_eq!(d.widths, [3]);
+    assert_eq!(json!(run.result(2).unwrap())["lines"][0]["cost"], 7);
+}
+
+#[tokio::test]
+async fn independent_work_inside_draw_interval_keeps_error_order() {
+    for independent in [true, false] {
+        let value = if independent {
+            "10 + price"
+        } else {
+            "$.a + price"
+        };
+        let p=Decision::from(graph("expressionNode",json!({"expressions":[
+            {"id":"a","key":"a","value":"rand(100)"},{"id":"x","key":"x","value":value},{"id":"b","key":"b","value":"rand(100)"}
+        ]}))).prepare().await.unwrap();
+        let data = vec![
+            json!({"price":5}),
+            json!({"price":false}),
+            json!({"price":2}),
+            json!({"price":1}),
+        ];
+        let mut run = p.session();
+        run.enable_diagnostics(true);
+        for opts in [traced(), Default::default()] {
+            run.run(&data, opts).await;
+            let d = run.diagnostics().unwrap();
+            assert_eq!(
+                d.independent_widths,
+                if independent { vec![4] } else { vec![] }
+            );
+            assert_eq!(d.submissions.iter().filter(|s| s.ordered).count(), 7);
+            assert!(run.result(1).is_err());
+            assert!(run.result(2).is_ok());
+            if independent {
+                assert_eq!(json!(run.result(2).unwrap())["x"], 12)
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn disjoint_ready_branches_share_a_submission_and_keep_site_errors() {
+    let route = json!({"id":"s","name":"s","type":"switchNode","content":{"hitPolicy":"first","statements":[{"id":"yes","condition":"price>2"},{"id":"no","condition":""}]}});
+    let d = chain(
+        vec![
+            input_node(),
+            route,
+            calc("a", "amount + 1"),
+            calc("b", "amount + 1"),
+            output_node(),
+        ],
+        &[
+            ("i", "s", None),
+            ("s", "a", Some("yes")),
+            ("s", "b", Some("no")),
+            ("a", "o", None),
+            ("b", "o", None),
+        ],
+    );
+    let p = d.prepare_with_steps().await.unwrap();
+    let amounts = [json!(false), json!(2), json!(1), json!(0)];
+    let data = Columns::new(4)
+        .with("price", Column::I64(&[0, 2, 3, 6]))
+        .with("amount", Column::Json(&amounts));
+    let mut run = p.session();
+    run.enable_diagnostics(true);
+    for opts in [traced(), Default::default()] {
+        run.run(View::from(&data).select(&[3, 0, 1, 3, 2]), opts)
+            .await;
+        let stats = run.diagnostics().unwrap();
+        assert_eq!(stats.grouped_sites, 2, "{stats:?}");
+        assert_eq!(stats.widths, [5]);
+        assert_eq!(json!(run.result(0).unwrap())["cost"], 1);
+        assert_eq!(json!(run.result(2).unwrap())["cost"], 3);
+        assert!(
+            matches!(run.error(1),Some(zen_engine::EvaluationError::NodeError{node_id,..}) if node_id.as_ref()=="b")
+        );
+        if opts.trace {
+            let wire = run.trace(2).unwrap().document(false);
+            assert_eq!(wire["nodes"][2]["id"], "b", "{wire}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn ordered_windows_batch_every_ready_site_and_filter_later_faults() {
+    let expressions = json!({"expressions":[
+        {"id":"d1","key":"d1","value":"rand(50)"},
+        {"id":"a","key":"a","value":"price + 2"},
+        {"id":"b","key":"b","value":"price * 2"},
+        {"id":"d2","key":"d2","value":"rand(50)"},
+        {"id":"c","key":"c","value":"price + 2"},
+        {"id":"d3","key":"d3","value":"rand(50)"}
+    ]});
+    let loader = Arc::new(MemoryLoader::default());
+    loader.add("child", graph("expressionNode", expressions.clone()));
+    loader.add("main", graph("decisionNode", json!({"key":"child"})));
+    let engine = DecisionEngine::default().with_loader(loader);
+    let plan = engine.prepare("main", &[]).await.unwrap();
+    let data = Columns::new(4).with("price", Column::I64(&[1, 2, 3, 4]));
+    let mut run = plan.session();
+    run.enable_diagnostics(true);
+    for opts in [traced(), Default::default()] {
+        run.run(&data, opts).await;
+        let d = run.diagnostics().unwrap();
+        assert_eq!(d.grouped_sites, 2, "{d:?}");
+        assert_eq!(d.independent_widths, [4]);
+        assert_eq!(d.widths.iter().filter(|&&w| w == 1).count(), 12);
+        assert!(d
+            .submissions
+            .iter()
+            .any(|s| s.sites.len() == 2 && s.width == 8));
+        let v = json!(run.result(2).unwrap());
+        assert_eq!(
+            (&v["a"], &v["b"], &v["c"]),
+            (&json!(5), &json!(6), &json!(5))
+        );
+    }
+    let mut content = expressions;
+    content["executionMode"] = json!("loop");
+    content["inputField"] = json!("items");
+    content["outputPath"] = json!("out");
+    let plan = Decision::from(graph("expressionNode", content))
+        .prepare()
+        .await
+        .unwrap();
+    let item = Column::Struct(&data);
+    let parents = Columns::new(3).with("items", Column::List(&[0, 1, 1, 4], &item));
+    let mut run = plan.session();
+    run.enable_diagnostics(true);
+    run.run(&parents, traced()).await;
+    let d = run.diagnostics().unwrap();
+    assert_eq!(d.grouped_sites, 2, "{d:?}");
+    assert_eq!(json!(run.result(2).unwrap())["out"][2]["b"], 8);
+}
+
+#[tokio::test]
+async fn staged_faults_are_indexed_by_invocation_instead_of_discovery_order() {
+    let route = json!({"id":"s","name":"s","type":"switchNode","content":{"hitPolicy":"first","statements":[
+        {"id":"yes","condition":"k==1"},{"id":"middle","condition":"k==2"},{"id":"no","condition":""}]}});
+    let d = chain(
+        vec![
+            input_node(),
+            route,
+            calc("a", "(x + 1) + y"),
+            calc("skip", "99"),
+            calc("b", "(x + 1) + y"),
+            output_node(),
+        ],
+        &[
+            ("i", "s", None),
+            ("s", "a", Some("yes")),
+            ("s", "skip", Some("middle")),
+            ("s", "b", Some("no")),
+            ("a", "o", None),
+            ("skip", "o", None),
+            ("b", "o", None),
+        ],
+    );
+    let p = d.prepare_with_steps().await.unwrap();
+    let data = vec![
+        json!({"k":1,"x":1,"y":false}),
+        json!({"k":1,"x":2,"y":2}),
+        json!({"k":0,"x":false,"y":7}),
+        json!({"k":2,"x":false,"y":false}),
+    ];
+    let mut run = p.session();
+    run.enable_diagnostics(true);
+    for opts in [Default::default(), traced()] {
+        run.run(View::from(&data).select(&[0, 1, 2, 0, 3]), opts)
+            .await;
+        let stats = run.diagnostics().unwrap();
+        assert!(
+            stats
+                .submissions
+                .iter()
+                .any(|s| s.sites.len() == 2 && s.width == 4),
+            "{stats:?}"
+        );
+        for (row, id) in [(0, "a"), (2, "b"), (3, "a")] {
+            assert!(
+                matches!(run.error(row),Some(zen_engine::EvaluationError::NodeError{node_id,..}) if node_id.as_ref()==id),
+                "{row} {:?}",
+                run.error(row)
+            );
+            if opts.trace {
+                let t = run.trace(row).unwrap().document(false);
+                assert_eq!(t["nodes"][2]["id"], id);
+                assert_eq!(t["nodes"][2]["failed"], true)
+            }
+        }
+        assert_eq!(json!(run.result(1).unwrap())["cost"], 5);
+        assert_eq!(json!(run.result(4).unwrap())["cost"], 99);
+    }
+}
+
+#[tokio::test]
+async fn policy_ready_roots_share_code_until_a_writer_changes_an_operand() {
+    let loader = Arc::new(MemoryLoader::default());
+    let mut blocks = vec![
+        json!({"id":"m","type":"dataModel","props":{"data":{"name":"order","properties":[{"id":"x","name":"x","type":"number"}]}}}),
+    ];
+    for (id, value) in [
+        ("a", "order.x + 1"),
+        ("b", "order.x * 2"),
+        ("c", "order.x + 1"),
+        ("d", "order.c + 1"),
+    ] {
+        blocks.push(json!({"id":id,"type":"expression","props":{"data":{"key":format!("order.{id}"),"value":value}}}))
+    }
+    loader.add(
+        "main",
+        serde_json::from_value::<DecisionContent>(json!({"blocks":blocks})).unwrap(),
+    );
+    let engine = DecisionEngine::default().with_loader(loader);
+    let p = engine
+        .prepare(
+            "main",
+            &[
+                "order.a".into(),
+                "order.b".into(),
+                "order.c".into(),
+                "order.d".into(),
+            ],
+        )
+        .await
+        .unwrap();
+    let orders = Columns::new(3).with("x", Column::I64(&[1, 2, 3]));
+    let rows = Columns::new(3).with("order", Column::Struct(&orders));
+    let mut run = p.session();
+    run.enable_diagnostics(true);
+    for opts in [traced(), Default::default()] {
+        run.run(&rows, opts).await;
+        let stats = run.diagnostics().unwrap();
+        assert_eq!(stats.grouped_sites, 2, "{stats:?}");
+        assert_eq!(stats.widths, [6, 3, 3]);
+        assert_eq!(
+            json!(run.result(2).unwrap())["order"],
+            json!({"x":3,"a":4,"b":6,"c":4,"d":5})
+        );
+    }
+}
+
+#[tokio::test]
+async fn conditional_values_join_after_policy_demand() {
+    let loader = Arc::new(MemoryLoader::default());
+    let data = json!({"blocks":[{"id":"m","type":"dataModel","props":{"data":{"name":"o","properties":[{"id":"x","name":"x","type":"number"}]}}},
+        {"id":"b","type":"match","props":{"data":{"key":"o.y","arms":[{"id":"a","condition":"o.x == 1","value":"o.x * 2"},{"id":"b","condition":"o.x == 2","value":"-1"},{"id":"c","condition":"","value":"o.x * 2"}]}}}]});
+    loader.add(
+        "main",
+        serde_json::from_value::<DecisionContent>(data).unwrap(),
+    );
+    let engine = DecisionEngine::default().with_loader(loader);
+    let p = engine.prepare("main", &[]).await.unwrap();
+    let input = vec![
+        json!({"o":{"x":1}}),
+        json!({"o":{"x":2}}),
+        json!({"o":{"x":3}}),
+    ];
+    let mut run = p.session();
+    run.enable_diagnostics(true);
+    for opts in [traced(), Default::default()] {
+        run.run(&input, opts).await;
+        let d = run.diagnostics().unwrap();
+        assert!(
+            d.submissions
+                .iter()
+                .any(|s| s.sites.len() == 2 && s.width == 2),
+            "{d:?}"
+        );
+        for (i, y) in [2, -1, 6].into_iter().enumerate() {
+            assert_eq!(json!(run.result(i).unwrap())["o"]["y"], y)
+        }
+    }
+}

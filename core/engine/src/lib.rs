@@ -123,6 +123,7 @@
 #![allow(clippy::module_inception)]
 
 mod analysis;
+pub mod compiled;
 mod config;
 mod decision;
 mod decision_graph;

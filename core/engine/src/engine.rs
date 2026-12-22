@@ -21,6 +21,7 @@ pub struct DecisionEngine {
     loader: DynamicLoader,
     adapter: DynamicCustomNode,
     http_handler: DynamicHttpHandler,
+    version: crate::compiled::Version,
     compiled: Arc<ArcSwapOption<CompiledSet>>,
 }
 
@@ -99,6 +100,7 @@ impl Default for DecisionEngine {
             loader: Arc::new(NoopLoader::default()),
             adapter: Arc::new(NoopCustomNode::default()),
             http_handler: None,
+            version: Default::default(),
             compiled: Arc::new(ArcSwapOption::empty()),
         }
     }
@@ -110,6 +112,7 @@ impl DecisionEngine {
             loader,
             adapter,
             http_handler: None,
+            version: Default::default(),
             compiled: Arc::new(ArcSwapOption::empty()),
         }
     }
@@ -117,6 +120,11 @@ impl DecisionEngine {
     pub fn with_adapter(mut self, adapter: DynamicCustomNode) -> Self {
         self.adapter = adapter;
         self.compiled = Arc::new(ArcSwapOption::empty());
+        self
+    }
+
+    pub fn with_version(mut self, version: crate::compiled::Version) -> Self {
+        self.version = version;
         self
     }
 
@@ -140,6 +148,20 @@ impl DecisionEngine {
         self.loader = Arc::new(ClosureLoader::new(loader));
         self.compiled = Arc::new(ArcSwapOption::empty());
         self
+    }
+
+    pub async fn prepare(
+        &self,
+        key: &str,
+        goals: &[Arc<str>],
+    ) -> Result<crate::compiled::Program, Box<EvaluationError>> {
+        let content = self.loader.load(key).await?;
+        match content.as_ref() {
+            DecisionContent::Graph(g) => self.decision_from_graph(g.clone()).prepare().await,
+            DecisionContent::Policy(_) => {
+                crate::compiled::Program::policy(self.loader.clone(), key, content, goals).await
+            }
+        }
     }
 
     pub fn compile(&self) -> Vec<CompileFailure> {
@@ -185,6 +207,13 @@ impl DecisionEngine {
         K: AsRef<str>,
     {
         let key_str = key.as_ref();
+        if self.version == crate::compiled::Version::V2 {
+            return self
+                .prepare(key_str, &[])
+                .await?
+                .evaluate(context, options)
+                .await;
+        }
         if let Some(set) = self.compiled.load_full() {
             if let Some(entry) = set.get(key_str) {
                 return match entry {
@@ -233,6 +262,23 @@ impl DecisionEngine {
         K: AsRef<str>,
     {
         let key_str = key.as_ref();
+        if self.version == crate::compiled::Version::V2 {
+            let opts = EvaluationOptions {
+                trace: options.trace != EvaluationTraceKind::None,
+                max_depth: options.max_depth,
+            };
+            return self
+                .evaluate_with_opts(key_str, context, opts)
+                .await
+                .map(|r| {
+                    r.serialize_with_mode(serde_json::value::Serializer, options.trace)
+                        .unwrap_or_default()
+                })
+                .map_err(|e| {
+                    e.serialize_with_mode(serde_json::value::Serializer, options.trace)
+                        .unwrap_or_default()
+                });
+        }
         if let Some(set) = self.compiled.load_full() {
             if let Some(entry) = set.get(key_str) {
                 match entry {
@@ -322,6 +368,7 @@ impl DecisionEngine {
 
     fn decision_from_graph(&self, graph: Arc<GraphContent>) -> Decision {
         Decision::from(graph)
+            .with_version(self.version)
             .with_loader(self.loader.clone())
             .with_adapter(self.adapter.clone())
             .with_http_handler(self.http_handler.clone())

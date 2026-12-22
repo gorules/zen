@@ -1,0 +1,279 @@
+use super::*;
+use crate::model::{DecisionNode, TransformAttributes};
+use crate::nodes::NodeHandlerExtensions;
+use crate::policy::{evaluator::EvalArtifact, BlockRef};
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
+pub struct ExprId(pub usize);
+
+/// Prepared snapshot. Re-prepare after replacing a document or loader.
+pub struct Program {
+    pub(super) code: Vec<Result<lane::Program, IsolateError>>,
+    pub(super) sites: usize,
+    pub(super) modules: usize,
+    pub(super) slots: Slots,
+    pub(super) body: Body,
+    pub(super) isolate: bool,
+    pub(super) host: Option<NodeHandlerExtensions>,
+}
+
+pub(super) enum Body {
+    Graph(Graph),
+    Policy(Policy),
+}
+impl Program {
+    /// Distinct JS sources compiled successfully at preparation.
+    pub fn compiled_modules(&self) -> usize {
+        self.modules
+    }
+    pub fn expression_sites(&self) -> usize {
+        self.sites
+    }
+    pub fn unique_expressions(&self) -> usize {
+        self.code.len()
+    }
+    pub fn slots(&self) -> &Slots {
+        &self.slots
+    }
+    pub fn result_slot(&self) -> Slot {
+        match &self.body {
+            Body::Graph(g) => g.result,
+            Body::Policy(_) => Slot::ROOT,
+        }
+    }
+    pub fn session(&self) -> Session<'_> {
+        Session::new(self)
+    }
+}
+
+pub(super) struct Expr {
+    pub binding: Option<usize>,
+    pub source: Name,
+    pub uses_local: bool,
+    pub environment: Option<Environment>,
+    pub id: ExprId,
+    pub site: usize,
+    pub predicate: Option<usize>,
+    pub projection: Option<Slot>,
+    pub ordered: bool,
+    pub linked: Result<Mapping, IsolateError>,
+}
+pub(super) struct Environment {
+    pub target: Slot,
+    pub input: Slot,
+    pub nodes: Slot,
+    pub dollar: Option<Slot>,
+}
+impl Expr {
+    pub fn projection(&self) -> Option<Slot> {
+        self.projection
+    }
+    pub fn ordered(&self) -> bool {
+        self.ordered
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Target {
+    pub path: Name,
+    pub slot: Slot,
+}
+pub(super) struct Assignment {
+    pub target: Target,
+    pub source: Expr,
+}
+pub(super) enum Op {
+    Bind,
+    Assign(Vec<Assignment>),
+    Switch(Switch),
+    Assert(Target, Vec<Condition>),
+    Call(Child),
+    Host,
+}
+pub(super) enum Child {
+    Linked(Box<Graph>),
+    Dynamic(Name),
+    Invalid(String),
+}
+pub(super) struct Condition {
+    pub depth: u32,
+    pub and: bool,
+    pub expr: Expr,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    First,
+    Collect,
+    Fields,
+    Match,
+    Route,
+    Routes,
+}
+pub(super) struct Switch {
+    pub group_values: bool,
+    pub mode: Mode,
+    pub predicates: usize,
+    pub reference: Option<Slot>,
+    pub inputs: Vec<Input>,
+    pub outputs: Vec<Field>,
+    pub cases: Vec<Case>,
+    pub dispatch: Option<Box<compiler::Dispatch>>,
+}
+pub(super) struct Input {
+    pub id: Name,
+    pub source: Option<Expr>,
+    pub slot: Slot,
+}
+pub(super) struct Field {
+    pub id: Name,
+    pub target: Target,
+    pub collect: bool,
+}
+pub(super) struct Case {
+    pub duplicates: usize,
+    pub keyed: bool,
+    pub tests: Vec<Option<Expr>>,
+    pub values: Vec<Option<Expr>>,
+    pub needs: Vec<Vec<Read>>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct NodeId(pub usize);
+pub(super) struct Edge {
+    pub from: NodeId,
+    pub branch: Option<usize>,
+    pub branches: Vec<bool>,
+}
+pub(super) struct JoinField {
+    pub target: Slot,
+    pub sources: Vec<(usize, Slot)>,
+}
+pub(super) struct Visit {
+    pub node: NodeId,
+    pub after: Option<NodeId>,
+}
+pub(super) struct Graph {
+    pub windows: Vec<usize>,
+    pub span: Span,
+    pub visits: Vec<Visit>,
+    pub nodes: Vec<Node>,
+    pub terminals: Vec<NodeId>,
+    pub result: Slot,
+    pub straight: bool,
+    pub history: bool,
+}
+pub(super) struct Node {
+    pub windows: Vec<usize>,
+    pub fanout: Vec<Vec<NodeId>>,
+    pub script: Option<compiler::Handler>,
+    pub bytecode: Option<Arc<Bytecode>>,
+    pub span: Span,
+    pub effects: usize,
+    pub ordered_items: bool,
+    pub model: Arc<DecisionNode>,
+    pub edges: Vec<Edge>,
+    pub incoming: Option<Slot>,
+    pub input: Slot,
+    pub select: Option<Expr>,
+    pub arg: Slot,
+    pub each: Option<Slot>,
+    pub attrs: TransformAttributes,
+    pub op: Op,
+    pub value: Slot,
+    pub output: Slot,
+    pub history: Slot,
+    pub needs_history: bool,
+    pub captures: Vec<Slot>,
+    pub list: Option<Slot>,
+    pub join: Vec<JoinField>,
+    pub validation: Option<compiler::Validation>,
+    pub schema_salt: u64,
+    pub schema_error: Option<String>,
+    pub overlapping: bool,
+    pub retain: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct BlockId(pub usize);
+pub(super) struct Policy {
+    pub windows: Vec<usize>,
+    pub span: Span,
+    pub entry: Name,
+    pub schema: Arc<EvalArtifact>,
+    pub goals: Vec<Name>,
+    pub required: Vec<Required>,
+    pub roots: Vec<BlockId>,
+    pub members: bool,
+    pub blocks: Vec<Block>,
+}
+pub(super) struct Required {
+    pub path: Name,
+    pub steps: Vec<Slot>,
+    pub fallback: Vec<Slot>,
+}
+pub(super) struct Member {
+    pub path: Name,
+    pub source: Slot,
+    pub entity: Slot,
+    pub owner: Option<(Name, Slot)>,
+    pub local: bool,
+}
+pub(super) struct Block {
+    pub effects: usize,
+    pub owner: BlockRef,
+    pub needs: Vec<Read>,
+    pub operands: Vec<(Name, Slot)>,
+    pub member: Option<Member>,
+    pub op: Op,
+}
+pub(super) struct Read {
+    pub path: Name,
+    pub writers: Vec<BlockId>,
+}
+
+/// Only the interval between observable sites needs request-major order.
+/// A nested operation can schedule its own interval when it is the sole site.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Span {
+    pub start: usize,
+    pub end: usize,
+}
+impl Span {
+    pub fn plan(effects: impl Iterator<Item = (usize, bool)>) -> Self {
+        let mut first = None;
+        let mut last = 0;
+        let mut split = false;
+        for (i, (count, atomic)) in effects.enumerate() {
+            if count == 0 {
+                continue;
+            }
+            first.get_or_insert(i);
+            last = i;
+            split |= atomic && count > 1;
+        }
+        match first {
+            Some(start) if split || start != last => Self {
+                start,
+                end: last + 1,
+            },
+            _ => Self::default(),
+        }
+    }
+    pub fn batches<'s, T>(
+        self,
+        steps: &'s [T],
+        rows: &'s [usize],
+    ) -> impl Iterator<Item = (usize, &'s [T], &'s [usize], bool)> {
+        [
+            (0, &steps[..self.start], false),
+            (self.start, &steps[self.start..self.end], true),
+            (self.end, &steps[self.end..], false),
+        ]
+        .into_iter()
+        .filter(|(_, part, _)| !part.is_empty())
+        .flat_map(move |(start, part, serial)| {
+            rows.chunks(if serial { 1 } else { rows.len().max(1) })
+                .map(move |batch| (start, part, batch, serial))
+        })
+    }
+}

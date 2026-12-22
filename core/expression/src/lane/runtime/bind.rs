@@ -7,7 +7,7 @@ use smallvec::SmallVec;
 enum Source<'p, 'a> {
     Input(View<'a>),
     Items(&'p [Cell<'a>]),
-    Linked(&'p Storage<'a>, &'p Mapping),
+    Linked(&'p Storage<'a>, &'p Mapping, Selection<'p>),
 }
 
 /// Direct columns are resolved once per binding. A missing direct route means
@@ -30,7 +30,7 @@ impl Program {
         );
         Bound {
             program: self,
-            source: Source::Linked(storage, map),
+            source: Source::Linked(storage, map, Selection::All),
             root: Slot::ROOT,
             columns: SmallVec::new(),
         }
@@ -80,6 +80,14 @@ impl<'p, 'a> Bound<'p, 'a> {
             columns: SmallVec::new(),
         }
     }
+    /// Selection is in caller slot order, independent of input view layout.
+    pub fn select(mut self, indices: &'p [usize]) -> Self {
+        let Source::Linked(storage, map, _) = self.source else {
+            panic!("select input views before binding")
+        };
+        self.source = Source::Linked(storage, map, Selection::Indices(indices));
+        self
+    }
     pub fn program(&self) -> &Program {
         self.program
     }
@@ -87,7 +95,8 @@ impl<'p, 'a> Bound<'p, 'a> {
         match self.source {
             Source::Input(v) => v.len(),
             Source::Items(rows) => rows.len(),
-            Source::Linked(s, _) => s.len(),
+            Source::Linked(s, _, Selection::All) => s.len(),
+            Source::Linked(_, _, Selection::Indices(rows)) => rows.len(),
         }
     }
     pub fn is_empty(&self) -> bool {
@@ -97,21 +106,23 @@ impl<'p, 'a> Bound<'p, 'a> {
         match self.source {
             Source::Input(v) if matches!(v.selection(), Selection::All) => self.columns[s.index()],
             Source::Input(_) | Source::Items(_) => None,
-            Source::Linked(storage, map) => {
+            Source::Linked(_, _, Selection::Indices(_)) => None,
+            Source::Linked(storage, map, Selection::All) => {
                 storage.column(map[s]).filter(|c| c.len() >= self.len())
             }
         }
     }
     pub(super) fn list(&self, s: Slot) -> Option<(&'a [usize], &'a Column<'a>)> {
-        let Source::Input(view) = self.source else {
-            return None;
+        let column = match self.source {
+            Source::Input(view) if matches!(view.selection(), Selection::All) => {
+                self.columns.get(s.index()).copied().flatten()?
+            }
+            Source::Linked(storage, map, Selection::All) => storage.input(map[s])?,
+            _ => return None,
         };
-        if !matches!(view.selection(), Selection::All) {
-            return None;
-        }
-        match self.columns[s.index()]? {
+        match column {
             Column::List(o, c)
-                if o.len() == view.len() + 1
+                if o.len() == self.len() + 1
                     && o.first() == Some(&0)
                     && o.last() == Some(&c.len())
                     && o.windows(2).all(|w| w[0] <= w[1]) =>
@@ -125,6 +136,14 @@ impl<'p, 'a> Bound<'p, 'a> {
     #[inline]
     pub(super) fn load(&self, s: Slot, mode: Lookup, row: usize) -> Option<Result<Cell<'a>>> {
         let Source::Input(view) = self.source else {
+            if let Source::Linked(storage, map, _) = self.source {
+                if mode == Lookup::Identifier
+                    && storage.layout()[map[s]].parent == map[self.root]
+                    && !self.record(row)
+                {
+                    return Some(Err(Kernel::unsupported("FetchEnv")));
+                }
+            }
             return self.direct(s, row).map(Ok);
         };
         if !self.columns.is_empty() {
@@ -225,13 +244,23 @@ impl<'p, 'a> Bound<'p, 'a> {
         true
     }
     pub(super) fn gather(&self, s: Slot, out: &mut Output<'a>) -> bool {
-        let Source::Input(view) = self.source else {
-            return false;
+        let (indices, column, len) = match self.source {
+            Source::Input(view) => {
+                let Selection::Indices(rows) = view.selection() else {
+                    return false;
+                };
+                (
+                    rows,
+                    self.columns.get(s.index()).copied().flatten(),
+                    view.column().len(),
+                )
+            }
+            Source::Linked(storage, map, Selection::Indices(rows)) => {
+                (rows, storage.column(map[s]), storage.len())
+            }
+            _ => return false,
         };
-        let Selection::Indices(indices) = view.selection() else {
-            return false;
-        };
-        let Some(column) = self.columns[s.index()] else {
+        let Some(column) = column.filter(|c| c.len() >= len) else {
             return false;
         };
         macro_rules! gather {
@@ -239,7 +268,7 @@ impl<'p, 'a> Bound<'p, 'a> {
                 let dst = $dst;
                 dst.reserve(indices.len());
                 for &i in indices {
-                    if i >= view.column().len() {
+                    if i >= len {
                         return false;
                     }
                     dst.push($values[i]);
@@ -258,10 +287,12 @@ impl<'p, 'a> Bound<'p, 'a> {
                 };
                 out.collect_integers(indices.len(), |row| {
                     let i = indices[row];
-                    if i >= view.column().len() {
+                    if i >= len {
                         return Err(Cell::Missing);
                     }
-                    numbers.checked_integer(i).ok_or_else(|| column.at(i))
+                    numbers
+                        .checked_integer(i)
+                        .ok_or_else(|| self.direct(s, row).unwrap_or_default())
                 })
             }
         }
@@ -280,14 +311,43 @@ impl<'p, 'a> Bound<'p, 'a> {
             Source::Input(v) if self.columns.is_empty() => (s == self.root).then(|| v.at(row)),
             Source::Input(v) => self.columns[s.index()]
                 .map(|c| v.physical(row).map(|i| c.at(i)).unwrap_or_default()),
-            Source::Linked(storage, map) => Some(storage.at(map[s], row)),
+            Source::Linked(storage, map, selection) => Some(storage.at(
+                map[s],
+                match selection {
+                    Selection::All => row,
+                    Selection::Indices(rows) => rows[row],
+                },
+            )),
+        }
+    }
+    pub(super) fn check_records(&self, s: Slot, mode: Lookup, domain: Domain, faults: &mut Faults) {
+        if mode != Lookup::Identifier {
+            return;
+        }
+        let Source::Linked(storage, map, _) = self.source else {
+            return;
+        };
+        if storage.layout()[map[s]].parent != map[self.root] || storage.record_scope(map[self.root])
+        {
+            return;
+        }
+        for i in 0..domain.len {
+            if domain.active(i) && !faults.failed(i) && !self.record(i) {
+                faults.set(i, Kernel::unsupported("FetchEnv"));
+            }
         }
     }
     pub(super) fn record(&self, row: usize) -> bool {
         match self.source {
             Source::Input(v) => v.at(row).is_record(),
             Source::Items(rows) => rows[row].is_record(),
-            Source::Linked(..) => true,
+            Source::Linked(storage, map, _) => {
+                if storage.record_scope(map[self.root]) {
+                    return true;
+                }
+                let root = self.direct(self.root, row).unwrap_or_default();
+                root.is_record() || root.is_null()
+            }
         }
     }
     pub(super) fn columnar(&self) -> bool {

@@ -324,20 +324,21 @@ impl DecisionGraph {
 pub enum EvaluationTrace {
     Graph(HashMap<Arc<str>, DecisionGraphTrace>),
     Policy(crate::policy::Trace),
+    Compiled(crate::compiled::Trace),
 }
 
 impl EvaluationTrace {
     pub fn as_graph(&self) -> Option<&HashMap<Arc<str>, DecisionGraphTrace>> {
         match self {
             Self::Graph(m) => Some(m),
-            Self::Policy(_) => None,
+            Self::Policy(_) | Self::Compiled(_) => None,
         }
     }
 
     pub fn into_graph(self) -> Option<HashMap<Arc<str>, DecisionGraphTrace>> {
         match self {
             Self::Graph(m) => Some(m),
-            Self::Policy(_) => None,
+            Self::Policy(_) | Self::Compiled(_) => None,
         }
     }
 }
@@ -371,6 +372,14 @@ impl DecisionGraphResponse {
                         &mode.serialize_trace(&graph_trace.to_variable()),
                     )?;
                 }
+                EvaluationTrace::Compiled(document) => match mode {
+                    EvaluationTraceKind::String | EvaluationTraceKind::ReferenceString => map
+                        .serialize_entry(
+                            "trace",
+                            &serde_json::to_string(document).unwrap_or_default(),
+                        )?,
+                    _ => map.serialize_entry("trace", document)?,
+                },
                 EvaluationTrace::Policy(policy_trace) => match mode {
                     EvaluationTraceKind::String | EvaluationTraceKind::ReferenceString => {
                         map.serialize_entry(
@@ -389,7 +398,7 @@ impl DecisionGraphResponse {
     }
 }
 
-async fn handle_node<NodeData, TraceData, NodeHandlerType>(
+pub(crate) async fn handle_node<NodeData, TraceData, NodeHandlerType>(
     base_ctx: NodeContextBase,
     content: NodeData,
     handler: NodeHandlerType,

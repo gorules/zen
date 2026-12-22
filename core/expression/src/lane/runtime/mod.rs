@@ -87,10 +87,14 @@ pub struct Runner<'a> {
     items: Vec<Cell<'a>>,
     offsets: Vec<usize>,
     spare: Output<'a>,
+    steps: Vec<Vec<super::ExpressionStep>>,
 }
 impl<'a> Runner<'a> {
     pub fn new() -> Self {
         Self::default()
+    }
+    pub fn failed_rows(&self) -> &[usize] {
+        &self.faults.failed_rows
     }
     pub fn error(&self, row: usize) -> Option<&IsolateError> {
         self.faults.error(row)
@@ -99,13 +103,31 @@ impl<'a> Runner<'a> {
         assert_eq!(b.len(), 1);
         self.cells.resize(b.program.count, Cell::Missing);
         self.faults.clear();
+        self.steps.clear();
         self.evaluate_row(b, 0)
     }
     pub fn run(&mut self, b: &Bound<'_, 'a>, out: &mut Output<'a>) {
+        self.steps.clear();
+        self.execute(b, out)
+    }
+    pub fn run_with_steps(&mut self, b: &Bound<'_, 'a>, out: &mut Output<'a>) {
+        self.steps.clear();
+        self.steps.resize_with(b.len(), Vec::new);
+        self.execute(b, out)
+    }
+    pub fn take_steps(&mut self, row: usize) -> Vec<super::ExpressionStep> {
+        let Some(entries) = self.steps.get_mut(row) else {
+            return vec![];
+        };
+        entries.sort_unstable_by_key(|e| e.id);
+        std::mem::take(entries)
+    }
+    fn execute(&mut self, b: &Bound<'_, 'a>, out: &mut Output<'a>) {
         let n = b.len();
         self.cells.resize(b.program.count, Cell::Missing);
         self.faults.clear();
-        if !b.program.ordered && b.columnar() && b.program.dollar.is_none() {
+        if self.steps.is_empty() && !b.program.ordered && b.columnar() && b.program.dollar.is_none()
+        {
             self.vectors.resize_with(b.program.count, Vector::default);
             self.prefixes.iter_mut().for_each(Vec::clear);
             self.columns(b, &b.program.body);
@@ -135,6 +157,16 @@ impl<'a> Runner<'a> {
         self.run(&p.link(map, storage), &mut out);
         self.spare = storage.publish(dst, out);
     }
+    fn observe(&mut self, b: &Bound<'_, 'a>, id: u32, value: Variable) {
+        let entries = &mut self.steps[self.row.index];
+        if let Some(e) = entries.iter_mut().find(|e| e.id == id) {
+            e.values.push(value)
+        } else {
+            let mut e = b.program.steps[id as usize - 1].clone();
+            e.values.push(value);
+            entries.push(e);
+        }
+    }
     fn evaluate_row(
         &mut self,
         b: &Bound<'_, 'a>,
@@ -157,6 +189,16 @@ impl<'a> Runner<'a> {
     }
     #[inline]
     fn block(&mut self, b: &Bound<'_, 'a>, block: &Block) -> Result<Cell<'a>> {
+        if !self.steps.is_empty() {
+            for inst in &block.code {
+                let v = self.scalar(b, &inst.op)?;
+                if inst.step != 0 {
+                    self.observe(b, inst.step, v.materialize());
+                }
+                self.cells[inst.dst.index()] = v;
+            }
+            return Ok(self.cells[block.result.index()].clone());
+        }
         let (last, body) = block.code.split_last().expect("expression has a result");
         for inst in body {
             self.cells[inst.dst.index()] = self.scalar(b, &inst.op)?;
@@ -175,7 +217,7 @@ impl<'a> Runner<'a> {
             Op::Literal(v) => v.as_ref().clone().into(),
             Op::Read(s, mode) => self.row.read(b, *s, *mode)?,
             Op::PointerError => {
-                return Err(Kernel::error("Pointer", "Scope depth 0 out of bounds"))
+                return Err(Kernel::error("Pointer", "Scope depth 0 out of bounds"));
             }
             Op::Fetch(a, k) => Kernel::fetch(get(*a), get(*k))?,
             Op::Neg(a) => Cell::Number(

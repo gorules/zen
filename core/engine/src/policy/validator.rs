@@ -76,6 +76,35 @@ pub(crate) struct InputSchema {
 }
 
 impl InputSchema {
+    /// Prove an entire native layout valid when the declared fields are dense
+    /// primitives. Irregular cells, dates and relationships use the validator.
+    pub(crate) fn accepts_columns(&self, columns: &zen_types::view::Columns<'_>) -> bool {
+        use zen_types::view::Column;
+        fn valid(schema:&InputSchema,c:&zen_types::view::Columns<'_>,p:&Property,depth:usize)->bool{
+            let Some(field)=c.get(&p.name) else{return true};
+            if depth>=MAX_RECURSION_DEPTH || field.len()!=c.len(){return false}
+            let field=match (p.array,field) {
+                (true,Column::List(o,items)) if o.first()==Some(&0) && o.last()==Some(&items.len()) && o.windows(2).all(|w|w[0]<=w[1])=>*items,
+                (true,_)=>return false,
+                (false,c)=>c,
+            };
+            match (&p.kind,field) {
+                (PropertyTypeIr::Boolean,Column::Bool(_))|(PropertyTypeIr::Number,Column::I64(_)|Column::Decimal(_))|(PropertyTypeIr::String,Column::Text(_))=>true,
+                (PropertyTypeIr::Relationship{target},Column::Struct(child))=>schema.entities.get(target).is_some_and(|m|m.properties.iter().all(|p|valid(schema,child,p,depth+1))),
+                _=>false
+            }
+        }
+        self.ref_targets.is_empty()
+            && self.globals.values().all(|p| valid(self,columns, p,0))
+            && self.roots.iter().all(|name| match columns.get(name) {
+                None => true,
+                Some(Column::Struct(c)) if c.len()==columns.len() => self
+                    .entities
+                    .get(name)
+                    .is_some_and(|m| m.properties.iter().all(|p| valid(self,c, p,1))),
+                _ => false,
+            })
+    }
     pub(crate) fn validate(&self, input: &Variable) -> Vec<InputValidationError> {
         let ref_pools = RefPoolIndex::from_input(input, self.ref_targets.iter().cloned());
         let mut validator = InputValidator {

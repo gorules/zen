@@ -64,7 +64,7 @@ pub(crate) async fn evaluate_policy(
     })
 }
 
-async fn collect_transitive_policies(
+pub(crate) async fn collect_transitive_policies(
     loader: &DynamicLoader,
     entry_path: Arc<str>,
     entry_content: Arc<DecisionContent>,

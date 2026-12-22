@@ -132,7 +132,7 @@ impl PortableResponse {
             Some(EvaluationTrace::Graph(graph)) => {
                 PortableTrace::Arena(Self::add(&mut nodes, &mut memo, &graph.to_variable()))
             }
-            Some(EvaluationTrace::Policy(policy)) => {
+            Some(policy @ (EvaluationTrace::Policy(_) | EvaluationTrace::Compiled(_))) => {
                 PortableTrace::Json(serde_json::to_value(&policy).unwrap_or_default())
             }
         };
@@ -281,7 +281,7 @@ pub fn response_to_py(py: Python<'_>, response: DecisionGraphResponse) -> PyResu
     if let Some(trace) = response.trace {
         let trace_obj = match trace {
             EvaluationTrace::Graph(graph) => converter.convert(&graph.to_variable())?,
-            EvaluationTrace::Policy(policy) => {
+            policy @ (EvaluationTrace::Policy(_) | EvaluationTrace::Compiled(_)) => {
                 let value = serde_json::to_value(&policy).unwrap_or_default();
                 value_to_object(py, &value)?
             }

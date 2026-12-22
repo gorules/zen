@@ -29,6 +29,17 @@ impl NodeHandler for FunctionV2NodeHandler {
     type TraceData = FunctionV2Trace;
 
     async fn handle(&self, ctx: NodeContext<Self::NodeData, Self::TraceData>) -> NodeResult {
+        self.execute(ctx, None, &mut false).await
+    }
+}
+
+impl FunctionV2NodeHandler {
+    pub(crate) async fn execute(
+        &self,
+        ctx: NodeContext<FunctionContent, FunctionV2Trace>,
+        code: Option<&function::Bytecode>,
+        loaded: &mut bool,
+    ) -> NodeResult {
         let start = Instant::now();
 
         let function = ctx.function_runtime().await?;
@@ -59,8 +70,8 @@ impl NodeHandler for FunctionV2NodeHandler {
             .function_context(&function_context)
             .await?;
 
-        function
-            .register_module(&module_name, source.as_ref())
+        *loaded = function
+            .register_module(&module_name, source.as_ref(), code)
             .await
             .function_context(&function_context)
             .await?;

@@ -99,10 +99,20 @@ impl Slots {
     }
     /// Only the outer scope is shared. Each lexical item scope gets a fresh address.
     pub fn link_at(&mut self, root: Slot, local: &Slots) -> Mapping {
+        self.link_with(root, local, &[])
+    }
+
+    /// Rebase selected local paths (for example unary $) and their descendants.
+    pub fn link_with(&mut self, root: Slot, local: &Slots, overrides: &[(Slot, Slot)]) -> Mapping {
         assert!(root.index() < self.len());
         let mut addresses = Vec::with_capacity(local.len());
         addresses.push(root);
-        for (_, path) in local.iter().skip(1) {
+        for (id, path) in local.iter().skip(1) {
+            if let Some(&(_, target)) = overrides.iter().find(|(s, _)| *s == id) {
+                assert!(target.index() < self.len());
+                addresses.push(target);
+                continue;
+            }
             let parent = addresses[path.parent.index()];
             addresses.push(match &path.step {
                 Step::Scope => self.scope(),

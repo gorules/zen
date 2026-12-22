@@ -4,6 +4,6 @@ mod compiler;
 mod kernels;
 mod runtime;
 
-pub use compiler::{Access, Dependency, Program};
+pub use compiler::{Access, DecimalRange, Dependency, ExpressionStep, Program};
 pub use runtime::{Bound, Runner};
 pub use zen_types::view::*;

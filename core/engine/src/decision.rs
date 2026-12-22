@@ -18,6 +18,7 @@ pub struct Decision {
     loader: DynamicLoader,
     adapter: DynamicCustomNode,
     http_handler: DynamicHttpHandler,
+    version: crate::compiled::Version,
 }
 
 impl From<GraphContent> for Decision {
@@ -27,6 +28,7 @@ impl From<GraphContent> for Decision {
             loader: Arc::new(NoopLoader::default()),
             adapter: Arc::new(NoopCustomNode::default()),
             http_handler: None,
+            version: Default::default(),
         }
     }
 }
@@ -38,11 +40,17 @@ impl From<Arc<GraphContent>> for Decision {
             loader: Arc::new(NoopLoader::default()),
             adapter: Arc::new(NoopCustomNode::default()),
             http_handler: None,
+            version: Default::default(),
         }
     }
 }
 
 impl Decision {
+    pub fn with_version(mut self, version: crate::compiled::Version) -> Self {
+        self.version = version;
+        self
+    }
+
     pub fn with_loader(mut self, loader: DynamicLoader) -> Self {
         self.loader = loader;
         self
@@ -72,6 +80,9 @@ impl Decision {
         context: Variable,
         options: EvaluationOptions,
     ) -> Result<DecisionGraphResponse, Box<EvaluationError>> {
+        if self.version == crate::compiled::Version::V2 {
+            return self.prepare().await?.evaluate(context, options).await;
+        }
         let mut decision_graph = DecisionGraph::try_new(DecisionGraphConfig {
             content: self.content.clone(),
             max_depth: options.max_depth,
@@ -117,6 +128,31 @@ impl Decision {
                 .serialize_with_mode(serde_json::value::Serializer, options.trace)
                 .unwrap_or_default()),
         }
+    }
+
+    pub async fn prepare(&self) -> Result<crate::compiled::Program, Box<EvaluationError>> {
+        self.prepare_graph(false).await
+    }
+
+    /// Include instruction locations for the optional trace-v1 steps feature.
+    pub async fn prepare_with_steps(
+        &self,
+    ) -> Result<crate::compiled::Program, Box<EvaluationError>> {
+        self.prepare_graph(true).await
+    }
+
+    async fn prepare_graph(
+        &self,
+        steps: bool,
+    ) -> Result<crate::compiled::Program, Box<EvaluationError>> {
+        crate::compiled::Program::graph(
+            self.content.clone(),
+            self.loader.clone(),
+            self.adapter.clone(),
+            self.http_handler.clone(),
+            steps,
+        )
+        .await
     }
 
     pub fn validate(&self) -> Result<(), DecisionGraphValidationError> {

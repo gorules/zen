@@ -223,9 +223,6 @@ impl Program {
                 }
             };
             compiler.optimize(&mut op);
-            if let Op::Switch(s) = &mut op {
-                s.share();
-            }
             if let Some(m) = &mut member {
                 m.parents = compiler.member_inputs(m, &op);
             }
@@ -350,7 +347,7 @@ impl Demand<'_> {
 }
 
 impl Switch {
-    fn share(&mut self) {
+    pub(super) fn share(&mut self) {
         let [field] = self.outputs.as_slice() else {
             return;
         };

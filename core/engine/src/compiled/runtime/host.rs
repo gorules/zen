@@ -22,9 +22,7 @@ impl<'a> Frame<'a> {
         let exceptions = if let Some(plan) = &node.validation {
             let input = matches!(node.model.kind, Kind::InputNode { .. });
             let fallback = plan.exceptions(&self.data, node.input, input, rows);
-            if let Some(d) = &mut cx.metrics {
-                d.validated += rows.len() - fallback.len()
-            }
+            cx.observe(|d| d.validated += rows.len() - fallback.len());
             if input && fallback.len() != rows.len() {
                 if let Some(c) = self.data.input(node.input) {
                     self.data.bind(node.value, c)
@@ -101,9 +99,7 @@ impl<'a> Frame<'a> {
                             &mut loaded,
                         )
                         .await;
-                    if let Some(d) = &mut cx.metrics {
-                        d.bytecode_loads += usize::from(loaded)
-                    }
+                    cx.observe(|d| d.bytecode_loads += usize::from(loaded));
                     result
                 }
                 Kind::FunctionNode { content } => {

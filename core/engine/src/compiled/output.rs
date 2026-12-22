@@ -12,6 +12,7 @@ impl Program {
         let start = Instant::now();
         let mut session = self.session();
         session.run(&input, options).await;
+        session.trace(0);
         let trace = session.frame.traces.pop();
         if let Some(mut error) = session.frame.errors.pop().flatten() {
             if let EvaluationError::NodeError { trace: slot, .. } = &mut *error {
@@ -36,7 +37,10 @@ impl<'a> Session<'a> {
         self.len() == 0
     }
     pub fn trace(&self, row: usize) -> Option<&Trace> {
-        self.frame.traces.get(row)
+        self.frame
+            .traces
+            .get(row)
+            .inspect(|t| t.resolve(&self.frame.data, row))
     }
     pub fn error(&self, row: usize) -> Option<&EvaluationError> {
         self.frame.errors.get(row)?.as_deref()
@@ -47,14 +51,7 @@ impl<'a> Session<'a> {
     pub fn column(&self, path: &str) -> Option<Column<'_>> {
         let mut slot = self.plan.result_slot();
         for key in path.split('.') {
-            slot = self
-                .plan
-                .slots
-                .iter()
-                .find(|(_, p)| {
-                    p.parent == slot && matches!(&p.step,Step::Field(k) if k.as_str()==key)
-                })?
-                .0;
+            slot = self.plan.slots.get(slot, Step::Field(key.into()))?;
         }
         self.frame.data.column(slot)
     }

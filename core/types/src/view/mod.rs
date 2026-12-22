@@ -296,6 +296,38 @@ pub enum Selection<'a> {
     All,
     Indices(&'a [usize]),
 }
+impl<'a> Selection<'a> {
+    pub fn index(self, row: usize) -> Option<usize> {
+        match self {
+            Self::All => Some(row),
+            Self::Indices(v) => v.get(row).copied(),
+        }
+    }
+    /// Refine in logical order. Duplicate physical rows retain distinct
+    /// positions. The caller owns scratch for each nesting level.
+    pub fn refine<'b>(
+        self,
+        len: usize,
+        out: &'b mut Vec<usize>,
+        mut keep: impl FnMut(usize) -> bool,
+    ) -> Selection<'b> {
+        out.clear();
+        match self {
+            Self::All => out.extend((0..len).filter(|&i| keep(i))),
+            Self::Indices(rows) => out.extend(rows.iter().copied().filter(|&i| keep(i))),
+        }
+        Selection::Indices(out)
+    }
+    pub fn compose<'b>(self, positions: &[usize], out: &'b mut Vec<usize>) -> Selection<'b> {
+        out.clear();
+        out.extend(
+            positions
+                .iter()
+                .map(|&i| self.index(i).unwrap_or(usize::MAX)),
+        );
+        Selection::Indices(out)
+    }
+}
 #[derive(Clone, Copy, Debug)]
 pub struct View<'a> {
     column: Column<'a>,
@@ -307,6 +339,16 @@ impl<'a> View<'a> {
         Self {
             selection: Selection::Indices(indices),
             ..self
+        }
+    }
+    /// Select positions in this view, including an earlier selection.
+    pub fn select_relative<'b>(self, positions: &[usize], scratch: &'b mut Vec<usize>) -> View<'b>
+    where
+        'a: 'b,
+    {
+        View {
+            column: self.column,
+            selection: self.selection.compose(positions, scratch),
         }
     }
     pub fn selection(self) -> Selection<'a> {
@@ -322,10 +364,7 @@ impl<'a> View<'a> {
         self.len() == 0
     }
     pub fn physical(self, row: usize) -> Option<usize> {
-        let i = match self.selection {
-            Selection::All => row,
-            Selection::Indices(v) => *v.get(row)?,
-        };
+        let i = self.selection.index(row)?;
         (i < self.column.len()).then_some(i)
     }
     /// Returns None for a non-record scalar. The cached position is

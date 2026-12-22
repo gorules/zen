@@ -1046,6 +1046,8 @@ async fn members_demand_import_once_per_selected_parent() {
                 .await;
             let d = run.diagnostics().unwrap();
             assert_eq!(d.dependency_widths, [3], "{kind} {d:?}");
+            assert_eq!(d.member_fallbacks, 0, "{kind} {d:?}");
+            assert_eq!(d.list_domains, 1);
             assert!(d.widths.contains(&3));
             for (i, fee) in [(0, 12), (1, 8), (2, 0), (4, 8)] {
                 assert_eq!(
@@ -1477,6 +1479,281 @@ async fn conditional_values_join_after_policy_demand() {
         );
         for (i, y) in [2, -1, 6].into_iter().enumerate() {
             assert_eq!(json!(run.result(i).unwrap())["o"]["y"], y)
+        }
+    }
+}
+
+#[tokio::test]
+async fn linked_overlays_trace_and_reuse() {
+    let mut passthrough = calc("prior", "price + 1");
+    passthrough["content"]["passThrough"] = json!(true);
+    let mut wrap = calc("wrapped", "price + cost");
+    wrap["content"]["outputPath"] = json!("nested.quote");
+    let d = chain(
+        vec![
+            input_node(),
+            passthrough,
+            wrap,
+            calc("end", "nested.quote.cost + $nodes.prior.price"),
+            output_node(),
+        ],
+        &[
+            ("i", "prior", None),
+            ("prior", "wrapped", None),
+            ("wrapped", "end", None),
+            ("end", "o", None),
+        ],
+    );
+    let plan = d.prepare().await.unwrap();
+    let c = Columns::new(3).with("price", Column::I64(&[1, 4, 8]));
+    let mut run = plan.session();
+    run.enable_diagnostics(true);
+    for options in [traced(), Default::default(), traced()] {
+        run.run(&c, options).await;
+        let stats = run.diagnostics().unwrap();
+        assert_eq!(
+            (stats.forwarded, stats.histories, stats.snapshot_nodes),
+            (6, 0, 0)
+        );
+        assert_eq!(stats.lazy_nodes, if options.trace { 15 } else { 0 });
+        for (i, v) in [4, 13, 25].into_iter().enumerate() {
+            assert_eq!(json!(run.result(i).unwrap()), json!({"cost":v}));
+            if options.trace {
+                let t = run.trace(i).unwrap().document(false);
+                Trace::validate(&t).unwrap();
+                assert_eq!(run.trace(i).unwrap().document(false), t)
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn mixed_join_keeps_regular_rows_and_static_history() {
+    let route = json!({"id":"s","name":"s","type":"switchNode","content":{"hitPolicy":"collect","statements":[{"id":"left","condition":"price <= 3"},{"id":"right","condition":"price >= 3"}]}});
+    let d = chain(
+        vec![
+            input_node(),
+            route,
+            calc("a", "$nodes.input.price + 1"),
+            calc("b", "price * 2"),
+            calc("end", "cost + 4"),
+            output_node(),
+        ],
+        &[
+            ("i", "s", None),
+            ("s", "a", Some("left")),
+            ("s", "b", Some("right")),
+            ("a", "end", None),
+            ("b", "end", None),
+            ("end", "o", None),
+        ],
+    );
+    let plan = d.prepare().await.unwrap();
+    let c = Columns::new(5).with("price", Column::I64(&[1, 2, 3, 4, 5]));
+    let mut run = plan.session();
+    run.enable_diagnostics(true);
+    for options in [traced(), Default::default(), traced()] {
+        run.run(&c, options).await;
+        let stats = run.diagnostics().unwrap();
+        assert_eq!(
+            (
+                stats.joined_exceptions,
+                stats.histories,
+                stats.joined_fields
+            ),
+            (1, 0, 1)
+        );
+        let last = stats.submissions.last().unwrap();
+        assert_eq!(last.width, 5);
+        assert_eq!(last.execution.numeric, 1);
+        for i in 0..5 {
+            let v1 = d.evaluate(json!({"price":i+1}).into()).await.unwrap();
+            assert_eq!(json!(run.result(i).unwrap()), json!(v1.result));
+            if options.trace {
+                Trace::validate(&run.trace(i).unwrap().document(false)).unwrap()
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn residual_table_uses_linked_unary_columns() {
+    let d = dispatch_table(
+        vec![
+            json!({"_id":"even","i":"$ % 2 == 0","v":"1"}),
+            json!({"_id":"other","i":"","v":"2"}),
+        ],
+        "first",
+    );
+    let plan = d.prepare().await.unwrap();
+    let c = Columns::new(4).with("x", Column::I64(&[0, 1, 2, 3]));
+    let mut run = plan.session();
+    run.enable_diagnostics(true);
+    for options in [traced(), Default::default()] {
+        run.run(View::from(&c).select(&[2, 3, 2, 0]), options).await;
+        let stats = run.diagnostics().unwrap();
+        assert!(
+            stats.submissions.iter().any(|s| s.execution.unary
+                && s.width == 4
+                && s.execution.path == zen_expression::lane::ExecutionPath::Columns),
+            "{stats:?}"
+        );
+        for (i, v) in [1, 2, 1, 1].into_iter().enumerate() {
+            assert_eq!(json!(run.result(i).unwrap()), json!({"v":v}))
+        }
+    }
+}
+
+#[tokio::test]
+async fn member_chains_reuse_one_domain_and_parent_projection() {
+    let loader = Arc::new(MemoryLoader::default());
+    let mut doc = json!({"blocks":[
+        {"id":"m","type":"dataModel","props":{"data":{"name":"customer","scope":"entity","properties":[{"id":"l","name":"companies","type":"relationship","target":"company","optional":false,"array":true},{"id":"b","name":"base","type":"number"}]}}},
+        {"id":"c","type":"dataModel","props":{"data":{"name":"company","scope":"entity","properties":[{"id":"v","name":"revenue","type":"number"}]}}}
+    ]});
+    for (i, (key, value)) in [
+        ("company.a", "company.revenue + 1"),
+        ("company.b", "company.a + customer.base"),
+        ("company.c", "company.b + customer.base"),
+        ("company.d", "company.c * 2"),
+        ("customer.total", "sum(map(customer.companies, #.d))"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        doc["blocks"].as_array_mut().unwrap().push(json!({"id":format!("n{i}"),"type":"expression","props":{"data":{"key":key,"value":value}}}));
+    }
+    loader.add(
+        "main",
+        serde_json::from_value::<DecisionContent>(doc).unwrap(),
+    );
+    let engine = DecisionEngine::default().with_loader(loader);
+    let p = engine
+        .prepare("main", &["customer.total".into()])
+        .await
+        .unwrap();
+    let data = vec![
+        json!({"customer":{"base":2,"companies":[{"revenue":5},{"revenue":3}]}}),
+        json!({"customer":{"base":8,"companies":[]}}),
+        json!({"customer":{"base":1,"companies":[{"revenue":7}]}}),
+    ];
+    let vars = data.iter().map(Variable::from).collect::<Vec<_>>();
+    let arrays = vars
+        .iter()
+        .map(|v| v.dot("customer.companies").unwrap())
+        .collect::<Vec<_>>();
+    let customers = Columns::new(3)
+        .with("base", Column::I64(&[2, 8, 1]))
+        .with("companies", Column::Any(&arrays));
+    let cols = Columns::new(3).with("customer", Column::Struct(&customers));
+    let mut run = p.session();
+    run.enable_diagnostics(true);
+    for input in [View::from(&data), View::from(&vars), View::from(&cols)] {
+        for options in [traced(), Default::default()] {
+            run.run(input.select(&[2, 1, 0, 2]), options).await;
+            let stats = run.diagnostics().unwrap();
+            assert_eq!(
+                (
+                    stats.list_domains,
+                    stats.member_reuses,
+                    stats.parent_bindings,
+                    stats.member_items
+                ),
+                (1, 3, 1, 4),
+                "{stats:?}"
+            );
+            assert_eq!(stats.member_fallbacks, 0);
+            assert_eq!(
+                stats
+                    .submissions
+                    .last()
+                    .unwrap()
+                    .execution
+                    .linked_reductions,
+                1
+            );
+            for (r, total) in [20, 0, 36, 20].into_iter().enumerate() {
+                assert_eq!(json!(run.result(r).unwrap())["customer"]["total"], total);
+                if options.trace {
+                    Trace::validate(&run.trace(r).unwrap().document(false)).unwrap()
+                }
+            }
+            assert_eq!(json!(vars), json!(data));
+        }
+    }
+}
+
+#[tokio::test]
+async fn exclusive_overlays_keep_untouched_keys_on_both_routes() {
+    let route = json!({"id":"s","name":"s","type":"switchNode","content":{"hitPolicy":"first","statements":[{"id":"left","condition":"price <= 3"},{"id":"right","condition":""}]}});
+    let branch = |id: &str, key: &str| {
+        let mut node = calc(id, "price + 10");
+        node["content"]["passThrough"] = json!(true);
+        node["content"]["expressions"][0]["key"] = json!(key);
+        node
+    };
+    let d = chain(
+        vec![
+            input_node(),
+            route,
+            branch("a", "leftVal"),
+            branch("b", "rightVal"),
+            output_node(),
+        ],
+        &[
+            ("i", "s", None),
+            ("s", "a", Some("left")),
+            ("s", "b", Some("right")),
+            ("a", "o", None),
+            ("b", "o", None),
+        ],
+    );
+    let plan = d.prepare().await.unwrap();
+    let rows = [
+        json!({"price":1,"leftVal":0,"rightVal":99}),
+        json!({"price":7,"leftVal":123}),
+        json!({"price":2}),
+        json!({"price":8,"leftVal":null,"extra":{"child":"ok"}}),
+    ];
+    let mut run = plan.session();
+    run.enable_diagnostics(true);
+    for options in [Default::default(), traced()] {
+        run.run(&rows[..], options).await;
+        assert_eq!(run.diagnostics().unwrap().joined_exceptions, 0);
+        for (i, row) in rows.iter().enumerate() {
+            let v1 = d.evaluate(row.into()).await.unwrap();
+            assert_eq!(json!(run.result(i).unwrap()), json!(v1.result));
+        }
+    }
+}
+
+#[tokio::test]
+async fn missed_table_normalizes_the_next_input_but_keeps_history() {
+    let table = json!({"id":"table","name":"table","type":"decisionTableNode","content":{
+        "inputs":[{"id":"test","field":"x"}],"outputs":[{"id":"out","field":"k"}],"hitPolicy":"first",
+        "rules":[{"_id":"first","test":"1","out":"42"},{"_id":"second","test":"2","out":"null"}]
+    }});
+    let decision = chain(
+        vec![
+            input_node(),
+            table,
+            calc("observe", "['k' in keys($root), type($nodes.table)]"),
+            output_node(),
+        ],
+        &[
+            ("i", "table", None),
+            ("table", "observe", None),
+            ("observe", "o", None),
+        ],
+    );
+    let rows = [json!({"x":0}), json!({"x":1}), json!({"x":2})];
+    let plan = decision.prepare().await.unwrap();
+    let mut run = plan.session();
+    for options in [traced(), Default::default()] {
+        run.run(&rows[..], options).await;
+        for (i, input) in rows.iter().enumerate() {
+            let old = decision.evaluate(input.into()).await.unwrap();
+            assert_eq!(json!(run.result(i).unwrap()), json!(old.result));
         }
     }
 }

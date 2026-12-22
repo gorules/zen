@@ -13,7 +13,7 @@ impl Slot {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Step {
     Scope,
     Field(Symbol),
@@ -30,6 +30,8 @@ pub struct Path {
 pub struct Slots {
     id: u64,
     paths: Vec<Path>,
+    index: ahash::HashMap<(Slot, Step), Slot>,
+    children: Vec<Vec<Slot>>,
 }
 
 impl Default for Slots {
@@ -37,6 +39,8 @@ impl Default for Slots {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Self {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
+            index: Default::default(),
+            children: vec![vec![]],
             paths: vec![Path {
                 parent: Slot::ROOT,
                 step: Step::Scope,
@@ -65,6 +69,14 @@ impl Slots {
     fn add(&mut self, parent: Slot, step: Step) -> Slot {
         assert!(parent.index() < self.len());
         let slot = Slot(self.len().try_into().expect("too many slots"));
+        if !matches!(step, Step::Scope) {
+            if let Some(&slot) = self.index.get(&(parent, step.clone())) {
+                return slot;
+            }
+            self.index.insert((parent, step.clone()), slot);
+            self.children[parent.index()].push(slot)
+        }
+        self.children.push(vec![]);
         self.paths.push(Path { parent, step });
         slot
     }
@@ -73,21 +85,37 @@ impl Slots {
     }
 
     pub fn field(&mut self, parent: Slot, name: &str) -> Slot {
-        for (slot, path) in self.iter() {
-            if path.parent == parent && matches!(&path.step,Step::Field(key) if key.as_str()==name)
-            {
-                return slot;
-            }
-        }
         self.add(parent, Step::Field(name.into()))
     }
     pub fn element(&mut self, parent: Slot, index: usize) -> Slot {
-        for (slot, path) in self.iter() {
-            if path.parent == parent && path.step == Step::Index(index) {
-                return slot;
-            }
-        }
         self.add(parent, Step::Index(index))
+    }
+    pub fn get(&self, parent: Slot, step: Step) -> Option<Slot> {
+        self.index.get(&(parent, step)).copied()
+    }
+    pub fn children(&self, parent: Slot) -> &[Slot] {
+        &self.children[parent.index()]
+    }
+    pub fn ancestors(&self, s: Slot) -> impl Iterator<Item = Slot> + '_ {
+        std::iter::successors(Some(s), |&id| {
+            (!matches!(self[id].step, Step::Scope)).then_some(self[id].parent)
+        })
+        .skip(1)
+    }
+    pub fn descendants(&self, s: Slot) -> impl Iterator<Item = Slot> + '_ {
+        let mut stack = smallvec::SmallVec::<[std::slice::Iter<'_, Slot>; 8]>::new();
+        stack.push(self.children(s).iter());
+        std::iter::from_fn(move || {
+            loop {
+                if let Some(&id) = stack.last_mut()?.next() {
+                    if !self.children(id).is_empty() {
+                        stack.push(self.children(id).iter())
+                    }
+                    return Some(id);
+                }
+                stack.pop();
+            }
+        })
     }
     /// Dotted object fields. Use field for a literal key containing a dot.
     pub fn intern(&mut self, name: &str) -> Slot {
@@ -142,6 +170,28 @@ pub struct Mapping {
     addresses: Vec<Slot>,
 }
 impl Mapping {
+    /// Rebind one lexical item scope to a published list domain without
+    /// extending the prepared layout. An absent field needs general projection.
+    pub fn project_scope(
+        &self,
+        local: &Slots,
+        enclosing: &Slots,
+        scope: Slot,
+        item: Slot,
+    ) -> Option<Self> {
+        assert!(self.connects(local, enclosing));
+        let mut addresses = self.addresses.clone();
+        addresses[scope.index()] = item;
+        for s in local.descendants(scope) {
+            let p = &local[s];
+            addresses[s.index()] = enclosing.get(addresses[p.parent.index()], p.step.clone())?;
+        }
+        Some(Self {
+            source: self.source,
+            target: self.target,
+            addresses,
+        })
+    }
     pub fn connects(&self, local: &Slots, enclosing: &Slots) -> bool {
         self.source == local.id
             && self.target == enclosing.id

@@ -17,9 +17,7 @@ impl Resolved {
         cx: &mut Context<'_>,
     ) -> Result<Self, String> {
         let host = cx.host.expect("graph extensions");
-        if let Some(d) = &mut cx.metrics {
-            d.child_preparations += 1
-        }
+        cx.observe(|d| d.child_preparations += 1);
         let mut plan = Program::link_graph(
             source.clone(),
             host.loader.clone(),
@@ -106,9 +104,7 @@ impl Frame<'_> {
                 skip = end;
                 continue;
             }
-            if let Some(d) = &mut cx.metrics {
-                d.child_loads += 1
-            }
+            cx.observe(|d| d.child_loads += 1);
             let result = loader
                 .load(key)
                 .await
@@ -194,9 +190,7 @@ impl Frame<'_> {
             out.values()
                 .extend(rows.iter().map(|&r| self.data.at(from, r)));
             f.publish(to, out);
-            if let Some(d) = &mut cx.metrics {
-                d.gathered += rows.len()
-            }
+            cx.observe(|d| d.gathered += rows.len());
         };
         bind(node.each.unwrap_or(node.arg), Slot::ROOT);
         if g.history {
@@ -211,6 +205,7 @@ impl Frame<'_> {
         let mut realm = None;
         let mut inner = Context {
             code: &plan.code,
+            mutable: plan.isolate,
             host: plan.host.as_ref(),
             request: cx.request.as_ref().map(|req| NodeHandlerExtensions {
                 function_runtime: req.function_runtime.clone(),
@@ -227,6 +222,7 @@ impl Frame<'_> {
         let dst = out.values();
         for (i, &r) in rows.iter().enumerate() {
             if let Some(events) = obs.as_deref_mut() {
+                f.traces[i].resolve(&f.data, i);
                 events[r].sub = Some(f.traces[i].split(0))
             }
             if let Some(err) = f.errors[i].take() {

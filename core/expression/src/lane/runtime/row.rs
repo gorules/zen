@@ -24,7 +24,7 @@ impl<'a> Row<'a> {
     pub fn reset(&mut self, b: &Bound<'_, 'a>, i: usize) {
         self.index = i;
         self.entries.clear();
-        if b.program.ordered {
+        if b.program.ordered || b.program.locals {
             self.entries
                 .resize_with(b.program.slots().len(), Entry::default);
         }
@@ -48,7 +48,7 @@ impl<'a> Row<'a> {
 
     #[inline]
     pub fn read(&mut self, b: &Bound<'_, 'a>, slot: Slot, mode: Lookup) -> Result<Cell<'a>> {
-        if !b.program.ordered && self.items.is_empty() {
+        if !b.program.ordered && !b.program.locals && self.items.is_empty() {
             if let Some(v) = b.load(slot, mode, self.index) {
                 return v;
             }
@@ -119,7 +119,7 @@ impl<'a> Row<'a> {
                 self.resolve(b, path.parent, original, false)
                     .project(&path.step)
             };
-            if !original {
+            if !original && !b.program.mutable_aliases {
                 self.entries[s.index()].cached = Some(v.clone())
             }
             v
@@ -130,10 +130,8 @@ impl<'a> Row<'a> {
             } else {
                 Variable::empty_object()
             };
-            for (child, path) in slots.iter() {
-                if path.parent != s {
-                    continue;
-                }
+            for &child in slots.children(s) {
+                let path = &slots[child];
                 let e = &self.entries[child.index()];
                 if e.local.is_none() && !e.patched {
                     continue;
@@ -212,27 +210,17 @@ impl<'a> Row<'a> {
         if let Some(Some(obj)) = self.objects.last().cloned() {
             Self::insert(&obj, &keys, self.capture(&value), false);
         }
-        for (slot, _) in slots.iter() {
-            let e = &mut self.entries[slot.index()];
-            e.cached = None;
-            if slot == target || slot.index() < target.index() {
-                continue;
-            }
-            let mut q = slot;
-            while q != target && !matches!(slots[q].step, Step::Scope) {
-                q = slots[q].parent
-            }
-            if q == target {
-                *e = Entry::default()
-            }
+        for slot in slots.descendants(target) {
+            self.entries[slot.index()] = Entry::default()
         }
         self.entries[target.index()] = Entry {
             local: Some(local),
             ..Entry::default()
         };
-        while target != Slot::ROOT {
-            target = slots[target].parent;
-            self.entries[target.index()].patched = true;
+        for parent in slots.ancestors(target) {
+            let entry = &mut self.entries[parent.index()];
+            entry.patched = true;
+            entry.cached = None;
         }
         Ok(())
     }

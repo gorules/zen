@@ -104,13 +104,31 @@ impl<'p, 'a> Bound<'p, 'a> {
     }
     pub(super) fn column(&self, s: Slot) -> Option<Column<'_>> {
         match self.source {
-            Source::Input(v) if matches!(v.selection(), Selection::All) => self.columns[s.index()],
+            Source::Input(v) if matches!(v.selection(), Selection::All) => {
+                self.columns.get(s.index()).copied().flatten()
+            }
             Source::Input(_) | Source::Items(_) => None,
             Source::Linked(_, _, Selection::Indices(_)) => None,
             Source::Linked(storage, map, Selection::All) => {
                 storage.column(map[s]).filter(|c| c.len() >= self.len())
             }
         }
+    }
+    pub(super) fn stored_list(
+        &self,
+        s: Slot,
+    ) -> Option<(
+        &'p [usize],
+        &'p Storage<'a>,
+        Slot,
+        &'p Mapping,
+        Selection<'p>,
+    )> {
+        let Source::Linked(storage, map, selection) = self.source else {
+            return None;
+        };
+        let (offsets, child, item) = storage.list(map[s])?;
+        Some((offsets, child, item, map, selection))
     }
     pub(super) fn list(&self, s: Slot) -> Option<(&'a [usize], &'a Column<'a>)> {
         let column = match self.source {
@@ -242,6 +260,27 @@ impl<'p, 'a> Bound<'p, 'a> {
             }
         });
         true
+    }
+    pub(super) fn dictionary(
+        &self,
+        s: Slot,
+    ) -> Option<(&'a [usize], Column<'a>, Selection<'a>, Selection<'p>)> {
+        let (column, outer, inner) = match self.source {
+            Source::Input(v) => (
+                self.columns.get(s.index()).copied().flatten()?,
+                v.selection(),
+                Selection::All,
+            ),
+            Source::Linked(data, map, inner) => {
+                let v = data.input_view(map[s])?;
+                (v.column(), v.selection(), inner)
+            }
+            _ => return None,
+        };
+        let Column::Dictionary(indices, values) = column else {
+            return None;
+        };
+        Some((indices, *values, outer, inner))
     }
     pub(super) fn gather(&self, s: Slot, out: &mut Output<'a>) -> bool {
         let (indices, column, len) = match self.source {

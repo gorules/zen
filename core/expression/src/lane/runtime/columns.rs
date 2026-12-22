@@ -1,5 +1,6 @@
 use super::*;
 use crate::lane::kernels::Numbers;
+use crate::lexer::{ComparisonOperator as C, Operator};
 
 #[derive(Default, Copy, Clone)]
 pub(super) enum Location {
@@ -75,67 +76,180 @@ impl<'a> Runner<'a> {
             Location::Constant => out.values().resize(b.len(), v.literal.clone()),
         }
     }
-    /// The two arms reuse the same temporary registers. Scatter each
-    /// result before entering its sibling and never execute an inactive row.
+    // The enclosing selection and the binding's physical selection are
+    // independent. Registers and faults always use the logical row number.
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
     fn conditional(
         &mut self,
         b: &Bound<'_, 'a>,
         test: Reg,
-        yes: &Block,
-        no: &Block,
+        branch: &Branch,
         d: usize,
-    ) -> bool {
-        let index = test.index();
-        let predicate = std::mem::take(&mut self.vectors[index]);
-        let flags = match predicate.location {
-            Location::Input(s) => b.column(s),
-            Location::Buffer => Some(predicate.output.column()),
-            Location::Constant => None,
-        };
-        let Some(Column::Bool(flags)) = flags else {
-            self.vectors[index] = predicate;
-            return false;
-        };
-        let mut out = std::mem::take(&mut self.vectors[d].output);
-        let n = b.len();
-        out.integers().resize(n, 0);
-        for (active, arm) in [(true, yes), (false, no)] {
-            self.execute_columns(b, arm, Some((flags, active)));
-            let result = &mut self.vectors[arm.result.index()];
-            if active
-                && matches!(result.location, Location::Buffer)
-                && matches!(result.output.base(), Column::I64(_) | Column::Decimal(_))
-            {
-                std::mem::swap(&mut result.output, &mut out);
+        domain: Domain,
+    ) {
+        if let (Branch::Short(L::NullishCoalescing, _), Location::Input(s)) =
+            (branch, self.vectors[test.index()].location)
+        {
+            if b.stored_list(s).is_some() {
+                self.vectors[d].location = Location::Input(s);
+                return;
+            }
+        }
+        let predicate = std::mem::take(&mut self.vectors[test.index()]);
+        let mut arm = self.arms.pop().unwrap_or_default();
+        let out = &mut arm.out;
+        out.values().resize(domain.len, Cell::Missing);
+        for yes in [true, false] {
+            let chosen = match branch {
+                Branch::If(t, f) => Some(if yes { t } else { f }),
+                Branch::Short(_, rhs) => yes.then_some(rhs),
+            };
+            domain.rows.refine(domain.len, &mut arm.rows, |i| {
+                if self.faults.failed(i) {
+                    return false;
+                }
+                let v = predicate.at(b, i);
+                let take = match branch {
+                    Branch::Short(L::NullishCoalescing, _) => Ok(v.is_null()),
+                    Branch::Short(L::Or, _) => Kernel::boolean(&v, "JumpIfTrue").map(|v| !v),
+                    _ => Kernel::boolean(&v, "JumpIfFalse"),
+                };
+                match take {
+                    Ok(v) => v == yes,
+                    Err(e) => {
+                        self.faults.set(i, e);
+                        false
+                    }
+                }
+            });
+            if arm.rows.is_empty() {
                 continue;
             }
-            if let Some(nums) = result.numbers(b) {
-                if nums.is_integer() && matches!(out.column(), Column::I64(_)) {
-                    let values = out.integer_buffer().unwrap();
-                    for i in 0..n {
-                        if flags[i] == active {
-                            values[i] = nums.integer(i)
-                        }
-                    }
-                    continue;
+            let result = if let Some(code) = chosen {
+                if let Some(stats) = &mut self.stats {
+                    stats.conditional_rows += arm.rows.len()
                 }
-            }
-            for (i, &flag) in flags[..n].iter().enumerate() {
-                if flag == active && !self.faults.failed(i) {
+                let all = arm.rows.len() == domain.len;
+                if !all {
+                    arm.mask.resize(domain.len, false);
+                    for &r in &arm.rows {
+                        arm.mask[r] = true
+                    }
+                }
+                self.execute_columns(
+                    b,
+                    code,
+                    Domain {
+                        len: domain.len,
+                        mask: (!all).then_some(&arm.mask),
+                        rows: if all {
+                            Selection::All
+                        } else {
+                            Selection::Indices(&arm.rows)
+                        },
+                    },
+                );
+                if !all {
+                    for &r in &arm.rows {
+                        arm.mask[r] = false
+                    }
+                }
+                &self.vectors[code.result.index()]
+            } else {
+                &predicate
+            };
+            for &i in &arm.rows {
+                if !self.faults.failed(i) {
                     out.replace(i, result.at(b, i))
                 }
             }
         }
-        self.vectors[index] = predicate;
-        self.vectors[d].output = out;
-        true
+        self.vectors[test.index()] = predicate;
+        self.vectors[d]
+            .output
+            .collect_typed(domain.len, |i| out.at(i));
+        self.arms.push(arm);
+    }
+    fn equality(
+        &mut self,
+        b: &Bound<'_, 'a>,
+        d: usize,
+        left: Reg,
+        right: Reg,
+        negate: bool,
+        domain: Domain,
+    ) {
+        let (dst, src) = self.vectors.split_at_mut(d + 1);
+        let mut a = &src[left.index() - d - 1];
+        let mut c = &src[right.index() - d - 1];
+        if matches!(a.location, Location::Constant) {
+            std::mem::swap(&mut a, &mut c)
+        }
+        let dict = match (a.location, c.location) {
+            (Location::Input(s), Location::Constant) => {
+                b.dictionary(s).filter(|(_, v, _, _)| v.len() <= domain.len)
+            }
+            _ => None,
+        };
+        if let Some((_, values, _, _)) = dict {
+            self.dictionary.clear();
+            self.dictionary.resize(values.len(), None)
+        }
+        if let Some(stats) = &mut self.stats {
+            stats.predicates += 1
+        }
+        let out = dst[d].output.booleans();
+        if let (None, true, Location::Input(s), Location::Constant) =
+            (domain.mask, self.faults.is_empty(), a.location, c.location)
+        {
+            match (b.column(s), &c.literal) {
+                (Some(Column::Text(values)), v) if v.text().is_some() => {
+                    let text = v.text().expect("text literal");
+                    out.extend(values[..domain.len].iter().map(|x| (*x == text) ^ negate));
+                    return;
+                }
+                (Some(Column::Bool(values)), Cell::Bool(v)) => {
+                    out.extend(values[..domain.len].iter().map(|x| (x == v) ^ negate));
+                    return;
+                }
+                _ => {}
+            }
+        }
+        out.extend((0..domain.len).map(|i| {
+            if !domain.active(i) || self.faults.failed(i) {
+                return false;
+            }
+            if let Some((indices, values, outer, inner)) = dict {
+                if let Some(&id) = inner
+                    .index(i)
+                    .and_then(|r| outer.index(r))
+                    .and_then(|p| indices.get(p))
+                    .filter(|&&id| id < values.len())
+                {
+                    return *self.dictionary[id].get_or_insert_with(|| {
+                        if let Some(stats) = &mut self.stats {
+                            stats.dictionary_tests += 1
+                        }
+                        Kernel::equal(&values.at(id), &c.literal) ^ negate
+                    });
+                }
+            }
+            Kernel::equal(&a.at(b, i), &c.at(b, i)) ^ negate
+        }))
     }
     pub(super) fn columns(&mut self, b: &Bound<'_, 'a>, block: &Block) {
-        self.execute_columns(b, block, None)
+        self.execute_columns(
+            b,
+            block,
+            Domain {
+                len: b.len(),
+                mask: None,
+                rows: Selection::All,
+            },
+        )
     }
-    fn execute_columns(&mut self, b: &Bound<'_, 'a>, block: &Block, mask: Option<(&[bool], bool)>) {
+    fn execute_columns(&mut self, b: &Bound<'_, 'a>, block: &Block, domain: Domain) {
         let n = b.len();
-        let domain = Domain { len: n, mask };
         for inst in &block.code {
             let d = inst.dst.index();
             self.vectors[d].location = Location::Buffer;
@@ -143,6 +257,40 @@ impl<'a> Runner<'a> {
                 Op::Literal(value) => {
                     self.vectors[d].location = Location::Constant;
                     self.vectors[d].literal = value.as_ref().clone().into();
+                    continue;
+                }
+                Op::BeginAssignments(_) => continue,
+                Op::Store(slot, r) => {
+                    for i in 0..n {
+                        if !self.faults.failed(i) && !b.record(i) {
+                            self.faults.set(
+                                i,
+                                Kernel::error(
+                                    "AssignedObjectStep",
+                                    "Failed to mutate existing env",
+                                ),
+                            )
+                        }
+                    }
+                    if let Some(stats) = &mut self.stats {
+                        stats.local_writes += 1
+                    }
+                    let entry = &mut self.locals[slot.index()];
+                    entry.0 = true;
+                    std::mem::swap(&mut entry.1, &mut self.vectors[r.index()]);
+                    continue;
+                }
+                Op::EndAssignments(Some(r)) => {
+                    self.vectors.swap(d, r.index());
+                    continue;
+                }
+                Op::Read(slot, mode)
+                    if b.program.locals
+                        && *mode != Lookup::Original
+                        && self.locals[slot.index()].0 =>
+                {
+                    let local = &self.locals[slot.index()].1;
+                    self.vectors[d].output.collect_typed(n, |i| local.at(b, i));
                     continue;
                 }
                 Op::Read(slot, mode) if b.addressed(*slot) => {
@@ -164,21 +312,45 @@ impl<'a> Runner<'a> {
                 {
                     continue;
                 }
+                Op::Not(r) => {
+                    let (dst, src) = self.vectors.split_at_mut(d + 1);
+                    let operand = &src[r.index() - d - 1];
+                    if let Some(stats) = &mut self.stats {
+                        stats.predicates += 1
+                    }
+                    dst[d].output.booleans().extend((0..n).map(|i| {
+                        if !domain.active(i) || self.faults.failed(i) {
+                            return false;
+                        }
+                        match Kernel::boolean(&operand.at(b, i), "Not") {
+                            Ok(v) => !v,
+                            Err(e) => {
+                                self.faults.set(i, e);
+                                false
+                            }
+                        }
+                    }));
+                    continue;
+                }
                 Op::Binary(kind, x, y) => {
                     let (dst, src) = self.vectors.split_at_mut(d + 1);
                     let nums = |r: Reg| src[r.index() - d - 1].numbers(b);
                     if let (Some(a), Some(c)) = (nums(*x), nums(*y)) {
                         if Numbers::run(*kind, a, c, domain, &mut dst[d].output, &mut self.faults) {
+                            if let Some(stats) = &mut self.stats {
+                                stats.numeric += 1
+                            }
                             continue;
                         }
+                    }
+                    if let Operator::Comparison(op @ (C::Equal | C::NotEqual)) = kind {
+                        self.equality(b, d, *x, *y, *op == C::NotEqual, domain);
+                        continue;
                     }
                 }
-                Op::Branch(r, branch) if mask.is_none() => {
-                    if let Branch::If(yes, no) = branch.as_ref() {
-                        if self.conditional(b, *r, yes, no, d) {
-                            continue;
-                        }
-                    }
+                Op::Branch(r, branch) => {
+                    self.conditional(b, *r, branch, d, domain);
+                    continue;
                 }
                 Op::Iterate(it) if it.sum && it.independent => {
                     self.reduce(b, it, d, domain);
@@ -195,6 +367,9 @@ impl<'a> Runner<'a> {
                 output.collect_numeric(n, |i| {
                     if !domain.active(i) || self.faults.failed(i) {
                         return Cell::Missing;
+                    }
+                    if let Some(stats) = &mut self.stats {
+                        stats.scalar_cells += 1
                     }
                     Kernel::binary(kind, &a.at(b, i), &c.at(b, i)).unwrap_or_else(|e| {
                         self.faults.set(i, e);
@@ -219,6 +394,9 @@ impl<'a> Runner<'a> {
                 }
                 inst.op
                     .operands(|r| self.cells[r.index()] = self.vectors[r.index()].at(b, i));
+                if let Some(stats) = &mut self.stats {
+                    stats.scalar_cells += 1
+                }
                 match self.scalar(b, &inst.op) {
                     Ok(v) => values.push(v),
                     Err(e) => {

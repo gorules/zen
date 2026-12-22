@@ -14,6 +14,21 @@ pub(super) struct Ready<'a> {
     steps: Vec<Vec<lane::ExpressionStep>>,
 }
 
+// Generations avoid clearing domain-sized masks between small windows.
+// A frame cannot flush two interleaved windows.
+#[derive(Default)]
+pub(super) struct Masks {
+    failed: Vec<usize>,
+    uncertain: Vec<usize>,
+    generation: usize,
+}
+impl Masks {
+    fn begin(&mut self, n: usize) {
+        self.failed.resize(n, 0);
+        self.uncertain.resize(n, 0);
+        self.generation += 1;
+    }
+}
 struct Group<'e> {
     source: &'e Expr,
     parts: Vec<Part>,
@@ -58,22 +73,18 @@ impl<'a> Frame<'a> {
     ) {
         let mut pending: Vec<Group> = Vec::new();
         let mut ids = ahash::HashMap::default();
-        let mut failed = vec![false; self.data.len()];
-        let mut uncertain = vec![false; self.data.len()];
+        let mut masks = std::mem::take(&mut self.masks);
+        masks.begin(self.data.len());
+        let window = masks.generation;
         for (a, rows) in work {
             let Some(key) = a.binding else { continue };
-            if rows.is_empty()
-                || self
-                    .ready
-                    .iter()
-                    .any(|v| v.parts.iter().any(|p| p.site == a.site))
-            {
+            if rows.is_empty() || self.scheduled(a).is_some() {
                 continue;
             }
-            if rows.iter().any(|&r| uncertain[r]) {
-                self.flush(&mut pending, &mut failed, cx);
+            if rows.iter().any(|&r| masks.uncertain[r] == masks.generation) {
+                self.flush(&mut pending, &mut masks.failed, window, cx);
                 ids.clear();
-                uncertain.fill(false)
+                masks.generation += 1;
             }
             let group = *ids.entry(key).or_insert_with(|| {
                 let i = pending.len();
@@ -86,15 +97,18 @@ impl<'a> Frame<'a> {
             });
             let g = &mut pending[group];
             let start = g.rows.len();
-            g.rows
-                .extend(rows.iter().copied().filter(|&r| !failed[r] && self.live(r)));
+            g.rows.extend(
+                rows.iter()
+                    .copied()
+                    .filter(|&r| masks.failed[r] != window && self.live(r)),
+            );
             if start == g.rows.len() {
                 continue;
             }
             let active = &g.rows[start..];
             if !self.total(a, active, cx) {
                 for &r in active {
-                    uncertain[r] = true
+                    masks.uncertain[r] = masks.generation
                 }
             }
             g.parts.push(Part {
@@ -103,10 +117,17 @@ impl<'a> Frame<'a> {
                 end: g.rows.len(),
             });
         }
-        self.flush(&mut pending, &mut failed, cx)
+        self.flush(&mut pending, &mut masks.failed, window, cx);
+        self.masks = masks
     }
 
-    fn flush(&mut self, groups: &mut Vec<Group>, failed: &mut [bool], cx: &mut Context) {
+    fn flush(
+        &mut self,
+        groups: &mut Vec<Group>,
+        failed: &mut [usize],
+        window: usize,
+        cx: &mut Context,
+    ) {
         for Group {
             source,
             parts,
@@ -131,7 +152,7 @@ impl<'a> Frame<'a> {
                 .failed_rows()
                 .iter()
                 .filter_map(|&i| {
-                    failed[rows[i]] = true;
+                    failed[rows[i]] = window;
                     Some((i, self.vm.error(i)?.clone()))
                 })
                 .collect();
@@ -145,6 +166,13 @@ impl<'a> Frame<'a> {
             } else {
                 vec![]
             };
+            let batch = self.ready.len();
+            for (i, p) in parts.iter().enumerate() {
+                if self.staged.len() <= p.site {
+                    self.staged.resize(p.site + 1, None)
+                }
+                self.staged[p.site] = Some((batch, i))
+            }
             self.ready.push(Ready {
                 parts,
                 out,
@@ -155,12 +183,7 @@ impl<'a> Frame<'a> {
     }
 
     pub(super) fn scheduled(&self, e: &Expr) -> Option<(usize, usize)> {
-        self.ready.iter().enumerate().find_map(|(k, v)| {
-            v.parts
-                .iter()
-                .position(|p| p.site == e.site)
-                .map(|j| (k, j))
-        })
+        self.staged.get(e.site).copied().flatten()
     }
 
     pub(super) fn consume(
@@ -178,7 +201,7 @@ impl<'a> Frame<'a> {
         let start = part.start;
         part.start += rows.len();
         debug_assert!(part.start <= part.end);
-        out.collect_numeric(rows.len(), |i| batch.out.at(start + i));
+        out.collect_typed(rows.len(), |i| batch.out.at(start + i));
         for (i, &r) in rows.iter().enumerate() {
             let pos = start + i;
             if let Ok(index) = batch.errors.binary_search_by_key(&pos, |e| e.0) {
@@ -193,9 +216,18 @@ impl<'a> Frame<'a> {
             }
         }
         if part.start == part.end {
+            self.staged[e.site] = None;
             batch.parts.swap_remove(j);
+            if let Some(moved) = batch.parts.get(j) {
+                self.staged[moved.site] = Some((k, j))
+            }
             if batch.parts.is_empty() {
-                self.pool.push(self.ready.swap_remove(k).out)
+                self.pool.push(self.ready.swap_remove(k).out);
+                if let Some(moved) = self.ready.get(k) {
+                    for (index, p) in moved.parts.iter().enumerate() {
+                        self.staged[p.site] = Some((k, index))
+                    }
+                }
             }
         }
         out
@@ -237,32 +269,7 @@ impl<'a> Frame<'a> {
                     || matches!(site, Site::Quiet) && !rows.iter().copied().eq(0..rows.len())
                 {
                     bound = bound.select(rows);
-                    if let Some(d) = &mut cx.metrics {
-                        d.gathered += rows.len()
-                    }
-                }
-                if let Some(d) = &mut cx.metrics {
-                    d.widths.push(rows.len());
-                    d.submissions.push(Submission {
-                        id: e.id,
-                        site: e.site,
-                        sites: vec![e.site],
-                        domain: self.domain,
-                        ready: self.clock,
-                        width: rows.len(),
-                        ordered: e.ordered,
-                        reads: code
-                            .reads()
-                            .filter_map(|dep| match dep.access {
-                                lane::Access::Read(s) => {
-                                    let addr = map[s];
-                                    Some((addr, self.versions[addr.index()]))
-                                }
-                                _ => None,
-                            })
-                            .collect(),
-                    });
-                    d.typed_reads+=code.reads().filter(|dep|matches!(dep.access,lane::Access::Read(s) if matches!(self.data.column(map[s]),Some(Column::I64(_)|Column::Decimal(_)|Column::Bool(_))))).count()
+                    cx.observe(|d| d.gathered += rows.len());
                 }
                 if cx.options.trace
                     && code.has_steps()
@@ -270,9 +277,12 @@ impl<'a> Frame<'a> {
                         || matches!(site,Site::Node(n) if matches!(n.op,Op::Assign(_))))
                 {
                     self.vm.run_with_steps(&bound, &mut out)
+                } else if code.is_unary() {
+                    self.vm.run_unary(&bound, &mut out)
                 } else {
                     self.vm.run(&bound, &mut out)
                 }
+                self.submission(cx, e, map, code, rows.len());
                 if !matches!(site, Site::Quiet) {
                     for &i in self.vm.failed_rows() {
                         if let Some(error) =

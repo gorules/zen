@@ -1,13 +1,17 @@
-use super::ValueRef as Cell;
 use super::compiler::Reg;
 use super::kernels::{Kernel, Result};
-use crate::Variable;
+use super::ValueRef as Cell;
 use crate::compiler::CompilerError;
 use crate::functions::internal::imp::NumberSum;
 use crate::functions::{
-    FunctionKind, FunctionRegistry, InternalFunction as F, MethodKind, MethodRegistry,
-    arguments::Arguments, defs::FunctionDefinition,
+    arguments::Arguments, defs::FunctionDefinition, FunctionKind, FunctionRegistry,
+    InternalFunction as F, MethodKind, MethodRegistry,
 };
+use crate::Variable;
+#[cfg(not(feature = "regex-lite"))]
+use regex::Regex;
+#[cfg(feature = "regex-lite")]
+use regex_lite::Regex;
 use smallvec::SmallVec;
 use std::rc::Rc;
 
@@ -19,6 +23,10 @@ pub(super) struct Call {
 enum Kind {
     Function(FunctionKind),
     Method,
+    Pattern {
+        regex: Option<Box<Regex>>,
+        extract: bool,
+    },
 }
 
 impl Call {
@@ -38,6 +46,14 @@ impl Call {
             count,
         )
     }
+    pub fn prepare_pattern(&mut self, pattern: &str) {
+        if let Kind::Function(FunctionKind::Internal(f @ (F::Matches | F::Extract))) = &self.kind {
+            self.kind = Kind::Pattern {
+                regex: Regex::new(pattern).ok().map(Box::new),
+                extract: matches!(f, F::Extract),
+            }
+        }
+    }
     pub fn method(kind: &MethodKind, count: usize) -> std::result::Result<Self, CompilerError> {
         let definition =
             MethodRegistry::get_definition(kind).ok_or_else(|| CompilerError::UnknownFunction {
@@ -55,7 +71,9 @@ impl Call {
         if !(min..=min + definition.optional_parameters()).contains(&count) {
             let message = "Invalid number of arguments".into();
             return Err(match kind {
-                Kind::Function(_) => CompilerError::InvalidFunctionCall { name, message },
+                Kind::Function(_) | Kind::Pattern { .. } => {
+                    CompilerError::InvalidFunctionCall { name, message }
+                }
                 Kind::Method => CompilerError::InvalidMethodCall { name, message },
             });
         }
@@ -73,6 +91,34 @@ impl Call {
     where
         'a: 'r,
     {
+        if let Kind::Pattern { regex, extract } = &self.kind {
+            // Validate the argument before surfacing an invalid literal.
+            // Other input types still use the ordinary argument diagnostics.
+            if let Some(text) = get(args[0]).text() {
+                let re = regex.as_ref().ok_or_else(|| {
+                    Kernel::error(
+                        "CallFunction",
+                        format!(
+                            "Function `{}` failed: Invalid regular expression",
+                            self.name
+                        ),
+                    )
+                })?;
+                if !extract {
+                    return Ok(Cell::Bool(re.is_match(text)));
+                }
+                let groups = re
+                    .captures(text)
+                    .map(|c| {
+                        c.iter()
+                            .flatten()
+                            .map(|m| Variable::String(m.as_str().into()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                return Ok(Variable::from_array(groups).into());
+            }
+        }
         if let Kind::Function(FunctionKind::Internal(f)) = &self.kind {
             let first = args.first().map(|r| get(*r));
             match (f, first) {
@@ -126,7 +172,7 @@ impl Call {
             .map(Cell::from)
             .map_err(|e| {
                 let (op, label) = match self.kind {
-                    Kind::Function(_) => ("CallFunction", "Function"),
+                    Kind::Function(_) | Kind::Pattern { .. } => ("CallFunction", "Function"),
                     Kind::Method => ("CallMethod", "Method"),
                 };
                 Kernel::error(op, format!("{label} `{}` failed: {e}", self.name))

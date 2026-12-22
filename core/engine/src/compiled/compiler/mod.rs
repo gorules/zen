@@ -37,6 +37,7 @@ struct Compiler {
     isolate: bool,
     history: bool,
     names: HashMap<Name, Slot>,
+    nested_input: Option<Slot>,
     captures: Vec<Slot>,
     inside_loop: bool,
 }

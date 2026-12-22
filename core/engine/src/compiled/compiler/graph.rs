@@ -155,6 +155,8 @@ impl Compiler {
         };
         let history = self.slots.scope();
         let outer_history = std::mem::take(&mut self.history);
+        let outer_input =
+            std::mem::replace(&mut self.nested_input, (!stack.is_empty()).then_some(root));
         let outer_names = std::mem::take(&mut self.names);
         let outer_loop = std::mem::take(&mut self.inside_loop);
         let outer_captures = std::mem::take(&mut self.captures);
@@ -164,6 +166,12 @@ impl Compiler {
         let mut terminals = Vec::new();
         let mut straight = true;
         let (order, joins) = Self::topology(&model);
+        // In a split graph a name can be linked only when its definition
+        // is unambiguous and runs on every path to the consumer.
+        let mut occurrences = HashMap::default();
+        for n in &model.nodes {
+            *occurrences.entry(n.name.clone()).or_insert(0usize) += 1;
+        }
         for &i in &order {
             let prior_effects = self.effects;
             let prior_local = self.local_effects;
@@ -254,6 +262,22 @@ impl Compiler {
             } else {
                 input
             };
+            if enabled && !straight {
+                self.names.clear();
+                let mut incoming = edges.as_slice();
+                while let [edge] = incoming {
+                    let source = &nodes[edge.from.0];
+                    if occurrences[&source.model.name] == 1 {
+                        self.names.insert(source.model.name.clone(), source.output);
+                    }
+                    incoming = &source.edges;
+                }
+                if let Some(first) = nodes.first().filter(|n| {
+                    matches!(n.model.kind, InputNode { .. }) && occurrences[&n.model.name] == 1
+                }) {
+                    self.names.insert(first.model.name.clone(), first.output);
+                }
+            }
             let mut scope = Scope {
                 nodes: enabled.then_some(history),
                 ..Scope::new(input)
@@ -453,11 +477,53 @@ impl Compiler {
             if !model.edges.iter().any(|e| e.source_id == node.id) {
                 terminals.push((i, id));
             }
-            let list = each.filter(|_| !attrs.pass_through).map(|_| {
+            let list = each
+                .filter(|_| {
+                    !attrs.pass_through
+                        || attrs
+                            .output_path
+                            .as_ref()
+                            .is_some_and(|p| !p.is_empty() && !p.contains('.'))
+                })
+                .map(|_| {
+                    attrs
+                        .output_path
+                        .as_ref()
+                        .map_or(output, |p| self.path(output, p))
+                });
+            let wrap = if each.is_none() && !attrs.pass_through {
                 attrs
                     .output_path
                     .as_ref()
-                    .map_or(output, |p| self.path(output, p))
+                    .filter(|p| !p.is_empty())
+                    .map(|p| self.path(output, p))
+            } else {
+                None
+            };
+            let mut patches = vec![];
+            if attrs.pass_through && each.is_none() && attrs.output_path.is_none() && !overlapping {
+                if let Op::Assign(fields) = &op {
+                    if fields.iter().all(|a| !a.target.path.contains('.')) {
+                        for a in fields {
+                            let key = &a.target.path;
+                            let patch = (
+                                self.slots.field(output, key),
+                                self.slots.field(input, key),
+                                a.target.slot,
+                            );
+                            if !patches.contains(&patch) {
+                                patches.push(patch)
+                            }
+                        }
+                    }
+                }
+            }
+            let join_base = edges.first().map(|e| nodes[e.from.0].input).filter(|base| {
+                edges.len() > 1
+                    && edges.iter().all(|e| {
+                        let prior = &nodes[e.from.0];
+                        prior.input == *base && !prior.patches.is_empty()
+                    })
             });
             let mut join: Vec<JoinField> = vec![];
             if edges.len() > 1 {
@@ -467,21 +533,26 @@ impl Compiler {
                         join.clear();
                         break;
                     };
-                    if prev.output != prev.value
-                        || fields.iter().any(|f| f.target.path.contains('.'))
-                    {
+                    if join_base.is_none() && prev.output != prev.value && prev.wrap.is_none() {
                         join.clear();
                         break;
                     }
                     for field in fields {
-                        let target = self.slots.field(input, &field.target.path);
-                        let source = (k, field.target.slot);
+                        let path = prev
+                            .attrs
+                            .output_path
+                            .as_deref()
+                            .unwrap_or(&field.target.path);
+                        let key = path.split('.').next().expect("field");
+                        let target = self.slots.field(input, key);
+                        let source = (k, self.slots.field(prev.output, key));
                         if let Some(f) = join.iter_mut().find(|f| f.target == target) {
                             if !f.sources.contains(&source) {
                                 f.sources.push(source)
                             }
                         } else {
                             join.push(JoinField {
+                                prior: join_base.map(|base| self.slots.field(base, key)),
                                 target,
                                 sources: vec![source],
                             })
@@ -489,8 +560,7 @@ impl Compiler {
                     }
                 }
             }
-            if enabled && straight && !(matches!(node.kind, InputNode { .. }) && !stack.is_empty())
-            {
+            if enabled && straight {
                 self.names.insert(node.name.clone(), output);
             }
             let captures = std::mem::take(&mut self.captures);
@@ -505,6 +575,7 @@ impl Compiler {
                     .count()
                     > 1
                     && (matches!(node.kind, InputNode { .. })
+                        || wrap.is_some()
                         || matches!(&op,Op::Assign(a) if a.iter().any(|x|x.target.path.contains('.'))));
             let effects = self.effects - prior_effects;
             let span = match &op {
@@ -523,6 +594,23 @@ impl Compiler {
             nodes.push(Node {
                 windows: vec![],
                 fanout: vec![],
+                connected: match &node.kind {
+                    SwitchNode { content }
+                        if model.edges.iter().any(|e| e.source_id == node.id) =>
+                    {
+                        content
+                            .statements
+                            .iter()
+                            .map(|s| {
+                                model.edges.iter().any(|e| {
+                                    e.source_id == node.id
+                                        && e.source_handle.as_ref() == Some(&s.id)
+                                })
+                            })
+                            .collect()
+                    }
+                    _ => vec![],
+                },
                 script,
                 bytecode,
                 span,
@@ -545,6 +633,9 @@ impl Compiler {
                 captures,
                 list,
                 join,
+                join_base,
+                wrap,
+                patches,
                 validation,
                 schema_salt,
                 schema_error,
@@ -562,7 +653,8 @@ impl Compiler {
         let result = if straight
             || terminals.len() == 1
                 && matches!(nodes[terminals[0].0].model.kind, OutputNode { .. })
-                && nodes[terminals[0].0].edges.len() > 1
+                && (nodes[terminals[0].0].edges.len() > 1
+                    || matches!(nodes[terminals[0].0].edges.as_slice(),[e] if matches!(nodes[e.from.0].op,Op::Assign(_)) && !nodes[e.from.0].patches.is_empty()))
         {
             nodes[terminals[0].0].output
         } else {
@@ -571,6 +663,7 @@ impl Compiler {
         let history = nodes.iter().any(|n| n.needs_history);
         self.history = outer_history;
         self.names = outer_names;
+        self.nested_input = outer_input;
         self.captures = outer_captures;
         self.inside_loop = outer_loop;
         let mut visits = Vec::new();

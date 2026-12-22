@@ -6,7 +6,7 @@ use crate::lexer::{ArithmeticOperator as A, Bracket, Lexer, LogicalOperator as L
 use crate::parser::{Node, Parser};
 use crate::{ExpressionKind, IsolateError, Variable};
 use bumpalo::Bump;
-use rust_decimal::{Decimal, prelude::ToPrimitive};
+use rust_decimal::{prelude::ToPrimitive, Decimal};
 use std::ops::Bound;
 pub type DecimalRange = (Bound<Decimal>, Bound<Decimal>);
 
@@ -43,6 +43,7 @@ pub struct Program {
     pub(super) count: usize,
     pub(super) dollar: Option<Slot>,
     pub(super) ordered: bool,
+    pub(super) locals: bool,
     observable: bool,
     pub(super) mutable_aliases: bool,
     slots: Slots,
@@ -98,14 +99,44 @@ impl Program {
         if let Some(last) = body.code.last_mut() {
             last.step = 0
         }
+        // Flat expression-local stores have no cross-row visibility. Nested
+        // paths, escaping result objects and item scopes retain Row semantics.
+        let locals = c.ordered
+            && !c.observable
+            && !c.mutable_aliases
+            && matches!(
+                body.code.first().map(|i| &i.op),
+                Some(Op::BeginAssignments(false))
+            )
+            && matches!(
+                body.code.last().map(|i| &i.op),
+                Some(Op::EndAssignments(Some(_)))
+            )
+            && body.code.iter().all(|i| match i.op {
+                Op::Read(s, _) | Op::Store(s, _) => {
+                    matches!(c.slots[s].step, Step::Field(_)) && c.slots[s].parent == Slot::ROOT
+                }
+                Op::BeginAssignments(true)
+                | Op::EndAssignments(None)
+                | Op::Branch(..)
+                | Op::Iterate(_) => false,
+                _ => true,
+            })
+            && body
+                .code
+                .iter()
+                .filter(|i| matches!(i.op, Op::BeginAssignments(_)))
+                .count()
+                == 1;
         Ok(Self {
+            locals,
             steps: c.steps,
             body,
             dollar,
             count: c.peak,
             slots: c.slots,
             dependencies: c.dependencies,
-            ordered: c.ordered,
+            ordered: c.ordered && !locals,
             observable: c.observable,
             mutable_aliases: c.mutable_aliases,
         })
@@ -126,6 +157,12 @@ impl Program {
             .iter()
             .filter(|d| matches!(d.access, Access::Write(_)))
     }
+    pub fn is_unary(&self) -> bool {
+        self.dollar.is_some()
+    }
+    pub fn local_stores(&self) -> bool {
+        self.locals
+    }
     pub fn ordered(&self) -> bool {
         self.ordered
     }
@@ -137,11 +174,9 @@ impl Program {
     /// A compiled scalar literal, with no reads or effects.
     pub fn literal(&self) -> Option<&Variable> {
         match self.body.code.as_slice() {
-            [
-                Instruction {
-                    op: Op::Literal(v), ..
-                },
-            ] if self.dollar.is_none() => Some(v),
+            [Instruction {
+                op: Op::Literal(v), ..
+            }] if self.dollar.is_none() => Some(v),
             _ => None,
         }
     }
@@ -166,12 +201,10 @@ impl Program {
     }
     pub fn projection(&self) -> Option<Slot> {
         match self.body.code.as_slice() {
-            [
-                Instruction {
-                    op: Op::Read(slot, _),
-                    ..
-                },
-            ] if self.dollar.is_none() => Some(*slot),
+            [Instruction {
+                op: Op::Read(slot, _),
+                ..
+            }] if self.dollar.is_none() => Some(*slot),
             _ => None,
         }
     }
@@ -213,6 +246,11 @@ impl Program {
             Op::Binary(Operator::Arithmetic(A::Multiply), _, _) if n.to_i32().is_some() => Some(s),
             _ => None,
         }
+    }
+    /// Whether an aggregate consumes its collection without exporting a
+    /// reference to any of its members.
+    pub fn is_reduction(&self) -> bool {
+        matches!(self.body.code.last().map(|i|&i.op),Some(Op::Iterate(it)) if it.sum)
     }
     pub fn registers(&self) -> usize {
         self.count
@@ -276,12 +314,9 @@ impl Block {
         } else {
             None
         };
-        let [
-            Instruction {
-                op: Op::Read(s, _), ..
-            },
-            rest @ ..,
-        ] = code
+        let [Instruction {
+            op: Op::Read(s, _), ..
+        }, rest @ ..] = code
         else {
             return None;
         };
@@ -292,12 +327,10 @@ impl Block {
         };
         if op == C::In && !reverse {
             let high = Self::number(&mut code)?;
-            let [
-                Instruction {
-                    op: Op::Interval(l, r, _, _),
-                    ..
-                },
-            ] = code
+            let [Instruction {
+                op: Op::Interval(l, r, _, _),
+                ..
+            }] = code
             else {
                 return None;
             };
@@ -673,22 +706,31 @@ impl<'a> Compiler<'a> {
                 arguments,
             } => self.iteration(*kind, arguments, false, code)?,
             Node::FunctionCall { kind, arguments } => {
-                let call = Call::function(kind, arguments.len())?;
-                if matches!(
-                    kind,
-                    FunctionKind::Internal(F::Rand | F::Date) | FunctionKind::Deprecated(_)
-                ) {
+                let mut call = Call::function(kind, arguments.len())?;
+                if let Some(Node::String(pattern)) = arguments.get(1) {
+                    call.prepare_pattern(pattern)
+                }
+                // A time-zone name passed as the first argument to d()
+                // reads the clock. Only fixed timestamps and dates are pure.
+                let effect = match kind {
+                    FunctionKind::Internal(F::Rand) | FunctionKind::Deprecated(_) => true,
+                    FunctionKind::Internal(F::Date) => match arguments.first() {
+                        Some(Node::Number(_)) => false,
+                        Some(Node::String(s)) => s.parse::<chrono_tz::Tz>().is_ok(),
+                        _ => true,
+                    },
+                    _ => false,
+                };
+                if effect {
                     self.observable = true;
                     self.ordered = true
                 }
                 if let (
                     FunctionKind::Internal(F::Sum),
-                    [
-                        Node::FunctionCall {
-                            kind: FunctionKind::Closure(Loop::Map),
-                            arguments: inner,
-                        },
-                    ],
+                    [Node::FunctionCall {
+                        kind: FunctionKind::Closure(Loop::Map),
+                        arguments: inner,
+                    }],
                 ) = (kind, *arguments)
                 {
                     let map_step = self.step(arguments[0]);

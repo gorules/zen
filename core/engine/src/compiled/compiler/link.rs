@@ -34,7 +34,7 @@ impl Compiler {
             ordered = p.ordered();
             self.effects += usize::from(p.observable());
             self.local_effects += usize::from(ordered);
-            self.isolate |= p.writes().next().is_some();
+            self.isolate |= !p.local_stores() && p.writes().next().is_some();
             let mut overrides = Vec::new();
             for (slot, path) in p.slots().iter() {
                 if path.parent != Slot::ROOT {
@@ -57,9 +57,11 @@ impl Compiler {
                                         self.history = true;
                                         continue;
                                     }
+                                    let mut child = None;
                                     while p.slots()[read].parent != slot
                                         && !matches!(p.slots()[read].step, Step::Scope)
                                     {
+                                        child = Some(read);
                                         read = p.slots()[read].parent
                                     }
                                     if p.slots()[read].parent != slot {
@@ -70,6 +72,24 @@ impl Compiler {
                                         continue;
                                     };
                                     if let Some(&source) = self.names.get(name.as_str()) {
+                                        // A child's input has an extra $nodes member in
+                                        // history. A static field can bypass that wrapper.
+                                        let source = if Some(source) == self.nested_input {
+                                            let Some((id, Step::Field(key))) =
+                                                child.map(|id| (id, &p.slots()[id].step))
+                                            else {
+                                                self.history = true;
+                                                continue;
+                                            };
+                                            if key.as_str() == "$nodes" {
+                                                self.history = true;
+                                                continue;
+                                            }
+                                            read = id;
+                                            self.slots.field(source, key)
+                                        } else {
+                                            source
+                                        };
                                         overrides.push((read, source));
                                         if self.inside_loop && !self.captures.contains(&source) {
                                             self.captures.push(source)

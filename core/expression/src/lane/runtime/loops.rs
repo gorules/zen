@@ -99,6 +99,35 @@ impl<'a> Runner<'a> {
     pub(super) fn reduce(&mut self, b: &Bound<'_, 'a>, it: &Iteration, dst: usize, domain: Domain) {
         let source = &self.vectors[it.input.index()];
         if let columns::Location::Input(s) = source.location {
+            if let Some((offsets, child, item, map, selection)) = b.stored_list(s) {
+                if let Some(mapping) =
+                    map.project_scope(b.program.slots(), child.layout(), it.scope, item)
+                {
+                    let mut items = b.program.link(&mapping, child);
+                    items.root = it.scope;
+                    if let Some(stats) = &mut self.stats {
+                        stats.linked_reductions += 1
+                    }
+                    if domain.mask.is_none()
+                        && self.faults.is_empty()
+                        && matches!(selection, Selection::All)
+                    {
+                        self.reduce_children(&items, it, offsets, dst);
+                    } else {
+                        let mut rows = Vec::new();
+                        let mut selected = vec![0];
+                        for i in 0..b.len() {
+                            if domain.active(i) && !self.faults.failed(i) {
+                                let r = selection.index(i).expect("logical parent");
+                                rows.extend(offsets[r]..offsets[r + 1]);
+                            }
+                            selected.push(rows.len());
+                        }
+                        self.reduce_children(&items.select(&rows), it, &selected, dst)
+                    }
+                    return;
+                }
+            }
             if let Some((offsets, child)) = b
                 .list(s)
                 .filter(|_| domain.mask.is_none() && self.faults.is_empty())

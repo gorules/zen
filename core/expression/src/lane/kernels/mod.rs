@@ -166,7 +166,7 @@ impl Kernel {
             _ => unreachable!(),
         }
     }
-    fn equal(a: &Cell, b: &Cell) -> bool {
+    pub(in crate::lane) fn equal(a: &Cell, b: &Cell) -> bool {
         match (a, b) {
             (Cell::Number(x), Cell::Number(y)) => x == y,
             (Cell::Bool(x), Cell::Bool(y)) => x == y,

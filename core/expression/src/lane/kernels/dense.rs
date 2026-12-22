@@ -271,7 +271,9 @@ impl<'a> Numbers<'a> {
                 Ok(n) => Cell::Number(n),
                 Err(other) => other,
             };
-        if let (Some(x), Some(y)) = (a.physical(), b.physical()) {
+        if let (None, true, Some(x), Some(y)) =
+            (domain.mask, faults.is_empty(), a.physical(), b.physical())
+        {
             let overflow = Self::dense_integer(kind, x, y, out.integer_slice(n));
             let mut repair = |i| {
                 if domain.active(i) && !faults.failed(i) {

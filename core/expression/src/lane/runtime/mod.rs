@@ -3,8 +3,9 @@ mod columns;
 mod loops;
 mod row;
 
-use super::compiler::{Block, Branch, Op, Reg};
+use super::compiler::{Block, Branch, Lookup, Op, Reg};
 use super::kernels::{Kernel, Result};
+use super::Selection;
 use super::{Column, Mapping, Output, Program, Slot, Storage, ValueRef as Cell, View};
 use crate::functions::{arguments::Arguments, internal};
 use crate::lexer::LogicalOperator as L;
@@ -65,21 +66,53 @@ impl Faults {
 #[derive(Clone, Copy)]
 pub(super) struct Domain<'m> {
     pub len: usize,
-    pub mask: Option<(&'m [bool], bool)>,
+    pub mask: Option<&'m [bool]>,
+    pub rows: Selection<'m>,
 }
 impl Domain<'_> {
     #[inline]
     pub fn active(self, i: usize) -> bool {
-        self.mask.is_none_or(|(flags, active)| flags[i] == active)
+        self.mask.is_none_or(|flags| flags[i])
     }
 }
 
+/// The dispatch decision for a real submission, before instruction fallbacks.
+#[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
+pub enum ExecutionPath {
+    #[default]
+    Columns,
+    Single,
+    Ordered,
+    Steps,
+}
+#[derive(Clone, Copy, Default, Debug)]
+pub struct RunStats {
+    pub path: ExecutionPath,
+    pub unary: bool,
+    pub numeric: usize,
+    pub predicates: usize,
+    pub dictionary_tests: usize,
+    pub conditional_rows: usize,
+    pub scalar_cells: usize,
+    pub local_writes: usize,
+    pub linked_reductions: usize,
+}
+#[derive(Default)]
+struct Arm<'a> {
+    out: Output<'a>,
+    rows: Vec<usize>,
+    mask: Vec<bool>,
+}
 /// Reusable scratch. Borrowed results last as long as the input. One failure
 /// affects only its logical row, including repeated physical indices.
 #[derive(Default)]
 pub struct Runner<'a> {
     cells: Vec<Cell<'a>>,
     vectors: Vec<Vector<'a>>,
+    locals: Vec<(bool, Vector<'a>)>,
+    arms: Vec<Arm<'a>>,
+    dictionary: Vec<Option<bool>>,
+    stats: Option<RunStats>,
     row: Row<'a>,
     faults: Faults,
     children: Faults,
@@ -93,6 +126,12 @@ impl<'a> Runner<'a> {
     pub fn new() -> Self {
         Self::default()
     }
+    pub fn enable_diagnostics(&mut self, enabled: bool) {
+        self.stats = enabled.then(RunStats::default)
+    }
+    pub fn diagnostics(&self) -> Option<RunStats> {
+        self.stats
+    }
     pub fn failed_rows(&self) -> &[usize] {
         &self.faults.failed_rows
     }
@@ -104,11 +143,24 @@ impl<'a> Runner<'a> {
         self.cells.resize(b.program.count, Cell::Missing);
         self.faults.clear();
         self.steps.clear();
+        if let Some(stats) = &mut self.stats {
+            *stats = RunStats {
+                path: ExecutionPath::Single,
+                unary: b.program.is_unary(),
+                ..Default::default()
+            }
+        }
         self.evaluate_row(b, 0)
     }
     pub fn run(&mut self, b: &Bound<'_, 'a>, out: &mut Output<'a>) {
         self.steps.clear();
         self.execute(b, out)
+    }
+    /// Execute a unary predicate with its linked $ column. Missing context
+    /// takes precedence over faults in the body and only bool may escape.
+    pub fn run_unary(&mut self, b: &Bound<'_, 'a>, out: &mut Output<'a>) {
+        assert!(b.program.is_unary(), "expected unary program");
+        self.run(b, out)
     }
     pub fn run_with_steps(&mut self, b: &Bound<'_, 'a>, out: &mut Output<'a>) {
         self.steps.clear();
@@ -126,13 +178,84 @@ impl<'a> Runner<'a> {
         let n = b.len();
         self.cells.resize(b.program.count, Cell::Missing);
         self.faults.clear();
-        if self.steps.is_empty() && !b.program.ordered && b.columnar() && b.program.dollar.is_none()
-        {
+        let path = if !self.steps.is_empty() {
+            ExecutionPath::Steps
+        } else if b.program.ordered {
+            ExecutionPath::Ordered
+        } else if !b.columnar() {
+            ExecutionPath::Single
+        } else {
+            ExecutionPath::Columns
+        };
+        if let Some(stats) = &mut self.stats {
+            *stats = RunStats {
+                path,
+                unary: b.program.is_unary(),
+                ..Default::default()
+            }
+        }
+        if path == ExecutionPath::Columns {
+            if b.program.locals {
+                self.locals
+                    .resize_with(b.program.slots().len(), Default::default);
+                for (valid, _) in &mut self.locals {
+                    *valid = false
+                }
+            }
+            if let Some(slot) = b.program.dollar {
+                let dense = matches!(
+                    b.column(slot),
+                    Some(
+                        Column::I64(_)
+                            | Column::Decimal(_)
+                            | Column::Bool(_)
+                            | Column::Text(_)
+                            | Column::Struct(_)
+                    )
+                );
+                if !dense {
+                    let mut missing = 0;
+                    for i in 0..n {
+                        let value = match b.direct(slot, i) {
+                            Some(v) => Ok(v),
+                            None => {
+                                self.row.reset(b, i);
+                                self.row.read(b, slot, Lookup::Env)
+                            }
+                        };
+                        match value {
+                            Ok(Cell::Missing) => self
+                                .faults
+                                .share(i, &mut missing, || IsolateError::MissingContextReference),
+                            Err(e) => self.faults.set(i, e),
+                            _ => {}
+                        }
+                    }
+                }
+            }
             self.vectors.resize_with(b.program.count, Vector::default);
             self.prefixes.iter_mut().for_each(Vec::clear);
             self.columns(b, &b.program.body);
             let r = b.program.body.result;
-            self.export(b, r, out);
+            if b.program.is_unary() {
+                let result = &self.vectors[r.index()];
+                let dst = out.booleans();
+                let mut cast = 0;
+                dst.extend((0..n).map(|i| {
+                    if self.faults.failed(i) {
+                        return false;
+                    }
+                    if let Cell::Bool(v) = result.at(b, i) {
+                        v
+                    } else {
+                        self.faults
+                            .share(i, &mut cast, || IsolateError::ValueCastError);
+                        false
+                    }
+                }))
+            } else {
+                self.export(b, r, out);
+            }
             for &i in &self.faults.failed_rows {
                 out.replace(i, Cell::Missing)
             }

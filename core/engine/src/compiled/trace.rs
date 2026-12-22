@@ -36,12 +36,46 @@ pub(super) struct Observation {
 pub(super) struct NodeEvent {
     pub model: Arc<DecisionNode>,
     pub incoming: Vec<Name>,
-    pub input: Variable,
-    pub output: Variable,
+    pub slots: (Slot, Slot),
+    pub values: std::cell::OnceCell<NodeValues>,
     pub error: Option<String>,
     pub perf: u64,
     pub detail: Observation,
 }
+#[derive(Debug, Clone)]
+pub(super) struct NodeValues {
+    input: Variable,
+    output: Variable,
+}
+
+impl NodeEvent {
+    pub(super) fn resolve(&self, data: &Storage, row: usize) {
+        self.values.get_or_init(|| {
+            if let Some(sub) = &self.detail.sub {
+                sub.resolve(data, row)
+            }
+            let input = data.at(self.slots.0, row).materialize();
+            let input = if matches!(self.model.kind, Kind::InputNode { .. }) {
+                input.deep_clone()
+            } else {
+                input
+            };
+            NodeValues {
+                input,
+                output: data.at(self.slots.1, row).materialize(),
+            }
+        });
+    }
+}
+
+// A trace can escape the owning frame only after resolution.
+impl std::ops::Deref for NodeEvent {
+    type Target = NodeValues;
+    fn deref(&self) -> &NodeValues {
+        self.values.get().expect("trace resolved before export")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct Execution {
     id: Name,
@@ -67,6 +101,13 @@ impl Trace {
         Self {
             policy,
             events: vec![],
+        }
+    }
+    pub(super) fn resolve(&self, data: &Storage, row: usize) {
+        for event in &self.events {
+            if let Event::Node(n) = event {
+                n.resolve(data, row)
+            }
         }
     }
     pub(super) fn record(&mut self, event: Event) {
@@ -231,7 +272,9 @@ impl Trace {
                 prior.push(e)
             }
         }
-        json!({"nodes":nodes})
+        let mut doc = json!({});
+        doc["nodes"] = Value::Array(nodes);
+        doc
     }
     /// Check the envelope and reserved markers without interpreting user
     /// literals, metadata, or expressions as directives.
@@ -315,7 +358,9 @@ impl Wire {
         if v.as_object()
             .is_some_and(|m| m.keys().any(|k| k.starts_with('$')))
         {
-            json!({"$literal":v})
+            let mut wrapper = json!({});
+            wrapper["$literal"] = v;
+            wrapper
         } else {
             v
         }
@@ -323,11 +368,14 @@ impl Wire {
     fn encoded(v: Value) -> Value {
         match v {
             Value::Array(items) => Self::column(items.into_iter().map(Self::encoded).collect()),
-            Value::Object(obj) => Self::literal(Value::Object(
-                obj.into_iter()
-                    .map(|(k, v)| (k, Self::encoded(v)))
-                    .collect(),
-            )),
+            Value::Object(mut obj) => {
+                for v in obj.values_mut() {
+                    if v.is_array() || v.is_object() {
+                        *v = Self::encoded(v.take());
+                    }
+                }
+                Self::literal(Value::Object(obj))
+            }
             v => v,
         }
     }
@@ -369,12 +417,12 @@ impl Wire {
     }
     fn output(input: &Variable, output: &Variable) -> Value {
         let to = json!(output);
-        let whole = Self::encoded(to.clone());
         if !input.is_object() || !output.is_object() {
-            return whole;
+            return Self::encoded(to);
         }
         let mut delta = json!({});
         Self::diff("", &json!(input), &to, &mut delta);
+        let whole = Self::encoded(to);
         if delta != json!({}) && delta.to_string().len() < whole.to_string().len() {
             delta
         } else {
@@ -427,12 +475,13 @@ impl Wire {
             indices.push(json!(index));
             timings.push(Value::Array(row));
         }
-        let mut out = json!({"timings":timings});
+        let mut out = json!({});
+        out["timings"] = Value::Array(timings);
         if paths.len() == 1 {
             if nested {
                 out["path"] = paths.pop().expect("one path")
             } else {
-                out["paths"] = json!(paths)
+                out["paths"] = Value::Array(paths)
             }
             out["iterations"] = json!(indices.len())
         } else if nested && paths.len() == indices.len() {
@@ -489,13 +538,13 @@ impl Wire {
             let n = values[i..].iter().take_while(|v| **v == values[i]).count();
             if n == 1 && values[i].is_object() && i + 2 < values.len() {
                 if let Some((count, step)) = Self::sequence(&values[i..]) {
-                    runs.push(json!([values[i], count, step]));
+                    runs.push(Value::Array(vec![values[i].clone(), json!(count), step]));
                     i += count;
                     continue;
                 }
             }
             if n > 1 {
-                runs.push(json!([values[i], n]));
+                runs.push(Value::Array(vec![values[i].clone(), json!(n)]));
                 i += n;
                 continue;
             }
@@ -520,7 +569,7 @@ impl Wire {
                     }
                 }
             }
-            runs.push(json!([values[i]]));
+            runs.push(Value::Array(vec![values[i].clone()]));
             i += 1;
         }
         for v in &values {
@@ -533,11 +582,28 @@ impl Wire {
                 break;
             }
         }
-        let pick = (at.len() == values.len() && (unique.len() < 10 || !values[0].is_number()))
-            .then(|| json!({"$pick":unique,"at":at}));
+        let pick = (at.len() == values.len()
+            && unique.len() < values.len()
+            && (unique.len() < 10 || !values[0].is_number()))
+        .then(|| {
+            let mut pick = json!({"at":at});
+            pick["$pick"] = Value::Array(unique.into_iter().cloned().collect());
+            pick
+        });
+        let runs = (runs.len() < values.len()).then(|| {
+            let mut candidate = json!({});
+            candidate["$runs"] = Value::Array(runs);
+            candidate
+        });
+        if runs.is_none() && pick.is_none() {
+            return Value::Array(values);
+        }
         let mut best = Value::Array(values);
-        for alternative in std::iter::once(json!({"$runs":runs})).chain(pick) {
-            if alternative.to_string().len() + 4 < best.to_string().len() {
+        let mut size = best.to_string().len();
+        for alternative in runs.into_iter().chain(pick) {
+            let bytes = alternative.to_string().len();
+            if bytes + 4 < size {
+                size = bytes;
                 best = alternative
             }
         }
@@ -642,12 +708,15 @@ impl NodeEvent {
             v["failed"] = json!(true);
             v["error"] = json!(e)
         }
-        let output = Wire::output(&self.input, &self.output);
+        // Expression results have their own wire representation. Avoid
+        // building (and immediately discarding) an entire record diff.
+        let results = matches!(kind,Kind::ExpressionNode{content} if content.transform_attributes.execution_mode!=TransformExecutionMode::Loop || !detail.items.is_empty());
         if self.error.is_none()
-            && self.output != self.input
+            && !results
             && !matches!(kind, Kind::OutputNode { .. })
+            && self.output != self.input
         {
-            v["output"] = output.clone()
+            v["output"] = Wire::output(&self.input, &self.output)
         }
         let scope = |v: &mut Value, attrs: &TransformAttributes| {
             if let Some(field) = &attrs.input_field {
@@ -700,7 +769,9 @@ impl NodeEvent {
                     {
                         let mut times = Vec::new();
                         Wire::path_times(&mut graph, &mut times);
-                        v["sub"] = json!({"path":graph,"timings":[times]});
+                        v["sub"] = json!({});
+                        v["sub"]["path"] = graph;
+                        v["sub"]["timings"] = Value::Array(vec![Value::Array(times)]);
                     } else {
                         v["sub"] = graph
                     }
@@ -792,9 +863,6 @@ impl NodeEvent {
                         }
                     }
                 }
-                if let Some(obj) = v.as_object_mut() {
-                    obj.remove("output");
-                }
                 if attrs.pass_through && self.error.is_none() {
                     let from = if each {
                         scope(&mut v, attrs);
@@ -814,8 +882,19 @@ impl NodeEvent {
                         "input+results"
                     };
                     let marker = json!({"$from":from});
+                    // Each object member occupies at least five JSON bytes,
+                    // even with an empty key and a one-digit value.
+                    let marker_size = marker.to_string().len();
+                    if self
+                        .output
+                        .as_object()
+                        .is_some_and(|obj| obj.borrow().len() * 5 + 1 > marker_size)
+                    {
+                        v["output"] = marker;
+                        return v;
+                    }
                     let raw = Wire::encoded(json!(self.output));
-                    v["output"] = if marker.to_string().len() < raw.to_string().len() {
+                    v["output"] = if marker_size < raw.to_string().len() {
                         marker
                     } else if !each && attrs.output_path.is_none() {
                         let patch = Variable::empty_object();

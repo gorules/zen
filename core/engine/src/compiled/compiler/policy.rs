@@ -118,7 +118,7 @@ impl Program {
             let mut member = match rule.write_scope(&schema.classifier) {
                 WriteScope::Entity(entity) => {
                     schema.entity_sources.get(entity.as_ref()).map(|s| Member {
-                        local: false,
+                        parents: None,
                         path: s.path.clone(),
                         source: compiler.slots.intern(&s.path),
                         entity: compiler.slots.intern(&entity),
@@ -245,19 +245,7 @@ impl Program {
                 }
             }
             if let Some(m) = &mut member {
-                m.local = matches!(&op, Op::Assign(list) if list.iter().all(|a|{
-                    if a.source.ordered{return false}
-                    let Ok(map)=&a.source.linked else{return false};
-                    let Ok(code)=&compiler.code[a.source.id.0] else{return false};
-                    code.reads().all(|dep|{
-                        let lane::Access::Read(local)=dep.access else{return false};
-                        let mut s=map[local];
-                        while s!=m.entity && !matches!(compiler.slots[s].step,Step::Scope){
-                            s=compiler.slots[s].parent
-                        }
-                        s==m.entity
-                    })
-                }));
+                m.parents = compiler.member_inputs(m, &op);
             }
             blocks.push(Block {
                 effects: compiler.effects - before,
@@ -267,6 +255,26 @@ impl Program {
                 member,
                 operands,
             });
+        }
+        // A whole-list alias must observe later item mutations. Keep the
+        // existing identity-preserving path for that entire collection.
+        let mut sources = ahash::HashSet::default();
+        for m in blocks.iter().filter_map(|b| b.member.as_ref()) {
+            sources.insert(m.source);
+        }
+        for source in sources {
+            if compiler.isolate
+                || !schema.reference_fields.is_empty()
+                || blocks.iter().any(|b| compiler.escapes(source, b))
+            {
+                for m in blocks
+                    .iter_mut()
+                    .filter_map(|b| b.member.as_mut())
+                    .filter(|m| m.source == source)
+                {
+                    m.parents = None
+                }
+            }
         }
         // Guarded writers count even if only a subset of rows will need
         // them. Keep the visited mask across phases so each runs once.
@@ -370,5 +378,79 @@ impl Demand<'_> {
             path: path.clone(),
             writers,
         }
+    }
+}
+
+impl Op {
+    fn operands(&self, mut visit: impl FnMut(&Expr) -> bool) -> bool {
+        match self {
+            Self::Assign(items) => items.iter().all(|a| visit(&a.source)),
+            Self::Assert(_, items) => items.iter().all(|a| visit(&a.expr)),
+            Self::Switch(s) => s
+                .inputs
+                .iter()
+                .filter_map(|i| i.source.as_ref())
+                .chain(
+                    s.cases
+                        .iter()
+                        .flat_map(|c| c.tests.iter().chain(&c.values).flatten()),
+                )
+                .all(visit),
+            _ => false,
+        }
+    }
+}
+impl Compiler {
+    fn overlaps(&self, a: Slot, b: Slot) -> bool {
+        a == b || self.slots.ancestors(a).any(|s| s == b) || self.slots.ancestors(b).any(|s| s == a)
+    }
+    fn member_inputs(&self, m: &Member, op: &Op) -> Option<Vec<Slot>> {
+        let mut parents = Vec::new();
+        let valid=op.operands(|e|{
+            let (Ok(map),Ok(code))=(&e.linked,&self.code[e.id.0]) else{return false};
+            if code.ordered() || code.local_stores(){return false}
+            code.reads().all(|d|{
+                let lane::Access::Read(local)=d.access else{return false};
+                let s=map[local];
+                if s==Slot::ROOT || s==m.entity || self.overlaps(s,m.source){return false}
+                let mut root=s;
+                while !matches!(self.slots[root].step,Step::Scope){
+                    if self.slots[root].parent==m.entity{
+                        return !matches!((&m.owner,&self.slots[root].step),(Some((name,_)),Step::Field(key)) if name.as_ref()==key.as_str())
+                    }
+                    root=self.slots[root].parent
+                }
+                if root==Slot::ROOT && !parents.contains(&s){parents.push(s)}
+                true
+            })
+        });
+        valid.then_some(parents)
+    }
+    fn escapes(&self, source: Slot, b: &Block) -> bool {
+        if let Some(m) = &b.member {
+            if m.source == source {
+                return m.parents.is_none();
+            }
+            if self.overlaps(m.source, source) {
+                return true;
+            }
+        }
+        let replaces = |target: &Target| self.overlaps(target.slot, source);
+        let written = match &b.op {
+            Op::Assign(items) => items.iter().any(|a| replaces(&a.target)),
+            Op::Assert(t, _) => replaces(t),
+            Op::Switch(s) => s.outputs.iter().any(|o| replaces(&o.target)),
+            _ => true,
+        };
+        written
+            || !b.op.operands(|e| {
+                let (Ok(map), Ok(code)) = (&e.linked, &self.code[e.id.0]) else {
+                    return false;
+                };
+                code.is_reduction()
+                || code.reads().all(
+                    |d| matches!(d.access,lane::Access::Read(s) if !self.overlaps(map[s],source)),
+                )
+            })
     }
 }

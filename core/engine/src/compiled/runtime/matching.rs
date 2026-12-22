@@ -118,17 +118,13 @@ impl<'a> Frame<'a> {
             if i < skip {
                 continue;
             }
-            if let Some(d) = &mut cx.metrics {
-                d.rule_checks += rows.len()
-            }
+            cx.observe(|d| d.rule_checks += rows.len());
             let mut any = false;
             for &r in rows {
                 matched[r] = self.live(r) && !s.satisfied(&picks[r]);
                 any |= matched[r];
             }
-            if let Some(d) = &mut cx.metrics {
-                d.candidates += rows.iter().filter(|&&r| matched[r]).count()
-            }
+            cx.observe(|d| d.candidates += rows.iter().filter(|&&r| matched[r]).count());
             if !any && indexed {
                 continue;
             }
@@ -208,9 +204,7 @@ impl<'a> Frame<'a> {
                         }
                         false
                     });
-                    if let Some(d) = &mut cx.metrics {
-                        d.reused_tests += before - test_rows.len()
-                    }
+                    cx.observe(|d| d.reused_tests += before - test_rows.len());
                     if test_rows.is_empty() {
                         continue;
                     }
@@ -251,9 +245,7 @@ impl<'a> Frame<'a> {
                 // publication until every used cell has succeeded.
                 if !rows.iter().any(|&r| matched[r]) {
                     skip = i + 1 + case.duplicates;
-                    if let Some(d) = &mut cx.metrics {
-                        d.skipped_rules += case.duplicates
-                    }
+                    cx.observe(|d| d.skipped_rules += case.duplicates);
                     continue;
                 }
                 for &r in rows {

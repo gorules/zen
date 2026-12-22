@@ -1,3 +1,5 @@
+mod observe;
+pub use observe::{Diagnostics, Submission};
 mod demand;
 mod dispatch;
 mod dynamic;
@@ -13,60 +15,6 @@ use crate::nodes::NodeHandlerExtensions;
 use crate::policy::EvaluationError as PolicyError;
 use std::time::Instant;
 
-/// One actual Lane invocation. Versions are per logical domain and
-/// conservative for overlapping paths. Readiness follows submission order.
-#[derive(Debug, Clone)]
-pub struct Submission {
-    pub id: ExprId,
-    pub site: usize,
-    pub sites: Vec<usize>,
-    pub domain: usize,
-    pub ready: usize,
-    pub width: usize,
-    pub reads: Vec<(Slot, usize)>,
-    pub ordered: bool,
-}
-
-/// Optional per-run counters. Lane widths count submitted logical rows.
-#[derive(Default, Debug, Clone)]
-pub struct Diagnostics {
-    pub widths: Vec<usize>,
-    pub dependency_widths: Vec<usize>,
-    pub validated: usize,
-    pub validation_fallbacks: usize,
-    pub child_loads: usize,
-    pub child_preparations: usize,
-    pub dynamic_widths: Vec<usize>,
-    pub grouped_sites: usize,
-    pub independent_widths: Vec<usize>,
-    pub submissions: Vec<Submission>,
-    pub domains: usize,
-    pub reused_tests: usize,
-    pub skipped_rules: usize,
-    pub candidates: usize,
-    pub lookups: usize,
-    pub exceptional: usize,
-    pub trace_cells: usize,
-    pub rule_checks: usize,
-    pub gathered: usize,
-    pub copied: usize,
-    pub records: usize,
-    pub histories: usize,
-    pub hosts: usize,
-    pub runtimes: usize,
-    pub contexts: usize,
-    pub modules: usize,
-    pub bytecode_loads: usize,
-    pub isolated_rows: usize,
-    pub handlers: usize,
-    pub wrappers: usize,
-    pub joined_fields: usize,
-    pub list_domains: usize,
-    pub typed_reads: usize,
-    pub linked_calls: usize,
-    pub reused_frames: usize,
-}
-
 pub struct Session<'a> {
     pub(super) plan: &'a Program,
     pub(super) frame: Frame<'a>,
@@ -77,6 +25,7 @@ pub struct Session<'a> {
 
 struct Context<'s> {
     code: &'s [Result<lane::Program, IsolateError>],
+    mutable: bool,
     options: EvaluationOptions,
     host: Option<&'s NodeHandlerExtensions>,
     request: Option<NodeHandlerExtensions>,
@@ -88,6 +37,10 @@ pub(super) struct Frame<'a> {
     pub(super) data: Storage<'a>,
     vm: lane::Runner<'a>,
     ready: Vec<execution::Ready<'a>>,
+    staged: Vec<Option<(usize, usize)>>,
+    masks: execution::Masks,
+    routing: Vec<scheduler::Routing>,
+    members: Vec<demand::Members<'a>>,
     pool: Vec<Output<'a>>,
     pub(super) errors: Vec<Option<Failure>>,
     pub(super) traces: Vec<Trace>,
@@ -120,6 +73,7 @@ impl<'a> Session<'a> {
         let n = input.len();
         let mut cx = Context {
             code: &self.plan.code,
+            mutable: self.plan.isolate,
             options,
             host: self.plan.host.as_ref(),
             request: None,
@@ -142,9 +96,7 @@ impl<'a> Session<'a> {
                     v => v.materialize().deep_clone(),
                 })
             }));
-            if let Some(d) = &mut cx.metrics {
-                d.records += n
-            }
+            cx.observe(|d| d.records += n);
             f.publish(Slot::ROOT, out);
         } else {
             f.data.bind_view(Slot::ROOT, input)
@@ -192,6 +144,10 @@ impl<'a> Frame<'a> {
             data: Storage::new(layout, 0),
             vm: lane::Runner::new(),
             ready: vec![],
+            staged: vec![],
+            masks: Default::default(),
+            routing: vec![],
+            members: vec![],
             pool: Vec::new(),
             errors: vec![],
             traces: vec![],
@@ -204,8 +160,12 @@ impl<'a> Frame<'a> {
         }
     }
     fn reset(&mut self, n: usize, trace: bool, policy: bool) {
+        self.members.clear();
         self.data.reset(n, &mut self.pool);
-        self.ready.clear();
+        if !self.ready.is_empty() {
+            self.staged.fill(None);
+            self.ready.clear()
+        }
         self.failed = 0;
         self.errors.clear();
         self.errors.resize_with(n, || None);
@@ -216,6 +176,7 @@ impl<'a> Frame<'a> {
         }
     }
     fn instrument(&mut self, cx: &mut Context) {
+        self.vm.enable_diagnostics(cx.metrics.is_some());
         self.versions.clear();
         if let Some(d) = &mut cx.metrics {
             self.versions.resize(self.data.layout().len(), 0);
@@ -225,29 +186,25 @@ impl<'a> Frame<'a> {
         }
     }
     fn changed(&mut self, slot: Slot) {
+        for members in &mut self.members {
+            members.invalidate(self.data.layout(), slot);
+        }
         if self.versions.is_empty() {
             return;
         }
         self.clock += 1;
         let layout = self.data.layout();
-        let below = |mut s: Slot, ancestor: Slot| {
-            while s != ancestor && !matches!(layout[s].step, Step::Scope) {
-                s = layout[s].parent
-            }
-            s == ancestor
-        };
-        for (s, _) in layout.iter() {
-            if below(s, slot) || below(slot, s) {
-                self.versions[s.index()] = self.clock
-            }
+        for s in std::iter::once(slot)
+            .chain(layout.ancestors(slot))
+            .chain(layout.descendants(slot))
+        {
+            self.versions[s.index()] = self.clock
         }
     }
     fn child(&mut self, n: usize, cx: &mut Context) -> Box<Self> {
         let mut f = match self.child.take() {
             Some(child) => {
-                if let Some(d) = &mut cx.metrics {
-                    d.reused_frames += 1
-                };
+                cx.observe(|d| d.reused_frames += 1);
                 child
             }
             None => Box::new(Self::new(self.data.layout())),
@@ -281,9 +238,7 @@ impl<'a> Frame<'a> {
         } else {
             self.changed(slot);
             let visits = self.data.publish_selected(slot, rows, &out);
-            if let Some(d) = &mut cx.metrics {
-                d.copied += visits
-            }
+            cx.observe(|d| d.copied += visits);
             self.pool.push(out);
         }
     }

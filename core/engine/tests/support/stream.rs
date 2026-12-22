@@ -9,8 +9,10 @@ use zen_engine::ColumnarOutput;
 
 #[derive(Default, Clone, Copy)]
 struct Stats {
+    allocations: usize,
     allocated: usize,
     live: isize,
+    blocks: isize,
     peak: isize,
 }
 
@@ -25,8 +27,10 @@ impl Counting {
         SAMPLE.with(|slot| {
             if let Some(mut s) = slot.get() {
                 let delta = new as isize - old as isize;
+                s.allocations += usize::from(new != 0);
                 s.allocated += delta.max(0) as usize;
                 s.live += delta;
+                s.blocks += isize::from(old == 0) - isize::from(new == 0);
                 s.peak = s.peak.max(s.live);
                 slot.set(Some(s));
             }
@@ -66,6 +70,15 @@ unsafe impl GlobalAlloc for Counting {
 
 #[global_allocator]
 static GLOBAL: Counting = Counting;
+
+#[allow(dead_code)]
+pub fn footprint<T>(run: impl FnOnce() -> T) -> (usize, usize, isize, isize) {
+    SAMPLE.set(Some(Stats::default()));
+    let value = run();
+    let stats = SAMPLE.take().unwrap();
+    drop(value);
+    (stats.allocations, stats.allocated, stats.live, stats.blocks)
+}
 
 pub fn measure<'a>(
     pack: Instant,

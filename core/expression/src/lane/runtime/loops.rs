@@ -126,62 +126,46 @@ impl<'a> Runner<'a> {
                 None => return false,
             },
         };
+        let source = &mut self.vectors[input];
+        let filtered = matches!(source.location, Location::Filtered(_));
+        let whole = domain.mask.is_none() && self.faults.is_empty();
+        let picked = source.selection.take().filter(|_| filtered);
+        let mut rows = std::mem::take(&mut self.positions);
+        let mut selected = std::mem::take(&mut self.offsets);
+        let (offsets, chosen) = match &picked {
+            Some(picked) if whole => (&picked.offsets[..], Selection::Indices(&picked.rows)),
+            None if whole && matches!(selection, Selection::All) => (offsets, Selection::All),
+            _ => {
+                rows.clear();
+                selected.clear();
+                selected.push(0);
+                for i in 0..b.len() {
+                    if domain.active(i) && !self.faults.failed(i) {
+                        if let Some(picked) = &picked {
+                            rows.extend_from_slice(
+                                &picked.rows[picked.offsets[i]..picked.offsets[i + 1]],
+                            )
+                        } else {
+                            let r = selection.index(i).expect("logical parent");
+                            rows.extend(offsets[r]..offsets[r + 1])
+                        }
+                    }
+                    selected.push(rows.len())
+                }
+                (&selected[..], Selection::Indices(&rows))
+            }
+        };
         let mut items = b.program.link(&mapping, child);
         items.root = it.scope;
         items.evaluation = b.evaluation;
-        if domain.mask.is_none()
-            && self.faults.is_empty()
-            && matches!(selection, Selection::All)
-            && matches!(self.vectors[input].location, Location::Input(_))
-        {
-            self.reduce_children(&items, it, offsets, dst, Some((s, Selection::All)));
-        } else {
-            let source = &self.vectors[input];
-            if matches!(source.location, Location::Filtered(_))
-                && domain.mask.is_none()
-                && self.faults.is_empty()
-            {
-                let picked = self.vectors[input].selection.take().unwrap();
-                self.reduce_children(
-                    &items.select(&picked.rows),
-                    it,
-                    &picked.offsets,
-                    dst,
-                    Some((s, Selection::Indices(&picked.rows))),
-                );
-                self.vectors[input].selection = Some(picked);
-                self.projected = Some((it.scope, item, mapping));
-                return true;
-            }
-            let mut rows = std::mem::take(&mut self.positions);
-            let mut selected = std::mem::take(&mut self.offsets);
-            rows.clear();
-            selected.clear();
-            selected.push(0);
-            for i in 0..b.len() {
-                if domain.active(i) && !self.faults.failed(i) {
-                    if let Location::Filtered(_) = source.location {
-                        let picked = source.selection.as_ref().unwrap();
-                        rows.extend_from_slice(
-                            &picked.rows[picked.offsets[i]..picked.offsets[i + 1]],
-                        )
-                    } else {
-                        let r = selection.index(i).expect("logical parent");
-                        rows.extend(offsets[r]..offsets[r + 1])
-                    }
-                }
-                selected.push(rows.len())
-            }
-            self.reduce_children(
-                &items.select(&rows),
-                it,
-                &selected,
-                dst,
-                Some((s, Selection::Indices(&rows))),
-            );
-            self.positions = rows;
-            self.offsets = selected;
+        if let Selection::Indices(rows) = chosen {
+            items = items.select(rows)
         }
+        self.reduce_children(&items, it, offsets, dst, Some((s, chosen)));
+        drop(items);
+        self.positions = rows;
+        self.offsets = selected;
+        self.vectors[input].selection = picked;
         self.projected = Some((it.scope, item, mapping));
         // Sparse parents contribute no item positions. Only those parents
         // need the ordinary cell semantics (including Begin on null).
@@ -225,8 +209,14 @@ impl<'a> Runner<'a> {
         let index = it.input.index();
         let source = std::mem::take(&mut self.vectors[index]);
         let borrowed = domain.mask.is_none() && self.faults.is_empty();
-        if let Some((offsets, items)) = borrowed.then(|| source.lists(b, it.scope)).flatten() {
-            self.reduce_children(&items, it, offsets, dst, None);
+        let direct = {
+            let lists = borrowed.then(|| source.lists(b, it.scope)).flatten();
+            if let Some((offsets, items)) = &lists {
+                self.reduce_children(items, it, offsets, dst, None)
+            }
+            lists.is_some()
+        };
+        if direct {
             self.vectors[index] = source;
             return;
         }
@@ -255,6 +245,7 @@ impl<'a> Runner<'a> {
         let offsets = std::mem::take(&mut self.offsets);
         let items = b.items(&rows, it.scope);
         self.reduce_children(&items, it, &offsets, dst, None);
+        drop(items);
         self.vectors[index] = source;
         self.items = rows;
         self.offsets = offsets;
@@ -339,9 +330,7 @@ impl<'a> Runner<'a> {
                     totals
                         .lists(&selection.offsets)
                         .collect_typed(selection.rows.len(), |i| {
-                            items
-                                .direct(it.scope, selection.rows[i])
-                                .unwrap_or_default()
+                            items.direct(it.scope, selection.rows[i])
                         });
                 }
             }

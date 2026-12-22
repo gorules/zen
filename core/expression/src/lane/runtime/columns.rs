@@ -49,7 +49,7 @@ impl<'a> Vector<'a> {
                     })
                     .at(i)
             }
-            Location::Input(s) => b.direct(s, i).unwrap_or_default(),
+            Location::Input(s) => b.direct(s, i),
             Location::Constant => self.literal.clone(),
             Location::Buffer => self.output.at(i),
         }
@@ -62,8 +62,7 @@ impl<'a> Vector<'a> {
         let (offsets, items) = match self.location {
             Location::Input(s) => {
                 if let Some((offsets, items)) = b.list(s) {
-                    let items = Bound::new(b.program, (*items).into(), scope, b.evaluation);
-                    return Some((offsets, items));
+                    return Some((offsets, b.view(*items, scope)));
                 }
                 b.grouped(s)?
             }
@@ -245,13 +244,15 @@ impl<'a> Runner<'a> {
         }
         let dict = match (a.location, c.location) {
             (Location::Input(s), Location::Constant) => {
-                b.dictionary(s).filter(|(_, v, _, _)| v.len() <= domain.len)
+                let reader = b.reader(s);
+                let entries = reader.entries().filter(|v| v.len() <= domain.len);
+                entries.map(|entries| (reader, entries))
             }
             _ => None,
         };
-        if let Some((_, values, _, _)) = dict {
+        if let Some((_, entries)) = dict {
             self.dictionary.clear();
-            self.dictionary.resize(values.len(), None)
+            self.dictionary.resize(entries.len(), None)
         }
         let out = dst[d].output.booleans();
         if let (None, true, Location::Input(s), Location::Constant) =
@@ -274,15 +275,12 @@ impl<'a> Runner<'a> {
             if !domain.active(i) || self.faults.failed(i) {
                 return false;
             }
-            if let Some((indices, values, outer, inner)) = dict {
-                if let Some(&id) = inner
-                    .index(i)
-                    .and_then(|r| outer.index(r))
-                    .and_then(|p| indices.get(p))
-                    .filter(|&&id| id < values.len())
-                {
-                    return *self.dictionary[id]
-                        .get_or_insert_with(|| Kernel::equal(&values.at(id), &c.literal) ^ negate);
+            if let Some((reader, entries)) = dict {
+                let id = reader.entry(b.physical(i));
+                if let Some(id) = id.filter(|&id| id < entries.len()) {
+                    return *self.dictionary[id].get_or_insert_with(|| {
+                        Kernel::equal(&entries.at(id), &c.literal) ^ negate
+                    });
                 }
             }
             Kernel::equal(&a.at(b, i), &c.at(b, i)) ^ negate
@@ -341,23 +339,11 @@ impl<'a> Runner<'a> {
                     self.vectors[d].output.collect_typed(n, |i| local.at(b, i));
                     continue;
                 }
-                Op::Read(slot, mode) if b.addressed(*slot) => {
+                Op::Read(slot, mode) => {
                     b.check_records(*slot, *mode, domain, &mut self.faults);
-                    if !b.gather(*slot, &mut self.vectors[d].output) {
+                    if !b.gather(*slot, domain, &mut self.vectors[d].output) {
                         self.vectors[d].location = Location::Input(*slot);
                     }
-                    continue;
-                }
-                Op::Read(slot, mode)
-                    if b.project(
-                        *slot,
-                        *mode,
-                        &mut self.vectors[d].output,
-                        &mut self.faults,
-                        domain,
-                        &mut self.prefixes,
-                    ) =>
-                {
                     continue;
                 }
                 Op::Not(r) => {
@@ -548,7 +534,7 @@ impl<'a> Runner<'a> {
                 }
                 if matches!(
                     inst.op,
-                    Op::Read(..) | Op::Branch(..) | Op::Iterate(_) | Op::Array(_) | Op::Object(_)
+                    Op::Branch(..) | Op::Iterate(_) | Op::Array(_) | Op::Object(_)
                 ) {
                     self.row.reset(b, i);
                 }

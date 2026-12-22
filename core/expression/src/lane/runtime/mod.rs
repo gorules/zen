@@ -110,7 +110,6 @@ pub struct Runner<'a> {
     row: Row<'a>,
     faults: Faults,
     children: Faults,
-    prefixes: Vec<Vec<Cell<'a>>>,
     items: Output<'a>,
     positions: Vec<usize>,
     projected: Option<(Slot, Slot, Mapping)>,
@@ -200,25 +199,14 @@ impl<'a> Runner<'a> {
                 if !dense {
                     let mut missing = 0;
                     for i in 0..n {
-                        let value = match b.direct(slot, i) {
-                            Some(v) => Ok(v),
-                            None => {
-                                self.row.reset(b, i);
-                                self.row.read(b, slot, Lookup::Env)
-                            }
-                        };
-                        match value {
-                            Ok(Cell::Missing) => self
-                                .faults
-                                .share(i, &mut missing, || IsolateError::MissingContextReference),
-                            Err(e) => self.faults.set(i, e),
-                            _ => {}
+                        if matches!(b.direct(slot, i), Cell::Missing) {
+                            self.faults
+                                .share(i, &mut missing, || IsolateError::MissingContextReference)
                         }
                     }
                 }
             }
             self.vectors.resize_with(b.program.count, Vector::default);
-            self.prefixes.iter_mut().for_each(Vec::clear);
             self.columns(b, &b.program.body);
             let r = b.program.body.result;
             if b.program.is_unary() {

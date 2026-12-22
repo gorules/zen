@@ -32,7 +32,7 @@ impl<'a> Row<'a> {
         self.items.clear();
         self.captured.clear();
         self.original = if b.program.mutable_aliases {
-            Some(b.direct(b.root, i).unwrap_or_default().materialize().into())
+            Some(b.direct(b.root, i).materialize().into())
         } else {
             None
         };
@@ -48,11 +48,7 @@ impl<'a> Row<'a> {
 
     #[inline]
     pub fn read(&mut self, b: &Bound<'_, 'a>, slot: Slot, mode: Lookup) -> Result<Cell<'a>> {
-        if !b.program.ordered && !b.program.locals && self.items.is_empty() {
-            if let Some(v) = b.load(slot, mode, self.index) {
-                return v;
-            }
-        } else if let Some((scope, item, _)) = self.items.last() {
+        if let Some((scope, item, _)) = self.items.last() {
             let path = &b.program.slots()[slot];
             if slot == *scope {
                 return Ok(item.clone());
@@ -61,11 +57,9 @@ impl<'a> Row<'a> {
                 return Ok(item.project(&path.step));
             }
         }
-        if mode == Lookup::Identifier && b.in_input(slot) && !b.record(self.index) {
-            let root = b.direct(b.root, self.index).unwrap_or_default();
-            if !root.is_null() {
-                return Err(Kernel::unsupported("FetchEnv"));
-            }
+        b.check(slot, mode, self.index)?;
+        if !b.program.ordered && !b.program.locals && self.items.is_empty() {
+            return Ok(b.direct(slot, self.index));
         }
         let mut p = slot;
         let slots = b.program.slots();
@@ -103,16 +97,10 @@ impl<'a> Row<'a> {
         } else if !original && entry.cached.is_some() {
             entry.cached.clone().unwrap()
         } else {
-            let direct =
-                if self.original.is_none() && (original || !self.entries[b.root.index()].patched) {
-                    b.direct(s, self.index)
-                } else {
-                    None
-                };
-            let v = if let Some(v) = direct {
-                v
-            } else if s == b.root {
-                b.direct(s, self.index).unwrap_or_default()
+            let unpatched =
+                self.original.is_none() && (original || !self.entries[b.root.index()].patched);
+            let v = if unpatched || s == b.root {
+                b.direct(s, self.index)
             } else if matches!(path.step, Step::Scope) {
                 Cell::Missing
             } else {

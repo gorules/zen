@@ -1,6 +1,8 @@
-use super::{Column, Omit, Slot, Slots, Step, ValueRef, View};
+use super::reader::{Reader, Source};
+use super::{Column, Omit, Selection, Slot, Slots, Step, ValueRef, View};
 use crate::variable::Variable;
 use rust_decimal::Decimal;
+use smallvec::SmallVec;
 use std::cell::OnceCell;
 use std::rc::Rc;
 
@@ -400,7 +402,6 @@ pub struct Storage<'a> {
     // Opt-in identity for stable versions. Allocate cell storage on the
     // first whole-value read, never on a projected field read.
     retained: Vec<Option<OnceCell<Vec<OnceCell<Option<Variable>>>>>>,
-    inherited: Vec<Option<Slot>>,
     published: Vec<bool>,
     dirty: Vec<bool>,
     written: Vec<Slot>,
@@ -430,7 +431,6 @@ impl<'a> Storage<'a> {
             patched: vec![false; layout.len()],
             children: vec![vec![]; layout.len()],
             retained: vec![None; layout.len()],
-            inherited: vec![None; layout.len()],
             published: vec![false; layout.len()],
             dirty: vec![false; layout.len()],
             written: Vec::new(),
@@ -595,7 +595,7 @@ impl<'a> Storage<'a> {
         assert_eq!(parents.len(), self.domains[id].data.rows);
         let binding = if let Some(v) = self.input_view(source) {
             let rows = match v.selection() {
-                super::Selection::All => parents.clone(),
+                Selection::All => parents.clone(),
                 selected => {
                     let mut indices = Vec::new();
                     selected.compose(parents, &mut indices);
@@ -621,44 +621,99 @@ impl<'a> Storage<'a> {
 
     /// Only borrowed inputs may outlive the current borrow of storage.
     pub fn record_scope(&self, s: Slot) -> bool {
-        self.patched[s.index()] || matches!(self.input(s), Some(Column::Struct(_)))
+        let Some((s, steps)) = self.place(s) else {
+            return self.patched[s.index()];
+        };
+        steps.is_empty() && self.patched[s.index()]
+            || matches!(self.input(s), Some(Column::Struct(_)))
     }
     pub fn input(&self, s: Slot) -> Option<Column<'a>> {
-        if self.patched[s.index()] || !self.active[s.index()].is_empty() {
-            return None;
-        }
-        self.input_base(s)
+        let view = self.input_view(s)?;
+        matches!(view.selection, Selection::All).then_some(view.column)
     }
     /// Project a borrowed input without discarding its logical selection.
     pub fn input_view(&self, s: Slot) -> Option<View<'a>> {
-        if self.patched[s.index()] || !self.active[s.index()].is_empty() {
+        let (s, steps) = self.place(s)?;
+        let Binding::Input(view) = self.bindings[s.index()] else {
+            return None;
+        };
+        if steps.is_empty() && self.patched[s.index()] {
             return None;
         }
-        self.base_view(s)
+        steps.into_iter().try_fold(view, |view, step| {
+            let Step::Field(name) = step else { return None };
+            let column = view.column.field(name)?;
+            Some(View { column, ..view })
+        })
     }
-    fn base_view(&self, s: Slot) -> Option<View<'a>> {
-        if !self.active[s.index()].is_empty() {
-            return None;
-        }
-        match self.bindings[s.index()] {
-            Binding::Input(view) => Some(view),
-            Binding::Forward(source) => self.input_view(source),
-            Binding::Unbound => {
-                let path = &self.layout[s];
-                let Step::Field(name) = &path.step else {
-                    return None;
-                };
-                let parent = self.base_view(path.parent)?;
-                let column = parent.column.field(name)?;
-                Some(View { column, ..parent })
+    fn stored(&self, s: Slot) -> bool {
+        self.assembled(s) || !matches!(self.bindings[s.index()], Binding::Unbound)
+    }
+    fn assembled(&self, s: Slot) -> bool {
+        self.patched[s.index()] || self.retained[s.index()].is_some()
+    }
+    fn place(&self, mut s: Slot) -> Option<(Slot, SmallVec<[&'a Step; 4]>)> {
+        let mut steps = SmallVec::<[&'a Step; 4]>::new();
+        loop {
+            if !self.active[s.index()].is_empty() {
+                return None;
             }
-            _ => None,
+            if steps.is_empty() && self.assembled(s) {
+                break;
+            }
+            match &self.bindings[s.index()] {
+                Binding::Forward(source) => {
+                    s = *source;
+                    while let Some(&step) = steps.last()
+                        && let Some(field) = self.layout.get(s, step.clone())
+                        && self.stored(field)
+                    {
+                        steps.pop();
+                        s = field;
+                    }
+                }
+                Binding::Unbound if !matches!(self.layout[s].step, Step::Scope) => {
+                    let path = &self.layout[s];
+                    steps.push(&path.step);
+                    s = path.parent;
+                }
+                _ => break,
+            }
+        }
+        steps.reverse();
+        Some((s, steps))
+    }
+    pub fn reader(&self, slot: Slot) -> Reader<'_, 'a> {
+        match self.place(slot) {
+            Some((s, steps)) if steps.is_empty() && self.assembled(s) => {
+                Source::Slot(self, s).into()
+            }
+            place => place
+                .and_then(|(s, steps)| self.buffered(s, steps))
+                .unwrap_or_else(|| Source::Slot(self, slot).into()),
         }
     }
-    fn input_base(&self, s: Slot) -> Option<Column<'a>> {
-        self.base_view(s)
-            .filter(|v| matches!(v.selection(), super::Selection::All))
-            .map(View::column)
+    fn buffered(&self, s: Slot, steps: SmallVec<[&'a Step; 4]>) -> Option<Reader<'_, 'a>> {
+        let source = match &self.bindings[s.index()] {
+            Binding::Input(view) => Source::Column(view.column, view.selection),
+            Binding::Parent(column, rows) => Source::Column(*column, Selection::Indices(rows)),
+            Binding::Calculated(out) => Source::Output(out),
+            Binding::Shared(out) => Source::Output(out),
+            Binding::Unbound => Source::Missing,
+            Binding::List(..) | Binding::Forward(_) => return None,
+        };
+        Some(
+            steps
+                .into_iter()
+                .fold(source.into(), |v: Reader, step| v.project(step)),
+        )
+    }
+    fn whole(&self, s: Slot) -> Option<Reader<'_, 'a>> {
+        let (s, steps) = self.place(s)?;
+        if steps.is_empty() && self.patched[s.index()] {
+            return None;
+        }
+        self.buffered(s, steps)
     }
 
     pub fn publish_selected(&mut self, slot: Slot, rows: &[usize], out: &Output<'a>) {
@@ -722,12 +777,12 @@ impl<'a> Storage<'a> {
     /// Store a nested domain once. More than one version may project its
     /// offsets, each with a different item result slot.
     fn list_binding(&self, s: Slot) -> Option<(usize, Slot)> {
-        if self.patched[s.index()] || !self.active[s.index()].is_empty() {
-            return None;
-        }
+        let (s, steps) = self.place(s)?;
         match self.bindings[s.index()] {
-            Binding::List(id, item) => Some((id, item)),
-            _ => self.list_binding(self.forwarded(s)?),
+            Binding::List(id, item) if steps.is_empty() && !self.patched[s.index()] => {
+                Some((id, item))
+            }
+            _ => None,
         }
     }
     pub fn list(&self, s: Slot) -> Option<(&[usize], &Storage<'a>, Slot)> {
@@ -1035,21 +1090,12 @@ impl<'a> Storage<'a> {
         );
         let source = self.origin(source);
         self.replace(target, Binding::Forward(source));
-        // Link inherited projections once. Only consult these links while
-        // the parent is a Forward. Rebinding the parent invalidates them.
-        for &child in self.layout.children(target) {
-            self.inherited[child.index()] = self
-                .layout
-                .get(source, self.layout[child].step.clone())
-                .map(|s| self.origin(s));
-        }
     }
-    fn origin(&self, mut s: Slot) -> Slot {
-        while !self.patched[s.index()] && self.retained[s.index()].is_none() {
-            let Some(next) = self.forwarded(s) else { break };
-            s = next;
+    fn origin(&self, s: Slot) -> Slot {
+        match self.place(s) {
+            Some((s, steps)) if steps.is_empty() => s,
+            _ => s,
         }
-        s
     }
     /// Null removes an existing field in a merge. Missing leaves it alone.
     /// Reuse a complete immutable version when no recursive merge is needed.
@@ -1124,24 +1170,6 @@ impl<'a> Storage<'a> {
             };
         }
     }
-    fn forwarded(&self, s: Slot) -> Option<Slot> {
-        if !self.active[s.index()].is_empty() {
-            return None;
-        }
-        match self.bindings[s.index()] {
-            Binding::Forward(source) => Some(source),
-            Binding::Unbound if !matches!(self.layout[s].step, Step::Scope) => {
-                let path = &self.layout[s];
-                let source = self.forwarded(path.parent)?;
-                if matches!(self.bindings[path.parent.index()], Binding::Forward(_)) {
-                    self.inherited[s.index()]
-                } else {
-                    self.layout.get(source, path.step.clone())
-                }
-            }
-            _ => None,
-        }
-    }
     fn replace(&mut self, slot: Slot, next: Binding<'a>) -> Binding<'a> {
         self.touch(slot);
         self.invalidate(slot, None);
@@ -1182,34 +1210,21 @@ impl<'a> Storage<'a> {
     }
     /// Borrow a computed list across frame and expression boundaries.
     pub fn grouped(&self, s: Slot) -> Option<(&[usize], &Rc<Output<'a>>)> {
-        let s = self.origin(s);
-        if self.patched[s.index()] || !self.active[s.index()].is_empty() {
-            return None;
-        }
-        match &self.bindings[s.index()] {
-            Binding::Calculated(o) => o.grouped(),
-            Binding::Shared(o) => o.grouped(),
-            _ => self.input(s)?.groups(),
-        }
+        self.whole(s)?.grouped()
     }
     pub fn bind_shared(&mut self, s: Slot, items: Rc<Output<'a>>) {
         assert_eq!(self.rows, items.len());
         self.replace(s, Binding::Shared(items));
     }
     pub fn column(&self, s: Slot) -> Option<Column<'_>> {
-        if self.patched[s.index()] || !self.active[s.index()].is_empty() {
-            return None;
-        }
-        match &self.bindings[s.index()] {
-            Binding::Input(c) => matches!(c.selection(), super::Selection::All).then(|| c.column()),
-            Binding::Calculated(o) => Some(o.column()),
-            Binding::Shared(o) => Some(o.column()),
-            Binding::Parent(column, parents) => Some(Column::Dictionary(parents, column)),
-            Binding::List(..) => None,
-            Binding::Forward(source) => self.column(*source),
-            Binding::Unbound => self
-                .forwarded(s)
-                .map_or_else(|| self.input(s), |source| self.column(source)),
+        match self.place(s)? {
+            (s, steps) if steps.is_empty() && !self.patched[s.index()] => {
+                match &self.bindings[s.index()] {
+                    Binding::Parent(column, rows) => Some(Column::Dictionary(rows, column)),
+                    _ => self.whole(s)?.direct(),
+                }
+            }
+            _ => self.whole(s)?.direct(),
         }
     }
     fn active(&self, s: Slot, row: usize) -> bool {
@@ -1265,12 +1280,6 @@ impl<'a> Storage<'a> {
             let path = &self.layout[s];
             if matches!(path.step, Step::Scope) {
                 return Found::Cell(ValueRef::Missing);
-            }
-            if matches!(binding, Binding::Unbound)
-                && self.forward_of(path.parent, row).is_some()
-                && let Some(source) = self.inherited[s.index()]
-            {
-                return self.find::<OWNED>(source, row);
             }
             return self.inherit::<OWNED>(path.parent, row, &path.step);
         }
@@ -1362,7 +1371,7 @@ impl<'a> Storage<'a> {
         self.project(s, row, step).borrow()
     }
     pub(super) fn keys(&self, s: Slot, row: usize, visit: &mut dyn FnMut(&str)) {
-        let mut layers = smallvec::SmallVec::<[Slot; 8]>::new();
+        let mut layers = SmallVec::<[Slot; 8]>::new();
         let mut root = s;
         layers.push(root);
         while let Some(source) = self.forward_of(root, row) {
@@ -1460,7 +1469,7 @@ impl<'a> Storage<'a> {
         // Apply a chain of immutable overlays in publication order to a
         // single shallow copy. Stop at an already observed parent version.
         let mut prior = s;
-        let mut layers = smallvec::SmallVec::<[Slot; 8]>::new();
+        let mut layers = SmallVec::<[Slot; 8]>::new();
         while let Binding::Forward(source) = self.bindings[prior.index()] {
             if !self.active[prior.index()].is_empty() {
                 break;

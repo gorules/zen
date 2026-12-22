@@ -1,8 +1,10 @@
 //! Borrowed records and columns. Missing is distinct from a present null until
 //! the consuming language requests a materialized value.
 mod output;
+mod reader;
 mod slots;
 pub use output::{Output, Storage};
+pub use reader::Reader;
 pub use slots::{Key, Mapping, Path, Slot, Slots, Step};
 
 use crate::symbol::Symbol;

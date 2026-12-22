@@ -44,9 +44,9 @@ impl<'a> Frame<'a> {
         match &e.linked {
             Ok(map) => {
                 let code = cx.code[e.id.0].as_ref().expect("linked code");
-                let mut bound = code.link(map, &self.data).with_context(cx.evaluation);
                 let whole = Default::default();
                 let records;
+                let mut bound = code.link(map, &self.data).with_context(cx.evaluation);
                 if let Some(bindings) = &e.records {
                     records = history::Records {
                         bindings,

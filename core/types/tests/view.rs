@@ -108,3 +108,30 @@ fn computed_views_borrow_fields_lists_and_repeated_logical_positions() {
     data.forward(root, Slot::ROOT);
     assert_eq!(data.view(root).at(0).field("a").number(), Some(21.into()));
 }
+
+#[test]
+fn borrowed_and_owned_reads_agree_on_masked_and_absent_rows() {
+    let mut slots = Slots::new();
+    let source = slots.intern("a");
+    let root = slots.scope();
+    let whole = slots.field(root, "x");
+    let nested = slots.field(whole, "a");
+    let list = slots.field(root, "list");
+    let extra = slots.field(list, "extra");
+    let item = slots.scope();
+    let input = [json!({"b":1}), json!({"b":2})];
+    let next = [json!({"a":7})];
+    let mut data = Storage::new(&slots, 2);
+    data.bind(source, Column::Json(&input));
+    data.forward(nested, source);
+    data.write(whole, &[1], |_, _| (&next[0]).into());
+    let mut items = Storage::new(&slots, 1);
+    items.bind(item, Column::I64(&[5]));
+    data.publish_list(list, vec![0, 1, 1], &mut items, item);
+    data.list_absences(list, vec![(1, true)]);
+    data.bind(extra, Column::I64(&[3, 4]));
+    assert_eq!(data.observe(nested, 0).field("b").number(), Some(1.into()));
+    assert_eq!(data.observe(nested, 1).number(), Some(7.into()));
+    assert!(matches!(data.at(list, 1), ValueRef::Null));
+    assert!(matches!(data.observe(list, 1), ValueRef::Null));
+}

@@ -110,7 +110,7 @@ impl<'a> ValueRef<'a> {
     }
     pub fn field(&self, key: &str) -> Self {
         match self {
-            Self::Computed(data, s, row) => return data.project(*s, *row, Step::Field(key.into())),
+            Self::Computed(data, s, row) => return data.field(*s, *row, &Step::Field(key.into())),
             Self::Record(c, row) => c.get(key).map(|v| v.at(*row)),
             Self::Json(v) => v.get(key).map(Self::from),
             Self::Owned(Variable::Object(o)) => o.borrow().get_str(key).cloned().map(Self::from),
@@ -133,7 +133,7 @@ impl<'a> ValueRef<'a> {
     }
     pub fn element(&self, i: usize) -> Self {
         match self {
-            Self::Computed(data, s, row) => return data.project(*s, *row, Step::Index(i)),
+            Self::Computed(data, s, row) => return data.field(*s, *row, &Step::Index(i)),
             Self::String(t) => t
                 .get(i..i.saturating_add(1))
                 .map(|s| Self::String(s.into())),

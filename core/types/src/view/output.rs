@@ -860,12 +860,7 @@ impl<'a> Storage<'a> {
         item: Slot,
     ) {
         assert!(std::ptr::eq(self.layout, child.layout));
-        assert!(
-            offsets.len() == self.rows + 1
-                && offsets.first() == Some(&0)
-                && offsets.last() == Some(&child.len())
-                && offsets.windows(2).all(|w| w[0] <= w[1])
-        );
+        assert!(offsets.len() == self.rows + 1 && super::contiguous(&offsets, child.len()));
         let id = self.domain(self.layout);
         let domain = &mut self.domains[id];
         domain.offsets = offsets;
@@ -914,16 +909,10 @@ impl<'a> Storage<'a> {
             return true;
         }
         if let Some(Column::Struct(c)) = self.input(s) {
-            return c.fields.iter().all(|(_, v)| {
-                matches!(
-                    v,
-                    Column::I64(_)
-                        | Column::Bool(_)
-                        | Column::Decimal(_)
-                        | Column::Text(_)
-                        | Column::Struct(_)
-                )
-            });
+            return c
+                .fields
+                .iter()
+                .all(|(_, v)| v.primitive() || matches!(v, Column::Struct(_)));
         }
         matches!(self.bindings[s.index()], Binding::Unbound)
             && self.patched[s.index()]
@@ -1160,16 +1149,7 @@ impl<'a> Storage<'a> {
         match &self.bindings[s.index()] {
             Binding::Calculated(o) => o.grouped(),
             Binding::Shared(o) => o.grouped(),
-            _ => match self.input(s)? {
-                Column::Groups(o, c)
-                    if o.first() == Some(&0)
-                        && o.last() == Some(&c.len())
-                        && o.windows(2).all(|r| r[0] <= r[1]) =>
-                {
-                    Some((o, c))
-                }
-                _ => None,
-            },
+            _ => self.input(s)?.groups(),
         }
     }
     pub fn bind_shared(&mut self, s: Slot, items: Rc<Output<'a>>) {

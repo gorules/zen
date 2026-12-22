@@ -215,16 +215,9 @@ impl<'a> Runner<'a> {
                 }
             }
             if let Some(slot) = b.program.dollar {
-                let dense = matches!(
-                    b.column(slot),
-                    Some(
-                        Column::I64(_)
-                            | Column::Decimal(_)
-                            | Column::Bool(_)
-                            | Column::Text(_)
-                            | Column::Struct(_)
-                    )
-                );
+                let dense = b
+                    .column(slot)
+                    .is_some_and(|c| c.primitive() || matches!(c, Column::Struct(_)));
                 if !dense {
                     let mut missing = 0;
                     for i in 0..n {

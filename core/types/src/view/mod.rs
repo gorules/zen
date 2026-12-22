@@ -204,6 +204,12 @@ impl<'a> ValueRef<'a> {
     }
 }
 
+pub fn contiguous(offsets: &[usize], len: usize) -> bool {
+    offsets.first() == Some(&0)
+        && offsets.last() == Some(&len)
+        && offsets.windows(2).all(|w| w[0] <= w[1])
+}
+
 /// Offsets are absolute indices in the corresponding child or byte buffer.
 /// Malformed, truncated or out-of-range cells read as missing.
 #[derive(Clone, Copy, Debug)]
@@ -242,23 +248,30 @@ impl<'a> Column<'a> {
     /// irregular offsets use the ordinary selected cell reader.
     pub fn items(self) -> Option<(&'a [usize], &'a Column<'a>)> {
         let Self::List(o, c) = self else { return None };
-        (o.first() == Some(&0) && o.last() == Some(&c.len()) && o.windows(2).all(|w| w[0] <= w[1]))
-            .then_some((o, c))
+        contiguous(o, c.len()).then_some((o, c))
+    }
+    pub fn groups(self) -> Option<(&'a [usize], &'a Rc<Output<'a>>)> {
+        let Self::Groups(o, c) = self else {
+            return None;
+        };
+        contiguous(o, c.len()).then_some((o, c))
+    }
+    pub fn primitive(self) -> bool {
+        matches!(
+            self,
+            Self::I64(_) | Self::Decimal(_) | Self::Bool(_) | Self::Text(_)
+        )
     }
     /// True when a record has no nested values whose identity can be
     /// observed through multiple paths within one request.
     pub fn flat_record(self) -> bool {
         fn scalar(c: Column<'_>) -> bool {
             match c {
-                Column::I64(_)
-                | Column::Decimal(_)
-                | Column::Bool(_)
-                | Column::Text(_)
-                | Column::Utf8(..) => true,
+                Column::Utf8(..) => true,
                 Column::Dictionary(_, v) | Column::Nullable(v, _) | Column::Present(v, _) => {
                     scalar(*v)
                 }
-                _ => false,
+                _ => c.primitive(),
             }
         }
         matches!(self,Self::Struct(c) if c.fields.iter().all(|(_,v)| scalar(*v)))

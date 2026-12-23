@@ -1,6 +1,6 @@
 mod observe;
 mod record;
-pub use observe::{Diagnostics, Submission};
+pub use observe::{Diagnostics, Entry, Journal, Submission};
 mod demand;
 mod dispatch;
 mod dynamic;
@@ -26,6 +26,7 @@ pub struct Session<'a> {
     rows: Vec<usize>,
     realm: Option<javascript::Realm>,
     pub(super) diagnostics: Option<Diagnostics>,
+    journal: Option<Journal>,
 }
 
 struct Context<'s> {
@@ -39,6 +40,7 @@ struct Context<'s> {
     request: &'s mut Option<NodeHandlerExtensions>,
     realm: &'s mut Option<javascript::Realm>,
     metrics: Option<&'s mut Diagnostics>,
+    journal: Option<&'s mut Journal>,
 }
 
 pub(super) struct Frame<'a> {
@@ -64,6 +66,7 @@ impl<'a> Session<'a> {
             rows: Vec::new(),
             realm: None,
             diagnostics: None,
+            journal: None,
         }
     }
     pub fn enable_diagnostics(&mut self, enabled: bool) {
@@ -71,6 +74,14 @@ impl<'a> Session<'a> {
     }
     pub fn diagnostics(&self) -> Option<&Diagnostics> {
         self.diagnostics.as_ref()
+    }
+    /// Note the nodes each row reached and the rules it matched. The full
+    /// trace of a row comes from running it again with the same options.
+    pub fn enable_journal(&mut self, enabled: bool) {
+        self.journal = enabled.then(Journal::default)
+    }
+    pub fn journal(&self) -> Option<&Journal> {
+        self.journal.as_ref()
     }
     pub async fn run(&mut self, input: impl Into<View<'a>>, options: EvaluationOptions) {
         let evaluation = RuntimeOptions {
@@ -81,6 +92,7 @@ impl<'a> Session<'a> {
         let evaluation = Rc::new(evaluation.start());
         let input = input.into();
         let n = input.len();
+        self.journal = self.journal.take().map(|_| Journal::default());
         let mut cx = Context {
             evaluation: &evaluation,
             history: None,
@@ -92,6 +104,7 @@ impl<'a> Session<'a> {
             request: &mut None,
             realm: &mut self.realm,
             metrics: self.diagnostics.as_mut(),
+            journal: self.journal.as_mut(),
         };
         if let Some(d) = &mut cx.metrics {
             **d = Diagnostics::default()
@@ -208,7 +221,7 @@ impl<'a> Frame<'a> {
         self.origins.get(row).copied().unwrap_or(row)
     }
     fn descend(&mut self, parent: &Frame<'_>, rows: impl Iterator<Item = usize>, cx: &Context) {
-        if cx.options.seed.is_some() {
+        if cx.options.seed.is_some() || cx.journal.is_some() {
             self.origins.extend(rows.map(|r| parent.origin(r)))
         }
     }

@@ -26,6 +26,67 @@ impl Diagnostics {
     }
 }
 
+/// One node or policy block, over all rows of a run.
+#[derive(Debug, Clone, Default)]
+pub struct Entry {
+    /// The entry of the node which called this decision.
+    pub caller: Option<usize>,
+    pub policy: Option<Name>,
+    pub id: Name,
+    /// Rows which reached it. Inside a loop, once for each item.
+    pub rows: Vec<usize>,
+    /// Rows with a matched rule or branch, next to its index in rules.
+    pub matched: Vec<usize>,
+    pub rules: Vec<usize>,
+    /// Rows which failed in this node or in a decision it called.
+    pub failed: Vec<usize>,
+}
+
+/// What ran and what matched, without the values of a full trace.
+#[derive(Default, Debug, Clone)]
+pub struct Journal {
+    entries: Vec<Entry>,
+    index: ahash::HashMap<(Option<usize>, Option<Name>, Name), usize>,
+    current: Option<usize>,
+}
+impl Journal {
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+    pub(super) fn enter(
+        &mut self,
+        policy: Option<&Name>,
+        id: &Name,
+        rows: impl Iterator<Item = usize>,
+    ) -> Option<usize> {
+        let caller = self.current.filter(|_| policy.is_none());
+        let key = (caller, policy.cloned(), id.clone());
+        let at = *self.index.entry(key).or_insert_with_key(|(_, policy, id)| {
+            self.entries.push(Entry {
+                caller,
+                policy: policy.clone(),
+                id: id.clone(),
+                ..Default::default()
+            });
+            self.entries.len() - 1
+        });
+        self.entries[at].rows.extend(rows);
+        self.current.replace(at)
+    }
+    pub(super) fn leave(&mut self, caller: Option<usize>, failed: impl Iterator<Item = usize>) {
+        if let Some(at) = std::mem::replace(&mut self.current, caller) {
+            self.entries[at].failed.extend(failed)
+        }
+    }
+    pub(super) fn matched(&mut self, row: usize, rules: impl IntoIterator<Item = usize>) {
+        let entry = &mut self.entries[self.current.expect("entered")];
+        for rule in rules {
+            entry.matched.push(row);
+            entry.rules.push(rule)
+        }
+    }
+}
+
 impl Context<'_> {
     #[inline]
     pub(super) fn observe(&mut self, record: impl FnOnce(&mut Diagnostics)) {

@@ -1,0 +1,167 @@
+use super::{Column, Kinds, Omit, Output, Slot, Step, Storage, ValueRef};
+use crate::symbol::Text;
+use crate::variable::Variable;
+use std::borrow::Cow;
+
+pub(super) type Fields<'a> = Vec<(Text<'a>, Column<'a>)>;
+
+/// One value per row, read a level at a time. The fields of a record and the
+/// items of a list only count on rows where this level holds one.
+#[derive(Debug)]
+pub struct Series<'s> {
+    borrowed: Option<Column<'s>>,
+    collected: Output<'s>,
+    omit: Omit<'static>,
+    merged: bool,
+    nullless: bool,
+}
+impl<'s> Series<'s> {
+    /// The keys are left out of every record. In a merged record null fields
+    /// are missing too, and scalars read as empty.
+    pub fn new(column: Column<'s>, omit: Omit<'static>, merged: bool) -> Self {
+        Self {
+            borrowed: Some(column),
+            collected: Output::new(),
+            omit,
+            merged,
+            nullless: false,
+        }
+    }
+    fn part(&self, source: Option<Column<'s>>, mut cells: Vec<ValueRef<'s>>) -> Self {
+        let mut collected = Output::new();
+        collected.collect_typed(cells.len(), |i| std::mem::take(&mut cells[i]));
+        Self {
+            borrowed: source,
+            collected,
+            omit: self.omit,
+            merged: false,
+            nullless: false,
+        }
+    }
+    /// The buffer of the input or the session, if no cell was collected.
+    pub fn borrowed(&self) -> Option<Column<'s>> {
+        self.borrowed
+    }
+    /// The typed buffer. It may hold a null where at(row) reads missing.
+    pub fn column(&self) -> Column<'_> {
+        self.borrowed.unwrap_or_else(|| self.collected.column())
+    }
+    pub fn at(&self, row: usize) -> ValueRef<'s> {
+        let cell = match self.borrowed {
+            Some(column) => column.at(row),
+            None => self.collected.at(row),
+        };
+        match cell {
+            ValueRef::Null if self.nullless => ValueRef::Missing,
+            cell if self.merged && !cell.kind().has(Kinds::NESTED) => ValueRef::EmptyRecord,
+            cell => cell,
+        }
+    }
+    pub fn value(&self, row: usize) -> Variable {
+        let value = self.at(row).build(self.omit);
+        match self.merged {
+            true => value.without_nulls(),
+            false => value,
+        }
+    }
+    pub fn kinds(&self) -> Kinds {
+        let rows = 0..self.column().len();
+        rows.map(|row| self.at(row).kind()).collect()
+    }
+    /// Every field any row has. Cells are only collected where rows hold
+    /// records of their own.
+    pub fn fields(&self) -> Vec<(Text<'s>, Self)> {
+        let mut fields: Vec<_> = match self.borrowed.and_then(Column::fields) {
+            Some(fields) => (fields.into_iter())
+                .map(|(key, column)| (key, self.part(Some(column), vec![])))
+                .collect(),
+            None => self.collect_fields(),
+        };
+        fields.retain(|(key, _)| !self.omit.is_some_and(|keys| keys.contains(&key.as_str())));
+        for (_, field) in &mut fields {
+            field.nullless = self.merged
+        }
+        fields
+    }
+    fn collect_fields(&self) -> Vec<(Text<'s>, Self)> {
+        let mut found: Vec<(Text, Vec<ValueRef>)> = vec![];
+        let len = self.column().len();
+        for row in 0..len {
+            for (hint, (key, value)) in self.at(row).fields().into_iter().enumerate() {
+                let mut known = (hint..found.len()).chain(0..hint.min(found.len()));
+                let at = known.find(|&i| found[i].0 == key).unwrap_or_else(|| {
+                    found.push((key, vec![ValueRef::Missing; len]));
+                    found.len() - 1
+                });
+                found[at].1[row] = value
+            }
+        }
+        let part = |(key, cells)| (key, self.part(None, cells));
+        found.into_iter().map(part).collect()
+    }
+    pub fn field(&self, key: &str) -> Option<Self> {
+        let mut fields = self.fields().into_iter();
+        fields.find_map(|(k, field)| (k.as_str() == key).then_some(field))
+    }
+    /// Row i holds the items from offset i to offset i + 1.
+    pub fn items(&self) -> (Cow<'s, [usize]>, Self) {
+        if let Some((offsets, items)) = self.borrowed.and_then(Column::elements) {
+            return (offsets.into(), self.part(Some(items), vec![]));
+        }
+        let mut offsets = vec![0];
+        let mut cells = vec![];
+        for row in 0..self.column().len() {
+            let list = self.at(row);
+            cells.extend((0..list.list_len().unwrap_or(0)).map(|i| list.element(i)));
+            offsets.push(cells.len())
+        }
+        (offsets.into(), self.part(None, cells))
+    }
+}
+
+impl<'a> Column<'a> {
+    pub(super) fn fields(self) -> Option<Fields<'a>> {
+        match self {
+            Self::Struct(c) => {
+                let whole = c.fields.iter().all(|(_, v)| v.len() >= c.len);
+                let fields = c.fields.iter().map(|(k, v)| (Text::borrowed(k), *v));
+                whole.then(|| fields.collect())
+            }
+            Self::Nullable(v, _) | Self::Present(v, _) => v.fields(),
+            Self::Computed(data, slot) => data.columns(slot),
+            Self::Refs(cells) => {
+                let bare = |v: &ValueRef| matches!(v, ValueRef::EmptyRecord) || !v.is_record();
+                cells.iter().all(bare).then(Vec::new)
+            }
+            _ => None,
+        }
+    }
+    fn elements(self) -> Option<(&'a [usize], Self)> {
+        match self {
+            Self::Nullable(v, _) | Self::Present(v, _) => v.elements(),
+            Self::Computed(data, slot) => {
+                let (offsets, items, item, _) = data.list_rows(slot)?;
+                Some((offsets, items.view(item).column()))
+            }
+            Self::Groups(..) => self.groups().map(|(o, items)| (o, items.column())),
+            _ => self.items().map(|(o, items)| (o, *items)),
+        }
+    }
+}
+impl Storage<'_> {
+    /// The fields of the version below a record, then its own.
+    pub(super) fn columns(&self, record: Slot) -> Option<Fields<'_>> {
+        let mut fields = self.resolve(record, true)?.fields()?;
+        for &child in &self.children[record.index()] {
+            let Step::Field(key) = &self.layout[child].step else {
+                return None;
+            };
+            let column = self.view(child).column();
+            match fields.iter_mut().find(|(k, _)| k.as_str() == key.as_str()) {
+                Some((_, prior)) => *prior = column,
+                None => fields.push((Text::borrowed(key), column)),
+            }
+        }
+        Some(fields)
+    }
+}

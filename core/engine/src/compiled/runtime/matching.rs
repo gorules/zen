@@ -121,7 +121,15 @@ impl<'a> Frame<'a> {
     ) -> Vec<Pick> {
         let mut picks = vec![];
         let mut lists = Collections::default();
-        self.dispatch(s, rows, &mut picks, site, cx, &mut lists);
+        let hits = self.dispatch(s, rows, &mut picks, site, cx, &mut lists);
+        if let Some(journal) = cx.journal.as_deref_mut() {
+            for (k, &r) in rows.iter().enumerate() {
+                match picks.get(r) {
+                    Some(pick) => journal.matched(self.origin(r), pick.hits.iter().copied()),
+                    None => journal.matched(self.origin(r), hits[k].case()),
+                }
+            }
+        }
         if let Site::Node(node) = site {
             match s.mode {
                 Mode::Collect => lists.records.publish(self, node.value, rows, true),

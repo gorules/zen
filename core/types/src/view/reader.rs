@@ -1,3 +1,4 @@
+use super::series::Fields;
 use super::{Column, Kinds, Output, Selection, Slot, Step, Storage, ValueRef, View};
 use crate::variable::Variable;
 use serde_json::Value;
@@ -152,6 +153,17 @@ impl<'s, 'a> Reader<'s, 'a> {
             Source::Column(c, Selection::All) if self.steps.is_empty() => Some(c),
             Source::Output(out) if self.steps.is_empty() => Some(out.column()),
             _ => None,
+        }
+    }
+    pub(super) fn fields(&self) -> Option<Fields<'s>>
+    where
+        'a: 's,
+    {
+        match self.source {
+            _ if !self.steps.is_empty() => None,
+            Source::Missing => Some(vec![]),
+            Source::Slot(data, s) => data.columns(s),
+            _ => self.direct()?.fields(),
         }
     }
     pub fn column(&self) -> Option<Column<'_>> {

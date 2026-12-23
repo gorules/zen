@@ -49,12 +49,20 @@ impl<'a> Session<'a> {
     pub fn view(&self) -> View<'_> {
         self.frame.data.view(self.plan.result_slot())
     }
+    /// The results as columns, a level at a time. Rows with an error(row)
+    /// have no result, whatever their cells hold.
+    pub fn columns(&self) -> Series<'_> {
+        let (omit, merged) = match &self.plan.body {
+            Body::Policy(_) => (None, false),
+            Body::Graph(g) => (Some(ZEN_RESERVED_PROPERTIES), !g.merged),
+        };
+        Series::new(self.view().column(), omit, merged)
+    }
+    /// One field of columns(), if its cells did not have to be collected.
     pub fn column(&self, path: &str) -> Option<Column<'_>> {
-        let mut slot = self.plan.result_slot();
-        for key in path.split('.') {
-            slot = self.plan.slots.get(slot, Step::Field(key.into()))?;
-        }
-        self.frame.data.column(slot)
+        let mut keys = path.split('.');
+        keys.try_fold(self.columns(), |series, key| series.field(key))?
+            .borrowed()
     }
     pub fn result(&self, row: usize) -> Result<Variable, &EvaluationError> {
         assert!(row < self.len());

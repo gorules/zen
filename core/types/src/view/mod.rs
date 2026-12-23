@@ -3,10 +3,12 @@
 mod native;
 mod output;
 mod reader;
+mod series;
 mod slots;
 pub use native::{Buffer, Native, TimeUnit, Zone};
 pub use output::{Output, Storage};
 pub use reader::Reader;
+pub use series::Series;
 pub use slots::{Key, Mapping, Path, Slot, Slots, Step};
 
 use crate::symbol::{Symbol, Text};
@@ -49,6 +51,7 @@ impl Kinds {
     pub const LIST: Self = Self(16);
     pub const ABSENT: Self = Self(3);
     pub const PLAIN: Self = Self(20);
+    pub const NESTED: Self = Self(24);
 
     pub fn has(self, any: Self) -> bool {
         self.0 & any.0 != 0
@@ -68,6 +71,19 @@ impl From<Variable> for ValueRef<'_> {
             Variable::Number(n) => Self::Number(n),
             Variable::String(s) => Self::String(s),
             other => Self::Owned(other),
+        }
+    }
+}
+impl Variable {
+    /// A merged record. Anything but a list or a record reads as empty.
+    fn without_nulls(self) -> Self {
+        match self {
+            Self::Object(mut o) => {
+                Rc::make_mut(&mut o).get_mut().omit_nulls();
+                Self::Object(o)
+            }
+            list @ Self::Array(_) => list,
+            _ => Self::empty_object(),
         }
     }
 }

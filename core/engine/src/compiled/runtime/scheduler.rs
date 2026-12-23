@@ -242,6 +242,10 @@ impl<'a> Frame<'a> {
                         parent: cx.history,
                     };
                     let cx = &mut cx.scoped(node.needs_history.then_some(&view));
+                    let caller = cx.journal.as_deref_mut().and_then(|journal| {
+                        let rows = live.iter().map(|&r| self.origin(r));
+                        journal.enter(None, &node.model.id, rows)
+                    });
                     let start = cx.options.trace.then(Instant::now);
                     if start.is_some() {
                         self.begin(node, &mut trail, live)
@@ -295,6 +299,11 @@ impl<'a> Frame<'a> {
                     if let Some(start) = start {
                         let perf = start.elapsed().as_nanos() as u64;
                         self.record(index, &routes, &mut trail, live, &choices, &items, perf)
+                    }
+                    if let Some(journal) = cx.journal.as_deref_mut() {
+                        let failed = live.iter().filter(|_| self.failed > before);
+                        let failed = failed.filter(|&&r| !self.live(r));
+                        journal.leave(caller, failed.map(|&r| self.origin(r)))
                     }
                     if !g.straight && matches!(node.op, Op::Output(_)) {
                         for &r in live {
@@ -710,7 +719,7 @@ impl<'a> Frame<'a> {
                 offsets.push(values.len());
             }
         }
-        if node.needs_history || cx.options.seed.is_some() {
+        if node.needs_history || cx.options.seed.is_some() || cx.journal.is_some() {
             for (&r, &end) in rows.iter().zip(&offsets[1..]) {
                 parents.resize(end, r)
             }

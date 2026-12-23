@@ -85,7 +85,10 @@ impl<'a> From<Buffer<'a>> for Native<'a> {
         }
     }
 }
-impl Native<'_> {
+impl<'a> Native<'a> {
+    pub fn buffer(&self) -> Buffer<'a> {
+        self.buffer
+    }
     pub(super) fn len(&self) -> usize {
         match self.buffer {
             Buffer::Float64(v) => v.len(),

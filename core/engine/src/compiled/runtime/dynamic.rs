@@ -233,6 +233,7 @@ impl Frame<'_> {
             options: cx.options,
             realm: &mut realm,
             metrics: cx.metrics.as_deref_mut(),
+            journal: cx.journal.as_deref_mut(),
         };
         Box::pin(f.graph(g, &domain, depth + 1, &mut inner)).await;
         drop(inner);

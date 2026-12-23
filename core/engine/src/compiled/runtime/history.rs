@@ -246,6 +246,7 @@ impl Context<'_> {
             request: self.request,
             realm: self.realm,
             metrics: self.metrics.as_deref_mut(),
+            journal: self.journal.as_deref_mut(),
         }
     }
 }

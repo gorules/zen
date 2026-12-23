@@ -422,11 +422,11 @@ impl<'s, 'a> Found<'s, 'a> {
 /// older descendants. A later child write is projected into the parent only
 /// when the whole parent is requested.
 pub struct Storage<'a> {
-    layout: &'a Slots,
+    pub(super) layout: &'a Slots,
     rows: usize,
     bindings: Vec<Binding<'a>>,
     patched: Vec<bool>,
-    children: Vec<Vec<Slot>>,
+    pub(super) children: Vec<Vec<Slot>>,
     // Opt-in identity for stable versions. Allocate cell storage on the
     // first whole-value read, never on a projected field read.
     retained: Vec<Option<OnceCell<Vec<OnceCell<Option<Variable>>>>>>,
@@ -731,7 +731,7 @@ impl<'a> Storage<'a> {
     }
     /// The value of a slot, or the version below its own patches.
     #[inline]
-    fn resolve(&self, slot: Slot, below: bool) -> Option<Reader<'_, 'a>> {
+    pub(super) fn resolve(&self, slot: Slot, below: bool) -> Option<Reader<'_, 'a>> {
         let (s, steps) = self.place(slot, below)?;
         if steps.is_empty() && self.assembled(s) && !(below && s == slot) {
             return Some(Source::Slot(self, s).into());
@@ -1456,14 +1456,7 @@ impl<'a> Storage<'a> {
         self.read(s, row, Some(&[])).materialize()
     }
     pub fn merged(&self, s: Slot, row: usize, omit: Omit) -> Variable {
-        match self.read(s, row, omit).into() {
-            Variable::Object(mut o) => {
-                Rc::make_mut(&mut o).get_mut().omit_nulls();
-                Variable::Object(o)
-            }
-            v @ Variable::Array(_) => v,
-            _ => Variable::empty_object(),
-        }
+        Variable::from(self.read(s, row, omit)).without_nulls()
     }
     pub fn at(&self, s: Slot, row: usize) -> ValueRef<'a> {
         self.read(s, row, None)

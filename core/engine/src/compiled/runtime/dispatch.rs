@@ -95,7 +95,7 @@ impl<'a> Frame<'a> {
         site: Site,
         cx: &mut Context,
         lists: &mut matching::Collections<'a>,
-    ) {
+    ) -> Vec<Hit> {
         let policy = matches!(site, Site::Policy(_));
         let traced = cx.options.trace && policy;
         let mut ready = vec![vec![false; self.data.len()]; s.inputs.len()];
@@ -105,7 +105,8 @@ impl<'a> Frame<'a> {
         });
         let Some(plan) = plan else {
             picks.resize_with(self.data.len(), Pick::default);
-            return self.evaluate_cases(s, rows, picks, site, cx, lists, None, &mut ready);
+            self.evaluate_cases(s, rows, picks, site, cx, lists, None, &mut ready);
+            return vec![];
         };
         if cx.options.trace {
             for input in &s.inputs {
@@ -191,7 +192,7 @@ impl<'a> Frame<'a> {
             self.evaluate_cases(s, &fallback, picks, site, cx, lists, None, &mut ready)
         }
         let (Site::Node(node), Mode::First) = (site, s.mode) else {
-            return;
+            return hits;
         };
         for j in 0..s.outputs.len() {
             self.constants(s, j, rows, |k| hits[k].case(), None, cx)
@@ -212,6 +213,7 @@ impl<'a> Frame<'a> {
             out.values().append(&mut values);
             self.scatter(node.value, &chosen, out)
         }
+        hits
     }
 
     pub(super) fn constants(

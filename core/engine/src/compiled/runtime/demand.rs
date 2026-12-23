@@ -178,6 +178,10 @@ impl<'a> Frame<'a> {
         if active.is_empty() {
             return;
         }
+        if let Some(journal) = cx.journal.as_deref_mut() {
+            let rows = active.iter().copied();
+            journal.enter(Some(&b.owner.policy_path), &b.owner.block_id, rows);
+        }
         if let Some(member) = &b.member {
             self.member(p, b, member, &active, visited, cx);
             return;

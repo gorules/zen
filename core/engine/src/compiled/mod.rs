@@ -27,7 +27,7 @@ use crate::{EvaluationError, EvaluationOptions, Variable};
 use program::*;
 use std::sync::Arc;
 use zen_expression::{
-    lane::{self, Mapping, Output, Slot, Slots, Step, Storage},
+    lane::{self, Kinds, Mapping, Output, Slot, Slots, Step, Storage},
     IsolateError,
 };
 type Name = Arc<str>;

@@ -2799,3 +2799,46 @@ async fn a_kept_trace_outlives_the_next_run() {
     run.run(&next, Default::default()).await;
     assert!(run.trace(0).is_none())
 }
+
+#[tokio::test]
+async fn nested_forks_pass_columns_through_every_level() {
+    let loader = Arc::new(MemoryLoader::default());
+    let fork = |nodes: Vec<Value>| {
+        let ids = nodes.iter().map(|n| n["id"].as_str().unwrap().to_owned());
+        let edges: Vec<_> = ids
+            .flat_map(|id| [("i".to_owned(), id.clone()), (id, "o".to_owned())])
+            .enumerate()
+            .map(|(i, (a, b))| json!({"id":i.to_string(),"sourceId":a,"targetId":b}))
+            .collect();
+        let nodes = [vec![input_node()], nodes, vec![output_node()]].concat();
+        serde_json::from_value::<GraphContent>(json!({"nodes":nodes,"edges":edges})).unwrap()
+    };
+    loader.add("k3", fork(vec![step("e", &[("leaf", "x + 1")])]));
+    for (key, next) in [("k2", "k3"), ("k1", "k2")] {
+        let path = |p: &str| json!({"outputPath":p});
+        let calls = vec![call("a", next, path("p")), call("b", next, path("q"))];
+        loader.add(key, fork(calls));
+    }
+    let clean = |x: i64| json!({"x":x,"kept":{"deep":null}});
+    let rows = [
+        clean(1),
+        json!({"x":2,"gone":null}),
+        json!({"x":3,"p":{"old":1,"q":{"leaf":7}}}),
+        json!({"x":4,"p":null,"q":[1],"leaf":{"a":1}}),
+        json!({"x":"bad"}),
+        json!({"x":5}),
+    ];
+    for attrs in [
+        json!({}),
+        json!({"outputPath":"res"}),
+        json!({"passThrough":false}),
+        json!({"inputField":"kept"}),
+        json!({"inputField":"x"}),
+    ] {
+        loader.add("main", fork(vec![call("top", "k1", attrs)]));
+        let engine = DecisionEngine::default().with_loader(loader.clone());
+        let d = engine.get_decision("main").await.unwrap().unwrap();
+        agrees_with_v1(&d, &rows).await;
+        agrees_with_v1(&d, &[clean(1), clean(2)]).await;
+    }
+}

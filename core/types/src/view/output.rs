@@ -1,9 +1,10 @@
 use super::reader::{Reader, Source};
-use super::{Column, Entries, Omit, Selection, Slot, Slots, Step, ValueRef, View};
+use super::{Column, Entries, Kinds, Omit, Selection, Slot, Slots, Step, ValueRef, View};
 use crate::symbol::Text;
 use crate::variable::{Variable, VariableMap};
 use rust_decimal::Decimal;
 use smallvec::SmallVec;
+use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::rc::Rc;
 
@@ -524,7 +525,9 @@ impl<'a> Storage<'a> {
     }
     /// Retain the identity of a version for repeated whole-record and
     /// list reads. Use only for stable data with no external mutable aliases.
+    /// A version which only forwards is kept by its source.
     pub fn retain(&mut self, slot: Slot) {
+        let slot = self.origin(slot);
         self.touch(slot);
         self.retaining = true;
         self.retained[slot.index()].get_or_insert_with(OnceCell::new);
@@ -637,11 +640,10 @@ impl<'a> Storage<'a> {
 
     /// Only borrowed inputs may outlive the current borrow of storage.
     pub fn record_scope(&self, s: Slot) -> bool {
-        let Some((s, steps)) = self.place(s) else {
-            return self.patched[s.index()];
-        };
-        steps.is_empty() && self.patched[s.index()]
-            || matches!(self.input(s), Some(Column::Struct(_)))
+        self.reader(s).scoped()
+    }
+    pub(super) fn scoped(&self, s: Slot) -> bool {
+        self.patched[s.index()] || self.resolve(s, true).is_some_and(|v| v.scoped())
     }
     pub fn input(&self, s: Slot) -> Option<Column<'a>> {
         let view = self.input_view(s)?;
@@ -649,7 +651,7 @@ impl<'a> Storage<'a> {
     }
     /// Project a borrowed input without discarding its logical selection.
     pub fn input_view(&self, s: Slot) -> Option<View<'a>> {
-        let (s, steps) = self.place(s)?;
+        let (s, steps) = self.place(s, false)?;
         let Binding::Input(view) = self.bindings[s.index()] else {
             return None;
         };
@@ -668,13 +670,14 @@ impl<'a> Storage<'a> {
     fn assembled(&self, s: Slot) -> bool {
         self.patched[s.index()] || self.retained[s.index()].is_some()
     }
-    fn place(&self, mut s: Slot) -> Option<(Slot, SmallVec<[&'a Step; 4]>)> {
+    fn place(&self, start: Slot, below: bool) -> Option<(Slot, SmallVec<[&'a Step; 4]>)> {
+        let mut s = start;
         let mut steps = SmallVec::<[&'a Step; 4]>::new();
         loop {
             if !self.active[s.index()].is_empty() {
                 return None;
             }
-            if steps.is_empty() && self.assembled(s) {
+            if steps.is_empty() && self.assembled(s) && !(below && s == start) {
                 break;
             }
             match &self.bindings[s.index()] {
@@ -700,32 +703,35 @@ impl<'a> Storage<'a> {
         Some((s, steps))
     }
     pub fn reader(&self, slot: Slot) -> Reader<'_, 'a> {
-        match self.place(slot) {
-            Some((s, steps)) if steps.is_empty() && self.assembled(s) => {
-                Source::Slot(self, s).into()
-            }
-            place => place
-                .and_then(|(s, steps)| self.buffered(s, steps))
-                .unwrap_or_else(|| Source::Slot(self, slot).into()),
-        }
+        self.resolve(slot, false)
+            .unwrap_or_else(|| Source::Slot(self, slot).into())
     }
+    /// The value of a slot, or the version below its own patches.
+    #[inline]
+    fn resolve(&self, slot: Slot, below: bool) -> Option<Reader<'_, 'a>> {
+        let (s, steps) = self.place(slot, below)?;
+        if steps.is_empty() && self.assembled(s) && !(below && s == slot) {
+            return Some(Source::Slot(self, s).into());
+        }
+        self.buffered(s, steps)
+    }
+    #[inline]
     fn buffered(&self, s: Slot, steps: SmallVec<[&'a Step; 4]>) -> Option<Reader<'_, 'a>> {
-        let source = match &self.bindings[s.index()] {
+        let mut reader = Reader::from(match &self.bindings[s.index()] {
             Binding::Input(view) => Source::Column(view.column, view.selection),
             Binding::Parent(column, rows) => Source::Column(*column, Selection::Indices(rows)),
             Binding::Calculated(out) => Source::Output(out),
             Binding::Shared(out) => Source::Output(out),
             Binding::Unbound => Source::Missing,
             Binding::List(..) | Binding::Forward(_) => return None,
-        };
-        Some(
-            steps
-                .into_iter()
-                .fold(source.into(), |v: Reader, step| v.project(step)),
-        )
+        });
+        for step in steps {
+            reader = reader.project(step)
+        }
+        Some(reader)
     }
     fn whole(&self, s: Slot) -> Option<Reader<'_, 'a>> {
-        let (s, steps) = self.place(s)?;
+        let (s, steps) = self.place(s, false)?;
         if steps.is_empty() && self.patched[s.index()] {
             return None;
         }
@@ -745,14 +751,19 @@ impl<'a> Storage<'a> {
             // selection. Repeated/unsorted writes still commit in order.
             self.touch(slot);
             let mut initial = self.buffer();
+            let below = self.resolve(slot, true);
             initial.collect_typed(self.rows, |r| {
                 if rows.get(initialized) == Some(&r) {
                     initialized += 1;
                     out.at(initialized - 1)
                 } else {
-                    self.beneath::<true>(slot, r).own()
+                    match &below {
+                        Some(below) => below.at(r),
+                        None => self.beneath::<true>(slot, r).own(),
+                    }
                 }
             });
+            drop(below);
             self.bindings[index] = Binding::Calculated(initial);
             self.patch(slot);
         }
@@ -793,7 +804,7 @@ impl<'a> Storage<'a> {
     /// Store a nested domain once. More than one version may project its
     /// offsets, each with a different item result slot.
     fn list_binding(&self, s: Slot) -> Option<(usize, Slot)> {
-        let (s, steps) = self.place(s)?;
+        let (s, steps) = self.place(s, false)?;
         match self.bindings[s.index()] {
             Binding::List(id, item) if steps.is_empty() && !self.patched[s.index()] => {
                 Some((id, item))
@@ -993,46 +1004,41 @@ impl<'a> Storage<'a> {
         let (id, _) = self.list_binding(source).expect("expected list");
         self.replace(slot, Binding::List(id, item));
     }
-    // A published dense list, including an empty array, is a present
-    // field. Its children need not be assembled to prove that fact.
-    fn dense_field(&self, field: Slot) -> bool {
-        self.active[field.index()].is_empty()
-            && match &self.bindings[field.index()] {
-                Binding::Calculated(output) => output.values.is_empty(),
-                Binding::List(id, _) => self.domains[*id].exceptions.is_empty(),
-                _ => false,
+    /// None when the answer differs per row.
+    pub(super) fn kinds(&self, s: Slot, rows: &[usize]) -> Option<Kinds> {
+        if self.layers(s).any(|s| !self.active[s.index()].is_empty()) {
+            return None;
+        }
+        let root = self.layers(s).last()?;
+        let base = match self.bindings[root.index()] {
+            Binding::List(id, _) => {
+                let dense = self.domains[id].exceptions.is_empty();
+                return dense.then_some(Kinds::LIST);
             }
+            _ => self.resolve(root, true)?.kinds(rows),
+        };
+        if base != Kinds::MISSING {
+            return (!base.has(Kinds::MISSING)).then_some(base);
+        }
+        let mut present = Kinds::MISSING;
+        for &child in self.layers(s).flat_map(|s| &self.children[s.index()]) {
+            let child = self.reader(child).kinds(rows);
+            if !child.has(Kinds::MISSING) {
+                return Some(Kinds::RECORD);
+            }
+            present = [present, child].into_iter().collect()
+        }
+        (present == Kinds::MISSING).then_some(present)
     }
-    /// An immutable forwarded field can itself be a complete record.
-    /// This proves presence, not whether merging two records is a shallow copy.
-    pub fn present_field(&self, s: Slot) -> bool {
-        let origin = self.origin(s);
-        self.dense_field(origin)
-            || self.patched[origin.index()]
-                && matches!(self.bindings[origin.index()], Binding::Unbound)
-                && self.children[origin.index()]
-                    .iter()
-                    .all(|&c| self.present_field(c))
+    /// Does any of these rows hold null or nothing?
+    pub fn absent(&self, s: Slot, rows: &[usize]) -> bool {
+        self.reader(s).kinds(rows).has(Kinds::ABSENT)
     }
-    /// Does merging this value into an empty result preserve it?
-    pub fn normalized(&self, s: Slot) -> bool {
-        if matches!(self.bindings[s.index()], Binding::Forward(_)) {
-            return (0..self.rows).all(|r| self.flat_row(s, r, None));
-        }
-        if self.list(s).is_some() {
-            return true;
-        }
-        if let Some(Column::Struct(c)) = self.input(s) {
-            return c
-                .fields
-                .iter()
-                .all(|(_, v)| v.primitive() || matches!(v, Column::Struct(_)));
-        }
-        matches!(self.bindings[s.index()], Binding::Unbound)
-            && self.patched[s.index()]
-            && self.children[s.index()]
-                .iter()
-                .all(|&field| self.present_field(field))
+    fn layers(&self, s: Slot) -> impl Iterator<Item = Slot> + '_ {
+        std::iter::successors(Some(s), |s| match self.bindings[s.index()] {
+            Binding::Forward(source) => Some(source),
+            _ => None,
+        })
     }
 
     pub fn layout(&self) -> &'a Slots {
@@ -1067,7 +1073,7 @@ impl<'a> Storage<'a> {
         rows.len() == self.rows || self.vacant(target) || self.follows(target, source)
     }
     fn origin(&self, s: Slot) -> Slot {
-        match self.place(s) {
+        match self.place(s, false) {
             Some((s, steps)) if steps.is_empty() => s,
             _ => s,
         }
@@ -1075,69 +1081,78 @@ impl<'a> Storage<'a> {
     /// Null removes an existing field in a merge. Missing leaves it alone.
     /// Reuse a complete immutable version when no recursive merge is needed.
     pub fn merge_field(&mut self, target: Slot, prior: Option<Slot>, value: Slot, rows: &[usize]) {
-        let record = |r| prior.is_some_and(|p| self.observe(p, r).is_record());
         let whole = rows.len() == self.rows && rows.iter().copied().eq(0..self.rows);
-        if (whole || !self.stored(target))
-            && value.index() < target.index()
-            && (self.dense_field(value)
-                || rows.iter().all(|&r| {
-                    let v = self.observe(value, r);
-                    !v.is_null() && (!v.is_record() || !record(r))
-                }))
-        {
-            return self.forward(target, value);
-        }
-        self.write(target, rows, |data, r| match data.at(value, r) {
-            v if !v.is_null() && !v.is_record() => v,
-            v => prior.map_or(ValueRef::Missing, |p| data.at(p, r)).merge(v),
-        })
-    }
-    /// Merging two records with a common base can skip that base only
-    /// when doing so cannot erase nulls or recursively merge objects.
-    /// With a required ancestor, also rule out any field deletion.
-    pub fn flat_row(&self, mut s: Slot, row: usize, ancestor: Option<Slot>) -> bool {
-        loop {
-            if !self.active[s.index()].is_empty() {
-                return false;
-            }
-            for &child in &self.children[s.index()] {
-                let v = self.observe(child, row);
-                let clash = |base: Slot| {
-                    let prior = self.observe(base, row).project(&self.layout[child].step);
-                    match v {
-                        ValueRef::Missing => !matches!(prior, ValueRef::Missing),
-                        _ => prior.is_record(),
-                    }
-                };
-                if matches!(v, ValueRef::Null)
-                    || (v.is_record() || matches!(v, ValueRef::Missing))
-                        && ancestor.is_some_and(clash)
-                {
-                    return false;
-                }
-            }
-            if let Binding::Forward(prior) = self.bindings[s.index()] {
-                if Some(s) != ancestor {
-                    s = prior;
-                    continue;
-                }
-            }
-            if ancestor.is_some_and(|a| a != s) {
-                return false;
-            }
-            return match self.beneath::<true>(s, row).own() {
-                ValueRef::Owned(Variable::Object(o)) => {
-                    o.borrow().values().all(|v| !matches!(v, Variable::Null))
-                }
-                ValueRef::Json(serde_json::Value::Object(o)) => o.values().all(|v| !v.is_null()),
-                ValueRef::Record(c, i) => c.fields.iter().all(|(_, v)| {
-                    v.primitive()
-                        || matches!(v, Column::Struct(_) | Column::List(..))
-                        || !matches!(v.at(i), ValueRef::Null)
-                }),
-                _ => false,
+        if (whole || !self.stored(target)) && value.index() < target.index() {
+            let next = self.reader(value);
+            let kinds = next.kinds(rows);
+            let nested = || {
+                let prior = prior.map(|p| self.reader(p)).unwrap_or_default();
+                let both = |&r: &usize| next.observe(r).is_record() && prior.observe(r).is_record();
+                prior.kinds(rows).has(Kinds::RECORD) && rows.iter().any(both)
             };
+            if !kinds.has(Kinds::ABSENT) && !(kinds.has(Kinds::RECORD) && nested()) {
+                drop(next);
+                return self.forward(target, value);
+            }
         }
+        let mut out = self.buffer();
+        let next = self.reader(value);
+        let prior = prior.map(|p| self.reader(p)).unwrap_or_default();
+        out.collect_typed(rows.len(), |i| match next.at(rows[i]) {
+            v if !v.is_null() && !v.is_record() => v,
+            v => prior.at(rows[i]).merge(v),
+        });
+        drop((next, prior));
+        self.commit(target, rows, out)
+    }
+    /// Rows where merging a record into an empty result, or into the
+    /// version it was derived from, is known to return that same record.
+    pub fn flat<'r>(&self, s: Slot, rows: &'r [usize], ancestor: Option<Slot>) -> Cow<'r, [usize]> {
+        let mut flat = Cow::Borrowed(rows);
+        let ancestor = ancestor.map(|a| self.origin(a));
+        let mut last = s;
+        for layer in self.layers(s) {
+            if !self.active[layer.index()].is_empty() {
+                return Cow::Borrowed(&[]);
+            }
+            last = layer;
+            for &child in &self.children[layer.index()] {
+                let next = self.reader(child);
+                let kinds = next.kinds(&flat);
+                let base = ancestor.filter(|&a| a != layer);
+                let prior = base
+                    .filter(|_| kinds.has(Kinds::RECORD) || kinds.has(Kinds::MISSING))
+                    .map(|base| self.project_reader(base, &self.layout[child].step))
+                    .unwrap_or_default();
+                let clash = |next: Kinds, prior: Kinds| {
+                    next.has(Kinds::NULL)
+                        || next.has(Kinds::MISSING) && prior != Kinds::MISSING
+                        || next.has(Kinds::RECORD) && prior.has(Kinds::RECORD)
+                };
+                if clash(kinds, prior.kinds(&flat)) {
+                    let kind = |r: &Reader, row| r.observe(row).kind();
+                    flat.to_mut()
+                        .retain(|&r| !clash(kind(&next, r), kind(&prior, r)))
+                }
+            }
+            if Some(layer) == ancestor {
+                break;
+            }
+        }
+        if ancestor.is_some_and(|a| a != last) {
+            return Cow::Borrowed(&[]);
+        }
+        let Some(base) = self.resolve(last, true) else {
+            return Cow::Borrowed(&[]);
+        };
+        if base.kinds(&flat) != Kinds::MISSING {
+            return base.dense(flat);
+        }
+        let record = self.reader(s);
+        if record.kinds(&flat) != Kinds::RECORD {
+            flat.to_mut().retain(|&r| record.observe(r).is_record())
+        }
+        flat
     }
     fn replace(&mut self, slot: Slot, next: Binding<'a>) -> Binding<'a> {
         self.touch(slot);
@@ -1186,7 +1201,7 @@ impl<'a> Storage<'a> {
         self.replace(s, Binding::Shared(items));
     }
     pub fn column(&self, s: Slot) -> Option<Column<'_>> {
-        match self.place(s)? {
+        match self.place(s, false)? {
             (s, steps) if steps.is_empty() && !self.patched[s.index()] => {
                 match &self.bindings[s.index()] {
                     Binding::Parent(column, rows) => Some(Column::Dictionary(rows, column)),

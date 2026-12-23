@@ -36,6 +36,28 @@ pub enum ValueRef<'a> {
     Owned(Variable),
 }
 
+/// The kinds of value held by a set of rows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Kinds(u8);
+impl Kinds {
+    pub const MISSING: Self = Self(1);
+    pub const NULL: Self = Self(2);
+    pub const SCALAR: Self = Self(4);
+    pub const RECORD: Self = Self(8);
+    pub const LIST: Self = Self(16);
+    pub const ABSENT: Self = Self(3);
+    pub const PLAIN: Self = Self(20);
+
+    pub fn has(self, any: Self) -> bool {
+        self.0 & any.0 != 0
+    }
+}
+impl FromIterator<Kinds> for Kinds {
+    fn from_iter<T: IntoIterator<Item = Self>>(kinds: T) -> Self {
+        Self(kinds.into_iter().fold(0, |all, k| all | k.0))
+    }
+}
+
 impl From<Variable> for ValueRef<'_> {
     fn from(v: Variable) -> Self {
         match v {
@@ -67,17 +89,29 @@ impl<'a> From<&'a Value> for ValueRef<'a> {
 }
 
 impl<'a> ValueRef<'a> {
+    #[inline]
+    pub fn kind(&self) -> Kinds {
+        match self {
+            Self::Missing => Kinds::MISSING,
+            Self::Null => Kinds::NULL,
+            Self::EmptyRecord
+            | Self::Record(..)
+            | Self::Json(Value::Object(_))
+            | Self::Owned(Variable::Object(_)) => Kinds::RECORD,
+            Self::Computed(data, s, row) if data.length(*s, *row).is_none() => Kinds::RECORD,
+            Self::Computed(..)
+            | Self::List(..)
+            | Self::Items(..)
+            | Self::Json(Value::Array(_))
+            | Self::Owned(Variable::Array(_)) => Kinds::LIST,
+            _ => Kinds::SCALAR,
+        }
+    }
     pub fn is_null(&self) -> bool {
         matches!(self, Self::Null | Self::Missing)
     }
     pub fn is_record(&self) -> bool {
-        matches!(
-            self,
-            Self::EmptyRecord
-                | Self::Record(..)
-                | Self::Json(Value::Object(_))
-                | Self::Owned(Variable::Object(_))
-        ) || matches!(self,Self::Computed(data,s,r) if data.length(*s,*r).is_none())
+        self.kind() == Kinds::RECORD
     }
     pub fn text(&self) -> Option<&str> {
         match self {

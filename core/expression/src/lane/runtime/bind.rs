@@ -1,7 +1,7 @@
 use super::*;
 use crate::lane::builtins::Rows;
 use crate::lane::compiler::Lookup;
-use crate::lane::{Mapping, Reader, Selection, Step, Storage};
+use crate::lane::{Kinds, Mapping, Reader, Selection, Step, Storage};
 use std::cell::OnceCell;
 
 #[derive(Clone, Copy)]
@@ -338,7 +338,12 @@ impl<'p, 'a> Bound<'p, 'a> {
         }
         let known = match self.source {
             _ if self.outer(s).is_some() => false,
-            Source::Linked(storage, map, _) => storage.record_scope(map[self.root]),
+            Source::Linked(_, _, selection) => {
+                let rows = (0..domain.len).filter(|&i| domain.active(i));
+                let rows = || rows.filter_map(|i| selection.index(i)).collect::<Vec<_>>();
+                let root = self.reader(self.root);
+                root.scoped() || !self.in_input(s) || !root.kinds(&rows()).has(Kinds::PLAIN)
+            }
             Source::Input(v) => matches!(v.column(), Column::Struct(_)),
             Source::Items(_) => false,
         };

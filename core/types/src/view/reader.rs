@@ -1,11 +1,14 @@
-use super::{Column, Output, Selection, Slot, Step, Storage, ValueRef, View};
+use super::{Column, Kinds, Output, Selection, Slot, Step, Storage, ValueRef, View};
+use crate::variable::Variable;
+use serde_json::Value;
 use smallvec::SmallVec;
+use std::borrow::Cow;
 use std::cell::Cell;
 
 #[derive(Clone, Default, Debug)]
 pub struct Reader<'s, 'a> {
     source: Source<'s, 'a>,
-    steps: SmallVec<[(&'s Step, Cell<usize>); 2]>,
+    steps: SmallVec<[(&'s Step, Cell<usize>); 1]>,
 }
 #[derive(Clone, Copy, Default, Debug)]
 pub(super) enum Source<'s, 'a> {
@@ -37,9 +40,10 @@ impl<'s, 'a> Reader<'s, 'a> {
     pub fn project(mut self, step: &'s Step) -> Self {
         match (self.source, step) {
             (Source::Column(c, rows), Step::Field(key)) if self.steps.is_empty() => {
-                match c.field(key) {
-                    Some(field) => self.source = Source::Column(field, rows),
-                    None => self.steps.push((step, Cell::default())),
+                match (c.field(key), c) {
+                    (Some(field), _) => self.source = Source::Column(field, rows),
+                    (_, Column::Struct(c)) if c.get(key).is_none() => self.source = Source::Missing,
+                    _ => self.steps.push((step, Cell::default())),
                 }
             }
             (Source::Missing, _) => {}
@@ -82,11 +86,62 @@ impl<'s, 'a> Reader<'s, 'a> {
             _ => self.at(row),
         }
     }
-    pub fn record(&self, row: usize) -> bool {
-        match self.source {
-            Source::Slot(data, s) if self.steps.is_empty() && data.record_scope(s) => true,
-            _ => self.observe(row).is_record(),
+    /// Decided once for the whole column where its type allows it.
+    pub fn kinds(&self, rows: &[usize]) -> Kinds {
+        let known = match self.source {
+            _ if !self.steps.is_empty() => None,
+            Source::Slot(data, s) => data.kinds(s, rows),
+            Source::Missing => Some(Kinds::MISSING),
+            _ => self.direct().and_then(|c| match c {
+                _ if rows.iter().any(|&r| r >= c.len()) => None,
+                Column::Struct(_) => Some(Kinds::RECORD),
+                _ => c.primitive().then_some(Kinds::SCALAR),
+            }),
+        };
+        known.unwrap_or_else(|| rows.iter().map(|&r| self.observe(r).kind()).collect())
+    }
+    /// A record on every row, whatever its fields hold.
+    pub fn scoped(&self) -> bool {
+        self.steps.is_empty()
+            && match self.source {
+                Source::Slot(data, s) => data.scoped(s),
+                source => matches!(source, Source::Column(Column::Struct(_), Selection::All)),
+            }
+    }
+    pub fn records(&self, rows: &[usize]) -> bool {
+        self.scoped() || self.kinds(rows) == Kinds::RECORD
+    }
+    /// The rows which hold a record without a null field.
+    pub(super) fn dense<'r>(&self, mut rows: Cow<'r, [usize]>) -> Cow<'r, [usize]> {
+        if let (Source::Column(Column::Struct(c), selection), []) = (self.source, &*self.steps)
+            && self.kinds(&rows) == Kinds::RECORD
+        {
+            for (_, field) in &c.fields {
+                let field = Self::from(Source::Column(*field, selection));
+                if field.kinds(&rows).has(Kinds::NULL) {
+                    rows.to_mut()
+                        .retain(|&r| !matches!(field.at(r), ValueRef::Null))
+                }
+            }
+            return rows;
         }
+        let dense = |r: &usize| match self.at(*r) {
+            ValueRef::Owned(Variable::Object(o)) => {
+                o.borrow().values().all(|v| !matches!(v, Variable::Null))
+            }
+            ValueRef::Json(Value::Object(o)) => o.values().all(|v| !v.is_null()),
+            ValueRef::Record(c, i) => {
+                (c.fields.iter()).all(|(_, v)| !matches!(v.at(i), ValueRef::Null))
+            }
+            v => matches!(v, ValueRef::EmptyRecord),
+        };
+        if !rows.iter().all(dense) {
+            rows.to_mut().retain(dense)
+        }
+        rows
+    }
+    pub fn record(&self, row: usize) -> bool {
+        self.scoped() || self.observe(row).is_record()
     }
     pub fn direct(&self) -> Option<Column<'s>>
     where

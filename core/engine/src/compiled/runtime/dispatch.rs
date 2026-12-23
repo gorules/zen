@@ -60,8 +60,8 @@ impl<'a> Frame<'a> {
             Source::Slot { slot, root } => {
                 let reader = self.data.reader(slot);
                 (address.classes).classify(&reader, rows.iter().copied(), &mut found);
-                if !self.data.record_scope(root) {
-                    let root = self.data.reader(root);
+                let root = self.data.reader(root);
+                if !root.scoped() {
                     for (class, &r) in found.iter_mut().zip(rows) {
                         if !root.observe(r).is_record() {
                             *class = Classes::OPEN

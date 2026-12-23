@@ -272,13 +272,13 @@ fn nested_result_checks_list_presence_without_reading_items() {
     let mut children = Storage::new(&slots, 1);
     children.bind(item, Column::I64(&[7]));
     parent.publish_list(field, vec![0, 0, 0, 1], &mut children, item);
-    assert!(parent.normalized(result));
+    assert_eq!(parent.flat(result, &[0, 1, 2], None).len(), 3);
     assert_eq!(
         parent.at(result, 0).materialize().to_value(),
         json!({"items":[]})
     );
     parent.list_absences(field, vec![(0, true), (1, false)]);
-    assert!(!parent.normalized(result));
+    assert_eq!(*parent.flat(result, &[0, 1, 2], None), [2]);
     assert!(matches!(parent.at(field, 0), ValueRef::Null));
     assert!(matches!(parent.at(field, 1), ValueRef::Missing));
     assert_eq!(

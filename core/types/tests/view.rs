@@ -221,3 +221,39 @@ fn forwarded_lists_drop_reserved_keys_only_from_the_result() {
     );
     assert_eq!(data.merged(result, 1, None).to_value(), json!({"items":[]}));
 }
+
+#[test]
+fn a_column_answers_for_its_rows_what_each_row_answers() {
+    let mut slots = Slots::new();
+    let x = slots.intern("x");
+    let [first, last, empty] = [(); 3].map(|_| slots.scope());
+    let [a, b] = [first, last].map(|s| slots.field(s, "a"));
+    let (list, item) = (slots.field(last, "list"), slots.scope());
+    let input = Columns::new(3).with("x", Column::I64(&[1, 2, 3]));
+    let cells = [json!({"n":1}), json!(null), json!([1])];
+    let mut data = Storage::new(&slots, 3);
+    data.bind_view(Slot::ROOT, (&input).into());
+    data.forward(first, Slot::ROOT);
+    data.bind(a, Column::Json(&cells));
+    data.retain(first);
+    data.forward(last, first);
+    data.write(b, &[1], |_, _| ValueRef::Bool(true));
+    let mut items = Storage::new(&slots, 1);
+    items.bind(item, Column::I64(&[5]));
+    data.publish_list(list, vec![0, 1, 1, 1], &mut items, item);
+    data.list_absences(list, vec![(2, false)]);
+    for s in [Slot::ROOT, x, first, a, last, b, list, empty] {
+        let reader = data.reader(s);
+        for rows in [&[0, 1, 2][..], &[0, 1], &[2, 1], &[2]] {
+            let each: Kinds = rows.iter().map(|&r| reader.observe(r).kind()).collect();
+            assert_eq!(reader.kinds(rows), each, "{s:?} {rows:?}");
+        }
+    }
+    assert_eq!(*data.flat(first, &[0, 1, 2], None), [0, 2]);
+    assert_eq!(*data.flat(last, &[0, 1, 2], None), [0, 2]);
+    assert_eq!(*data.flat(last, &[0, 1, 2], Some(first)), [2]);
+    assert!(data.flat(first, &[0], Some(last)).is_empty());
+    data.write(a, &[1], |_, _| ValueRef::Missing);
+    let every = data.reader(first).kinds(&[0, 1, 2]);
+    assert!(every == Kinds::RECORD && data.record_scope(first));
+}

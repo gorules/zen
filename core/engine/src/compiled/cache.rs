@@ -7,8 +7,6 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{atomic::Ordering, Mutex};
 
-const CAPACITY: usize = 1024;
-
 #[derive(Clone, Default)]
 pub(crate) struct Cache(Arc<Mutex<HashMap<Name, (DecisionContent, Arc<Program>)>>>);
 
@@ -19,6 +17,8 @@ impl Debug for Cache {
 }
 
 impl Cache {
+    pub const CAPACITY: usize = 1024;
+
     pub async fn get(
         &self,
         key: &str,
@@ -38,11 +38,16 @@ impl Cache {
         }
         let program = Arc::new(prepare.await?);
         let mut entries = entries();
-        if entries.len() >= CAPACITY && !entries.contains_key(key) {
+        if entries.len() >= Self::CAPACITY && !entries.contains_key(key) {
             entries.clear()
         }
         entries.insert(key.into(), (content.clone(), program.clone()));
         Ok(program)
+    }
+    #[cfg(test)]
+    pub fn peek(&self, key: &str) -> Option<Arc<Program>> {
+        let entries = self.0.lock().unwrap();
+        entries.get(key).map(|(_, program)| program.clone())
     }
     fn same(a: &DecisionContent, b: &DecisionContent) -> bool {
         match (a, b) {

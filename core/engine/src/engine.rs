@@ -12,6 +12,7 @@ use serde_json::Value;
 use std::fmt::Debug;
 use std::future::Future;
 use std::sync::Arc;
+use std::task::{Context, Waker};
 use strum::{EnumString, IntoStaticStr};
 use zen_expression::context::{Instant, Timezone};
 use zen_expression::variable::Variable;
@@ -210,7 +211,35 @@ impl DecisionEngine {
 
         let failures = set.failures().to_vec();
         self.compiled.store(Some(Arc::new(set)));
+        if self.version == crate::compiled::Version::V2 {
+            let warm = std::pin::pin!(self.warm(&keys));
+            let _ = warm.poll(&mut Context::from_waker(Waker::noop()));
+        }
         failures
+    }
+
+    /// Loads every decision before preparing one, as a cached loader may
+    /// replace a linked document when it is loaded by itself.
+    async fn warm(&self, keys: &[Arc<str>]) {
+        let keys = || keys.iter().take(crate::compiled::Cache::CAPACITY);
+        for key in keys() {
+            let _ = self.loader.load(key).await;
+        }
+        for key in keys() {
+            let _ = self.current(key).await;
+        }
+    }
+
+    /// The program of a decision, prepared again when a document it uses changed.
+    async fn current(
+        &self,
+        key: &str,
+    ) -> Result<Arc<crate::compiled::Program>, Box<EvaluationError>> {
+        let content = self.loader.load(key).await?;
+        let prepare = self.program(key, content.clone(), &[]);
+        self.programs
+            .get(key, &content, &self.loader, prepare)
+            .await
     }
 
     pub fn compile_failures(&self) -> Vec<CompileFailure> {
@@ -245,11 +274,8 @@ impl DecisionEngine {
     {
         let key_str = key.as_ref();
         if self.version == crate::compiled::Version::V2 {
-            let content = self.loader.load(key_str).await?;
-            let prepare = self.program(key_str, content.clone(), &[]);
             return self
-                .programs
-                .get(key_str, &content, &self.loader, prepare)
+                .current(key_str)
                 .await?
                 .evaluate(context, options)
                 .await;
@@ -430,5 +456,54 @@ impl DecisionEngine {
     }
     pub fn loader(&self) -> DynamicLoader {
         self.loader.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compiled::Version;
+    use crate::loader::{CachedLoader, MemoryLoader};
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn compile_prepares_the_programs_requests_use() {
+        let memory = MemoryLoader::default();
+        for (key, kind, content) in [
+            ("root", "decisionNode", json!({"key": "leaf"})),
+            (
+                "leaf",
+                "expressionNode",
+                json!({"expressions": [{"id": "x", "key": "x", "value": "a + 1"}]}),
+            ),
+        ] {
+            let graph = json!({
+                "nodes": [{"id": "i", "name": "i", "type": "inputNode"}, {"id": "n", "name": "n", "type": kind, "content": content}],
+                "edges": [{"id": "e", "sourceId": "i", "targetId": "n"}]
+            });
+            memory.add(
+                key,
+                serde_json::from_value::<DecisionContent>(graph).unwrap(),
+            );
+        }
+        let memory: DynamicLoader = Arc::new(memory);
+        for loader in [memory.clone(), Arc::new(CachedLoader::from(memory))] {
+            let engine = DecisionEngine::default()
+                .with_version(Version::V2)
+                .with_loader(loader);
+            assert!(engine.compile().is_empty());
+            let ready = [engine.programs.peek("root"), engine.programs.peek("leaf")];
+            assert!(ready.iter().all(Option::is_some));
+            let result = engine
+                .evaluate("root", json!({"a": 1}).into())
+                .await
+                .unwrap()
+                .result;
+            assert_eq!(json!(result)["x"], json!(2));
+            let same = |a: &Option<Arc<_>>, b: Option<Arc<_>>| {
+                Arc::ptr_eq(a.as_ref().unwrap(), &b.unwrap())
+            };
+            assert!(same(&ready[0], engine.programs.peek("root")));
+        }
     }
 }

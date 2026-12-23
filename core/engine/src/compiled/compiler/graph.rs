@@ -424,9 +424,12 @@ impl Compiler {
                 let from: NodeId = ids[&e.source_id];
                 let gate = match &nodes[from.0].model.kind {
                     SwitchNode { content } => {
-                        let mut arms = content.statements.iter();
-                        let arm = arms.position(|s| Some(&s.id) == e.source_handle.as_ref());
-                        arm.map_or(Gate::Closed, Gate::Arm)
+                        let from = |s: &SwitchStatement| Some(&s.id) == e.source_handle.as_ref();
+                        let arms: Vec<_> = content.statements.iter().map(from).collect();
+                        match arms.contains(&true) {
+                            true => Gate::Arms(arms),
+                            false => Gate::Closed,
+                        }
                     }
                     _ => Gate::Open,
                 };
@@ -443,8 +446,8 @@ impl Compiler {
                     if s.mode == Mode::Route {
                         let mut mask = vec![false; s.cases.len()];
                         for e in &edges {
-                            if let Gate::Arm(i) = e.gate {
-                                mask[i] = true
+                            if let Gate::Arms(arms) = &e.gate {
+                                mask.iter_mut().zip(arms).for_each(|(m, arm)| *m |= arm)
                             }
                         }
                         edges.truncate(1);

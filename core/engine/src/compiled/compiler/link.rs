@@ -244,6 +244,7 @@ impl Compiler {
                         })
                 })
         });
+        let reference = reference.map(|dollar| (dollar, self.slots.field(scope.input, "$")));
         // Tests in the same input column share a stable binding for one
         // selection phase. Exclude mutable tables and the changing local $.
         let mut predicates = 0;

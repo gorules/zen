@@ -847,3 +847,24 @@ async fn dates_replay_across_called_decisions() {
         }
     }
 }
+
+/// A value which holds the history is written without it.
+#[tokio::test]
+async fn traces_do_not_repeat_the_history() {
+    let content = json!({"expressions": entries(&[("a", "$root")])});
+    let node = |i: usize, kind: &str, content: &Value| {
+        let id = format!("n{i}");
+        json!({"id": id, "name": id, "type": kind, "content": content})
+    };
+    let mut nodes = vec![node(0, "inputNode", &json!({}))];
+    nodes.extend((1..13).map(|i| node(i, "expressionNode", &content)));
+    let edge = |i: usize| json!({"id": format!("e{i}"), "sourceId": format!("n{i}"), "targetId": format!("n{}", i + 1)});
+    let edges: Vec<_> = (0..12).map(edge).collect();
+    let documents = Documents([("main", json!({"nodes": nodes, "edges": edges}))].into());
+    let rows = [json!({"x": 1})];
+    assert_eq!(documents.replays(&rows).await, 13);
+    let program = documents.prepare(documents.0["main"].clone()).await;
+    let mut session = program.session();
+    session.run(&rows[..], traced()).await;
+    assert!(session.trace(0).unwrap().as_str().len() < 5_000);
+}

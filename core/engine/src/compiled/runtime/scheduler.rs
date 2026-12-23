@@ -438,7 +438,10 @@ impl<'a> Frame<'a> {
                         if let Op::Switch(s) = &node.op {
                             for &r in live.iter().filter(|_| !s.fanout.is_empty()) {
                                 for id in choices[r].hits.iter().flat_map(|&i| &s.fanout[i]) {
-                                    routes[id.0].selected.push(r)
+                                    let selected = &mut routes[id.0].selected;
+                                    if selected.last() != Some(&r) {
+                                        selected.push(r)
+                                    }
                                 }
                             }
                         }

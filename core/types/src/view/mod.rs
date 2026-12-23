@@ -1,5 +1,6 @@
 //! Borrowed records and columns. Missing is distinct from a present null until
 //! the consuming language requests a materialized value.
+mod cycles;
 mod native;
 mod output;
 mod reader;
@@ -443,7 +444,7 @@ impl<'a> ValueRef<'a> {
         }
         Variable::from_object(map)
     }
-    fn capture(self, omit: Omit) -> Self {
+    pub fn capture(self, omit: Omit) -> Self {
         let nested = self.is_record() || self.list_len().is_some();
         if omit.is_some() && nested {
             self.build(omit).into()

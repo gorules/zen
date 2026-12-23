@@ -242,6 +242,7 @@ impl Program {
             }
             blocks.push(Block {
                 effects: compiler.effects - before,
+                writes: op.targets().iter().map(|t| t.slot).collect(),
                 owner,
                 op,
                 needs,
@@ -399,11 +400,9 @@ impl Compiler {
         }
     }
     fn member(&mut self, id: usize, list: &EntityList, op: &mut Op) -> Member {
-        let mut writes = vec![];
         for target in op.targets() {
             target.slot = self.rebase(list.item, list.entity, target.slot);
             self.slots.collection(target.slot, std::iter::empty());
-            writes.push(target.slot);
         }
         let reads: Vec<_> = (op.expressions())
             .flat_map(|e| e.reads(&self.code))
@@ -442,7 +441,6 @@ impl Compiler {
             list: id,
             parents,
             owners,
-            writes,
         }
     }
 }

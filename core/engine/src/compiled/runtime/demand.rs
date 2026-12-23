@@ -219,6 +219,22 @@ impl<'a> Frame<'a> {
                 executions.write(&mut self.traces[r], &[r], None)
             }
         }
+        self.withhold(b, &active)
+    }
+    /// Nothing is stored below a null or any other value without fields.
+    fn withhold(&mut self, b: &Block, rows: &[usize]) {
+        let without = Kinds::from_iter([Kinds::NULL, Kinds::FIELDLESS]);
+        for &slot in &b.writes {
+            for parent in self.data.layout().ancestors(slot) {
+                let parent = self.data.reader(parent);
+                if parent.kinds(rows).has(without) {
+                    let bare = |r: &usize| parent.observe(*r).kind().has(without);
+                    let bare: Vec<_> = rows.iter().copied().filter(bare).collect();
+                    drop(parent);
+                    self.write(slot, &bare, |_, _| Cell::Missing)
+                }
+            }
+        }
     }
     // Coalesce the next requested writer of each parent. Different
     // dependency orders must not reorder a parent's first failure.
@@ -348,9 +364,7 @@ impl<'a> Frame<'a> {
                     }
                 }
             }
-            for &item in &m.writes {
-                state.frame.write(item, &state.bare, |_, _| Cell::Missing)
-            }
+            state.frame.withhold(b, &selected);
         });
         self.report(&rows, cx);
         let escaped = self.data.items(id).escaped();
@@ -391,9 +405,6 @@ impl<'a> Frame<'a> {
         }
         frame.start_child(len, cx);
         frame.data.adopt(list.item, items);
-        let records = frame.data.record_scope(list.item);
-        let bare = |i: &usize| !records && !frame.data.observe(list.item, *i).is_record();
-        let bare = (0..len).filter(bare).collect();
         frame.data.share(list.item);
         let mut parents = Column::parents(&offsets, 0..n);
         let mut spans: Vec<_> = offsets.windows(2).map(|w| (w[0]..w[1], false)).collect();
@@ -411,7 +422,6 @@ impl<'a> Frame<'a> {
             id,
             parents: parents.into(),
             spans,
-            bare,
             bound: vec![],
             frame,
         });
@@ -454,7 +464,6 @@ pub(super) struct Members<'a> {
     id: usize,
     parents: std::rc::Rc<[usize]>,
     spans: Vec<(std::ops::Range<usize>, bool)>,
-    bare: Vec<usize>,
     bound: Vec<(Slot, Slot)>,
     pub(super) frame: Box<Frame<'a>>,
 }

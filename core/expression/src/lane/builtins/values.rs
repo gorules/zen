@@ -96,7 +96,7 @@ impl Math {
         n.round_dp_with_strategy(places.unwrap_or(0), RoundingStrategy::MidpointAwayFromZero)
     }
     pub fn trunc(n: Decimal, places: Option<u32>) -> Decimal {
-        n.trunc_with_scale(places.unwrap_or(0))
+        n.trunc_with_scale(places.unwrap_or(0).min(Decimal::MAX_SCALE))
     }
     pub fn rand(limit: Decimal, env: &Env) -> Result<i64, Fail> {
         let limit = limit.round().to_i64().filter(|n| *n >= 0);

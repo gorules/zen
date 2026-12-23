@@ -1,4 +1,5 @@
 use super::{Cell, Kinds};
+use crate::decision_graph::cleaner::ZEN_RESERVED_PROPERTIES;
 use crate::Variable;
 use rust_decimal::Decimal;
 use smallvec::SmallVec;
@@ -156,12 +157,14 @@ impl Json {
             }
         }
     }
-    /// An object with any names, which must not read as markers.
+    /// An object with any names, which must not read as markers. The history
+    /// is left out, as no result keeps it.
     pub fn record<'k, V>(
         &mut self,
         fields: impl Iterator<Item = (&'k str, V)> + Clone,
         mut write: impl FnMut(&mut Self, V),
     ) {
+        let fields = fields.filter(|(k, _)| !ZEN_RESERVED_PROPERTIES.contains(k));
         let literal = fields.clone().any(|(k, _)| k.starts_with('$'));
         if literal {
             self.0.push_str("{\"$literal\":")
@@ -216,6 +219,9 @@ impl<'j> Delta<'j> {
         }
     }
     pub fn field(&mut self, key: &str, from: &Cell, to: &Cell) {
+        if ZEN_RESERVED_PROPERTIES.contains(&key) {
+            return;
+        }
         let depth = self.path.len();
         self.path.push('/');
         if key.contains(['~', '/']) {

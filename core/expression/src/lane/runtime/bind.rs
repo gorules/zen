@@ -315,6 +315,7 @@ impl<'p, 'a> Bound<'p, 'a> {
             Backing::Linked(data, map, _) => {
                 let path = &data.layout()[map[s]];
                 path.parent == map[self.root] && !matches!(path.step, Step::Scope)
+                    || matches!(&self.program.slots()[s].step, Step::Field(k) if k == "$")
             }
             _ => true,
         }
@@ -325,7 +326,8 @@ impl<'p, 'a> Bound<'p, 'a> {
         }
         if mode == Lookup::Identifier && self.in_input(s) {
             let root = self.observe_root(row);
-            if !root.is_record() && !root.is_null() {
+            let given = || !matches!(self.observe(s, row), Cell::Missing);
+            if !root.is_record() && !root.is_null() && !given() {
                 return Err(Kernel::unsupported("FetchEnv"));
             }
         }

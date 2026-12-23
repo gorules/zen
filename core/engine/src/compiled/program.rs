@@ -232,7 +232,8 @@ pub(super) enum Mode {
 pub(super) struct Switch {
     pub mode: Mode,
     pub predicates: usize,
-    pub reference: Option<Slot>,
+    /// The local `$`, and the one of the input which counts until it is set.
+    pub reference: Option<(Slot, Slot)>,
     pub inputs: Vec<Input>,
     pub outputs: Vec<Field>,
     pub clash: bool,
@@ -284,8 +285,7 @@ pub(super) enum Gate {
     Open,
     /// The edge leaves an arm which does not exist.
     Closed,
-    Arm(usize),
-    /// Arms of a first-hit switch which share a successor.
+    /// The arms which lead here, as several may have the same id.
     Arms(Vec<bool>),
 }
 impl Gate {
@@ -293,8 +293,7 @@ impl Gate {
         match self {
             Self::Open => true,
             Self::Closed => false,
-            Self::Arm(arm) => hits.contains(arm),
-            Self::Arms(arms) => hits.first().is_some_and(|&i| arms[i]),
+            Self::Arms(arms) => hits.iter().any(|&i| arms[i]),
         }
     }
 }
@@ -442,7 +441,6 @@ pub(super) struct Member {
     pub list: usize,
     pub parents: Vec<Slot>,
     pub owners: Vec<(Slot, Slot, Slot)>,
-    pub writes: Vec<Slot>,
 }
 pub(super) struct Block {
     pub effects: usize,
@@ -450,6 +448,7 @@ pub(super) struct Block {
     pub needs: Vec<Read>,
     pub operands: Vec<(Name, Slot)>,
     pub member: Option<Member>,
+    pub writes: Vec<Slot>,
     pub op: Op,
 }
 pub(super) struct Read {

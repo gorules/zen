@@ -1,3 +1,4 @@
+use super::cycles::Cycles;
 use super::reader::{Reader, Source};
 use super::{Column, Entries, Kinds, Lent, Omit, Selection, Slot, Slots, Step, ValueRef, View};
 use crate::symbol::Text;
@@ -598,18 +599,54 @@ impl<'a> Storage<'a> {
         ) else {
             return;
         };
-        let update = |r: usize| {
-            if let Some(Variable::Object(object)) = cells[r].get() {
+        let mut links = vec![];
+        let mut update = |r: usize| {
+            if let Some(record @ Variable::Object(object)) = cells[r].get() {
                 match self.read(field, r, None) {
-                    ValueRef::Missing => object.borrow_mut().remove_str(key),
-                    v => object.borrow_mut().insert_str(key, v.materialize()),
-                };
+                    ValueRef::Missing => {
+                        object.borrow_mut().remove_str(key);
+                    }
+                    v if v.kind().has(Kinds::NESTED) => {
+                        let v = v.materialize();
+                        let old = object.borrow_mut().insert_str(key, v.clone());
+                        links.push((r, record.clone(), v, old))
+                    }
+                    v => {
+                        object.borrow_mut().insert_str(key, v.materialize());
+                    }
+                }
             }
         };
         match rows {
-            Some(rows) => rows.iter().copied().for_each(update),
-            None => (0..self.rows).for_each(update),
+            Some(rows) => rows.iter().copied().for_each(&mut update),
+            None => (0..self.rows).for_each(&mut update),
         }
+        let mut cycles = Cycles::default();
+        links.retain(|(_, record, v, _)| cycles.close(record, v));
+        if links.is_empty() {
+            return;
+        }
+        let set = |record: &Variable, v: Option<Variable>| {
+            let object = record.as_object().expect("record");
+            match v {
+                Some(v) => object.borrow_mut().insert_str(key, v),
+                None => object.borrow_mut().remove_str(key),
+            };
+        };
+        for (_, record, _, old) in &mut links {
+            set(record, old.take())
+        }
+        for (_, _, v, _) in &mut links {
+            *v = cycles.copy(v)
+        }
+        let (mut plain, mut rows) = (Output::new(), vec![]);
+        let values = plain.values();
+        for (r, record, v, _) in links {
+            set(&record, Some(v.clone()));
+            values.push(v.into());
+            rows.push(r)
+        }
+        self.publish_selected(field, &rows, &plain)
     }
     fn invalidate(&mut self, slot: Slot, rows: Option<&[usize]>) {
         if !self.retaining {

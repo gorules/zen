@@ -15,13 +15,18 @@ pub(super) trait History {
         whole: &Counter<usize>,
     ) -> Option<Variable>;
 }
+pub(super) struct Known {
+    path: Box<[Step]>,
+    parent: usize,
+    value: Variable,
+}
 
 pub(super) struct Rows<'s, 'a> {
     pub view: &'s dyn History,
     pub data: &'s Storage<'a>,
     pub rows: &'s [usize],
-    // Whole-value consumers in an item domain share one parent record.
-    pub last: RefCell<Option<(usize, Variable)>>,
+    /// The items of one parent share what they read from its history.
+    pub last: RefCell<Vec<Known>>,
 }
 impl History for Rows<'_, '_> {
     fn read(
@@ -33,14 +38,29 @@ impl History for Rows<'_, '_> {
         whole: &Counter<usize>,
     ) -> Option<Variable> {
         let parent = self.rows[row];
-        if !path.is_empty() || !matches!(request, Projection::Value) {
-            return self.view.read(self.data, parent, path, request, whole);
+        let field;
+        let path = match request {
+            Projection::Value => path,
+            Projection::Field(k) if path.is_empty() => {
+                field = [Step::Field(k.into())];
+                &field
+            }
+            _ => return self.view.read(self.data, parent, path, request, whole),
+        };
+        let mut last = self.last.borrow_mut();
+        if let Some(i) = last.iter().position(|k| *k.path == *path) {
+            if last[i].parent == parent {
+                return Some(last[i].value.clone());
+            }
+            last.swap_remove(i);
         }
-        if let Some((_, v)) = self.last.borrow().as_ref().filter(|(r, _)| *r == parent) {
-            return Some(v.clone());
-        }
-        let value = self.view.read(self.data, parent, path, request, whole)?;
-        self.last.replace(Some((parent, value.clone())));
+        let read = Projection::Value;
+        let value = self.view.read(self.data, parent, path, read, whole)?;
+        last.push(Known {
+            path: path.into(),
+            parent,
+            value: value.clone(),
+        });
         Some(value)
     }
 }

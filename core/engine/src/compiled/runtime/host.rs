@@ -1,4 +1,5 @@
 use super::*;
+use crate::decision_graph::cleaner::ZEN_RESERVED_PROPERTIES;
 use crate::decision_graph::graph::handle_node;
 use crate::nodes::{
     custom::CustomNodeHandler,
@@ -128,7 +129,11 @@ impl<'a> Frame<'a> {
             };
             match response {
                 Ok(v) => {
-                    dst.push(v.output.into());
+                    let mut output = Cell::from(v.output);
+                    if detach {
+                        output = output.capture(Some(ZEN_RESERVED_PROPERTIES))
+                    }
+                    dst.push(output);
                     let details = v.trace_data.filter(|_| cx.options.trace);
                     self.notes.extend(r, details.map(Note::Details))
                 }

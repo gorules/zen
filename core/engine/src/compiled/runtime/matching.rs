@@ -120,6 +120,9 @@ impl<'a> Frame<'a> {
         picks: &mut Vec<Pick>,
         cx: &mut Context,
     ) {
+        if let Some((dollar, given)) = s.reference {
+            self.write(dollar, rows, |data, r| data.at(given, r))
+        }
         let mut lists = Collections::default();
         let hits = self.dispatch(s, rows, picks, site, cx, &mut lists);
         if let Some(journal) = cx.journal.as_deref_mut() {
@@ -255,7 +258,7 @@ impl<'a> Frame<'a> {
                         self.scatter(input.slot, &pending, out);
                         test_rows.retain(|&r| ready[j][r]);
                     }
-                    if let Some(dollar) = s.reference {
+                    if let Some((dollar, _)) = s.reference {
                         self.write(dollar, &test_rows, |data, r| data.at(input.slot, r));
                     }
                 }

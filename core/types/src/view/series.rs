@@ -143,7 +143,7 @@ impl<'a> Column<'a> {
     pub(super) fn fields(self) -> Option<Fields<'a>> {
         match self {
             Self::Struct(c) => {
-                let whole = c.fields.iter().all(|(_, v)| v.len() >= c.len);
+                let whole = c.fields.iter().all(|(_, v)| v.len() == c.len);
                 let fields = c.fields.iter().map(|(k, v)| (Text::borrowed(k), *v));
                 whole.then(|| fields.collect())
             }

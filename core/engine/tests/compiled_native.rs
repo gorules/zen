@@ -4,7 +4,7 @@ use zen_engine::{
     compiled::{Buffer, Column, Columns, Native, Program, TimeUnit, ValueRef, View},
     loader::MemoryLoader,
     model::DecisionContent,
-    DecisionEngine, EvaluationOptions,
+    DecisionEngine, EvaluationOptions, Variable,
 };
 
 struct Case;
@@ -254,5 +254,32 @@ fn moments_past_the_calendar_are_null() {
         let input = Columns::new(3).with("at", Column::Native(&moments));
         let at = |row| View::from(&input).at(row).field("at");
         assert!(at(0).is_null() && at(1).is_null() && at(2).text().is_some());
+    }
+}
+
+#[test]
+fn rows_past_the_parent_are_missing() {
+    let columns = Columns::new(1).with("a", Column::I64(&[7, 99]));
+    let program = zen_expression::lane::Program::standard("a ?? 0").unwrap();
+    for (row, expected) in [(0, 7), (1, 0)] {
+        let rows = [row];
+        let result = program.evaluate(View::from(&columns).select(&rows));
+        assert_eq!(json!(result.unwrap()), json!(expected));
+    }
+}
+
+#[test]
+fn wrapped_scalars_read_like_plain_ones() {
+    let plain = [json!(false), json!(true), json!(0), json!(null)].map(Variable::from);
+    let wrapped = plain.clone().map(ValueRef::Owned);
+    let plain = Columns::new(4).with("a", Column::Any(&plain));
+    let wrapped = Columns::new(4).with("a", Column::Refs(&wrapped));
+    for source in ["bool(a)", "string(a)", "a ?? 5", "a == false", "a == 0"] {
+        let program = zen_expression::lane::Program::standard(source).unwrap();
+        for row in 0..4 {
+            let rows = [row];
+            let read = |c| json!(program.evaluate(View::from(c).select(&rows)).unwrap());
+            assert_eq!(read(&wrapped), read(&plain), "{source} {row}");
+        }
     }
 }

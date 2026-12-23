@@ -413,7 +413,7 @@ impl<'a> Column<'a> {
     /// Resolve a linked child column before falling back to row lookup.
     pub fn field(self, key: &str) -> Option<Self> {
         match self {
-            Self::Struct(c) => c.get(key).filter(|v| v.len() >= c.len()),
+            Self::Struct(c) => c.get(key).filter(|v| v.len() == c.len()),
             Self::Computed(data, slot) => {
                 let child = data.layout().get(slot, Step::Field(key.into()))?;
                 Some(data.view(child).column())
@@ -535,7 +535,10 @@ impl<'a> Column<'a> {
             Self::Text(v) => ValueRef::Text(v[i]),
             Self::Any(v) => v[i].clone().into(),
             Self::Json(v) => (&v[i]).into(),
-            Self::Refs(v) => v[i].clone(),
+            Self::Refs(v) => match &v[i] {
+                ValueRef::Owned(v) => v.clone().into(),
+                v => v.clone(),
+            },
             Self::Overlay(o) => o.at(i),
             Self::Struct(c) => ValueRef::Record(c, i),
             Self::Groups(o, child) if o[i] <= o[i + 1] && o[i + 1] <= child.len() => {

@@ -817,8 +817,8 @@ impl<'a> Storage<'a> {
         self.reader(s).scoped()
     }
     pub(super) fn scoped(&self, s: Slot) -> bool {
-        let calculated = matches!(self.bindings[s.index()], Binding::Calculated(_));
-        self.patched[s.index()] && !calculated || self.resolve(s, true).is_some_and(|v| v.scoped())
+        let below = self.resolve(s, true);
+        below.is_some_and(|v| v.scoped() || self.patched[s.index()] && v.vacant())
     }
     pub fn input(&self, s: Slot) -> Option<Column<'a>> {
         let view = self.input_view(s)?;
@@ -1644,13 +1644,15 @@ impl<'a> Storage<'a> {
             if let Some(v) = cells[row].get() {
                 return v.clone().into();
             }
-            let v: Variable = match self.owned(s, row, None) {
+            let mut v: Variable = match self.owned(s, row, None) {
                 ValueRef::Missing => return ValueRef::Missing,
-                v if self.shared == Some(s) && !self.patched[s.index()] => {
-                    v.materialize().depth_clone(1)
-                }
                 v => v.into(),
             };
+            if let Variable::Object(record) = &mut v
+                && self.shared == Some(s)
+            {
+                Rc::make_mut(record);
+            }
             return cells[row].get_or_init(|| v).clone().into();
         }
         self.owned(s, row, omit)

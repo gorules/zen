@@ -102,6 +102,9 @@ impl<'s, 'a> Reader<'s, 'a> {
         };
         known.unwrap_or_else(|| rows.iter().map(|&r| self.observe(r).kind()).collect())
     }
+    pub(super) fn vacant(&self) -> bool {
+        matches!(self.source, Source::Missing)
+    }
     /// A record on every row, whatever its fields hold.
     pub fn scoped(&self) -> bool {
         self.steps.is_empty()

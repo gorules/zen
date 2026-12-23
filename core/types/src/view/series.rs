@@ -68,10 +68,16 @@ impl<'s> Series<'s> {
         let rows = 0..self.column().len();
         rows.map(|row| self.at(row).kind()).collect()
     }
+    /// The columns of the fields, if they read alike on the rows without a
+    /// record.
+    fn direct(&self) -> Option<Fields<'s>> {
+        let whole = |column: &Column| !self.merged || !column.partial();
+        self.borrowed.filter(whole)?.fields()
+    }
     /// Every field any row has. Cells are only collected where rows hold
     /// records of their own.
     pub fn fields(&self) -> Vec<(Text<'s>, Self)> {
-        let mut fields: Vec<_> = match self.borrowed.and_then(Column::fields) {
+        let mut fields: Vec<_> = match self.direct() {
             Some(fields) => (fields.into_iter())
                 .map(|(key, column)| (key, self.part(Some(column), vec![])))
                 .collect(),
@@ -108,7 +114,7 @@ impl<'s> Series<'s> {
             Column::Computed(..) => column.field(key),
             _ => None,
         });
-        let mut field = match self.borrowed.and_then(Column::fields) {
+        let mut field = match self.direct() {
             Some(fields) => {
                 let (_, column) = fields.into_iter().find(|(k, _)| k.as_str() == key)?;
                 self.part(Some(column), vec![])
@@ -160,8 +166,19 @@ impl<'a> Column<'a> {
             _ => None,
         }
     }
+    /// Do its fields hold values on rows where it is null or missing?
+    fn partial(self) -> bool {
+        match self {
+            Self::Nullable(v, set) | Self::Present(v, set) => set.contains(&false) || v.partial(),
+            Self::Computed(data, slot) => {
+                (data.patches(slot)).is_some_and(|(base, own)| own.is_empty() && base.partial())
+            }
+            _ => false,
+        }
+    }
     fn patched(self, own: Fields<'a>) -> Option<Fields<'a>> {
-        let mut fields = self.fields()?;
+        let whole = own.is_empty() || !self.partial();
+        let mut fields = whole.then(|| self.fields())??;
         for (key, column) in own {
             match fields.iter_mut().find(|(k, _)| *k == key) {
                 Some((_, prior)) => *prior = column,

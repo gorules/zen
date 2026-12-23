@@ -375,3 +375,20 @@ async fn a_number_has_no_more_digits_than_it_can_hold() {
     let rows = rows.map(|a| json!({"a": a.parse::<f64>().unwrap()}));
     case.answers(&rows, &expected).await;
 }
+
+#[tokio::test]
+async fn a_policy_leaves_the_values_of_its_caller_alone() {
+    let blocks = [("company.v", "company.rev"), ("company.whole", "[company]")];
+    let case = Case::new(Case::companies(&blocks));
+    let program = case.engine.prepare("main", &[]).await.unwrap();
+    let row = json!({"customer": {"companies": [{"rev": 1, "v": 1}, {"rev": 2}]}});
+    let rows = [Variable::from(&row)];
+    for _ in 0..2 {
+        let mut session = program.session();
+        session.run(&rows[..], Default::default()).await;
+        let result = session.result(0).unwrap();
+        let first = &json!(result)["customer"]["companies"][0];
+        assert_eq!(first["whole"][0]["rev"], 1);
+        assert_eq!(json!(rows[0]), row)
+    }
+}

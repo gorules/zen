@@ -622,3 +622,91 @@ fn pairs_hold_every_difference_in_key_order() {
         }
     }
 }
+
+#[test]
+fn only_missing_values_become_records_when_a_field_is_written() {
+    let mut slots = Slots::new();
+    let a = slots.intern("a");
+    let x = slots.field(a, "x");
+    let input = [
+        json!({"a": null}),
+        json!({"a": [1]}),
+        json!({"a": {}}),
+        json!({}),
+    ];
+    let mut data = Storage::new(&slots, 4);
+    data.bind(Slot::ROOT, Column::Json(&input));
+    data.write(x, &[0, 1, 2, 3], |_, r| match r {
+        0 | 1 => ValueRef::Missing,
+        _ => ValueRef::Bool(true),
+    });
+    assert!(data.observe(a, 0).is_null() && data.observe(a, 1).list_len() == Some(1));
+    assert!(!data.record_scope(a) && !data.reader(a).records(&[0, 1, 2, 3]));
+    assert!(data.reader(a).records(&[2, 3]));
+    let next = slots.scope();
+    let y = slots.field(next, "y");
+    let mut data = Storage::new(&slots, 1);
+    data.write(y, &[0], |_, _| ValueRef::Bool(true));
+    assert!(data.record_scope(next));
+}
+
+#[test]
+fn merged_columns_hold_no_values_where_the_record_is_absent() {
+    let mut slots = Slots::new();
+    let record = slots.scope();
+    let x = slots.field(record, "x");
+    let fields = Columns::new(3).with("a", Column::I64(&[1, 2, 3]));
+    let fields = Column::Struct(&fields);
+    let set = [true, false, true];
+    for column in [
+        Column::Nullable(&fields, &set),
+        Column::Present(&fields, &set),
+    ] {
+        let mut data = Storage::new(&slots, 3);
+        data.bind(record, column);
+        data.write(x, &[0, 1, 2], |_, r| match r {
+            1 => ValueRef::Missing,
+            _ => ValueRef::Bool(true),
+        });
+        for column in [column, data.view(record).column()] {
+            let series = Series::new(column, None, true);
+            assert_eq!(series.value(1).to_value(), json!({}));
+            let all = series
+                .fields()
+                .into_iter()
+                .find(|(key, _)| key.as_str() == "a");
+            for field in [series.field("a").unwrap(), all.unwrap().1] {
+                assert_eq!(field.at(0).number(), Some(1.into()));
+                assert!(matches!(field.at(1), ValueRef::Missing));
+            }
+        }
+        assert!(matches!(
+            Series::new(fields, None, true)
+                .field("a")
+                .unwrap()
+                .borrowed(),
+            Some(Column::I64(_))
+        ));
+    }
+}
+
+#[test]
+fn a_shared_record_is_never_the_object_of_its_source() {
+    let mut slots = Slots::new();
+    let item = slots.scope();
+    let (x, y) = (slots.field(item, "x"), slots.field(item, "y"));
+    let input = [json!({"n": 1}), json!({"n": 2})].map(Variable::from);
+    for rows in [&[0, 1][..], &[1]] {
+        let mut data = Storage::new(&slots, 2);
+        data.bind(item, Column::Any(&input));
+        data.share(item);
+        data.write(x, rows, |_, r| match r {
+            0 => ValueRef::Missing,
+            _ => ValueRef::Bool(true),
+        });
+        let shared = data.at(item, 0);
+        data.write(y, &[0, 1], |_, _| ValueRef::Bool(true));
+        assert_eq!(shared.materialize().to_value(), json!({"n": 1, "y": true}));
+        assert_eq!(input[0].to_value(), json!({"n": 1}));
+    }
+}

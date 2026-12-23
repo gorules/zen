@@ -179,16 +179,6 @@ impl Json {
         }
         self.0.push_str(if literal { "}}" } else { "}" })
     }
-    pub fn literal(&mut self, v: &Cell) {
-        let marked = v.is_record() && v.entries().iter().any(|(k, _)| k.starts_with('$'));
-        if marked {
-            self.0.push_str("{\"$literal\":")
-        }
-        self.value(v);
-        if marked {
-            self.0.push('}')
-        }
-    }
     pub fn change(&mut self, from: &Cell, to: &Cell) -> bool {
         if !from.is_record() || !to.is_record() {
             let changed = !from.equals(to);

@@ -59,9 +59,6 @@ fn independently_linked_slots() {
     assert_eq!(a[price], b[field(&quote, "price")]);
     assert_ne!(a[price], d[price]);
     assert_eq!(dst, b[field(&quote, "total")]);
-    assert!(dynamic
-        .reads()
-        .any(|dep| dep.conditional && matches!(dep.access, Access::Dynamic { base: Some(_) })));
     let final_slot = layout.intern("result");
     let mut data = Storage::new(&layout, 2);
     data.bind(a[price], Column::I64(&[3, 5]));
@@ -111,7 +108,7 @@ fn link_to_unary_and_track_guarded_writes() {
 
     let src = "r = map([1,2] as x, map([10,20] as z, (y = x * z; y))); r";
     let p = Program::standard(src).unwrap();
-    assert!(p.writes().any(|d| d.conditional && d.scope != Slot::ROOT));
+    assert!(p.writes());
     check(src, json!({}));
 }
 
@@ -147,8 +144,6 @@ fn rebind_without_specialized_programs() {
 #[test]
 fn assignments_aliases_and_paths() {
     for source in [
-        "a = obj; a.x = 2; [obj.x, a.x, obj]",
-        "a = obj; b = a; a.x = 4; [b.x, a, obj.x]",
         "a = 1; a.b = 2",
         "a.b = 1; a.b.c = 2; a",
         "obj.x = 7; obj.y = obj.x + 1; [obj, $root.obj.x]",
@@ -167,11 +162,25 @@ fn assignments_aliases_and_paths() {
             json!({"x":55,"obj":{"x":1,"z":5},"i":1,"key":"x","customer":[{"x":3,"lines":[1,2]},{"x":8,"lines":[3]}]}),
         );
     }
-    let p = Program::standard("a = x; a = a + 1; a").unwrap();
-    let writes: Vec<_> = p.writes().collect();
-    assert_eq!(writes.len(), 2);
-    assert_eq!(writes[0].access, writes[1].access);
-    assert!(writes[1].version > writes[0].version);
+    for (source, expected) in [
+        (
+            "a = obj; a.x = 2; [obj.x, a.x, obj]",
+            json!([1, 2, {"x": 1}]),
+        ),
+        (
+            "a = obj; b = a; a.x = 4; [b.x, a, obj.x]",
+            json!([1, {"x": 4}, 1]),
+        ),
+        ("copy = $root; copy.x = 2; x", json!(55)),
+        ("list.x = list[0]; list[0]", json!(null)),
+    ] {
+        let row = json!({"x": 55, "obj": {"x": 1}, "list": [42]});
+        let value = Program::standard(source).unwrap().evaluate(&row).unwrap();
+        assert_eq!(json!(value), expected, "{source}");
+        assert_eq!(row, json!({"x": 55, "obj": {"x": 1}, "list": [42]}));
+    }
+    assert!(Program::standard("a = x; a = a + 1; a").unwrap().writes());
+    assert!(!Program::standard("x + 1").unwrap().writes());
 }
 
 #[test]
@@ -850,5 +859,23 @@ fn closures_and_constant_tests_agree_over_columns_and_rows() {
         for rows in [&rows[..], &rows[..1], &rows[1..2], &rows[..0]] {
             verify_rows(source, rows.into());
         }
+    }
+}
+
+#[test]
+fn steps_name_the_whole_interval() {
+    let row = json!({"score": 15});
+    for test in [
+        "score in [10..20]",
+        "score not in (10..20)",
+        "score in [ 1 .. len('ab') ]",
+    ] {
+        let source = format!("{test} ? 1 : 0");
+        let program = Program::standard_with_steps(&source).unwrap();
+        let (mut runner, mut out) = (Runner::new(), Output::new());
+        runner.run_with_steps(&program.bind(&row), &mut out);
+        let steps = runner.take_steps(0);
+        let names: Vec<_> = steps.iter().map(|s| s.expression.to_string()).collect();
+        assert!(names.iter().any(|name| name == test), "{names:?}");
     }
 }

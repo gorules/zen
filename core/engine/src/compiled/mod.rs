@@ -24,6 +24,7 @@ pub enum Version {
 }
 
 use crate::loader::DynamicLoader;
+use crate::model::{Expression, ExpressionNodeContent};
 use crate::nodes::function::v2::function::Bytecode;
 use crate::{EvaluationError, EvaluationOptions, Variable};
 use program::*;
@@ -32,6 +33,16 @@ use zen_expression::{
     lane::{self, Mapping, Output, Slot, Slots, Step, Storage},
     IsolateError,
 };
+/// The expressions which have both a key and a value.
+trait Used {
+    fn used(&self) -> impl Iterator<Item = &Expression>;
+}
+impl Used for ExpressionNodeContent {
+    fn used(&self) -> impl Iterator<Item = &Expression> {
+        let filled = |e: &&Expression| !e.key.is_empty() && !e.value.is_empty();
+        self.expressions.iter().filter(filled)
+    }
+}
 type Name = Arc<str>;
 type Failure = Box<EvaluationError>;
 type Cell<'a> = ValueRef<'a>;

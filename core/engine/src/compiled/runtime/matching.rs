@@ -184,7 +184,6 @@ impl<'a> Frame<'a> {
         let mut subsets: Vec<Vec<usize>> = Vec::new();
         let extras = groups.is_none() && cx.options.trace && matches!(site, Site::Policy(_));
         let mut test_rows = Vec::new();
-        let mut skip = 0;
         let mut matched = vec![false; n];
         let mut cache = vec![vec![None::<bool>; n]; s.predicates];
         let indexed = groups.is_some();
@@ -193,9 +192,6 @@ impl<'a> Frame<'a> {
                 Some(groups) => (groups[i].rows.as_slice(), groups[i].open.as_slice()),
                 None => (rows, rows),
             };
-            if i < skip {
-                continue;
-            }
             let mut any = false;
             for &r in rows {
                 matched[r] = self.live(r) && !s.satisfied(&picks[r]);
@@ -325,7 +321,6 @@ impl<'a> Frame<'a> {
                 // A bad output invalidates the entire candidate, so defer its
                 // publication until every used cell has succeeded.
                 if !rows.iter().any(|&r| matched[r]) {
-                    skip = i + 1 + case.duplicates;
                     continue;
                 }
                 subsets.clear();

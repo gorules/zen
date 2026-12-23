@@ -42,18 +42,10 @@ impl Route {
         }
     }
     fn covers(&self, edge: &Edge) -> bool {
-        self.all && edge.branch.is_none() && edge.branches.is_empty()
+        self.all && edge.gate == Gate::Open
     }
     pub(super) fn passes(&self, edge: &Edge, r: usize) -> bool {
-        self.active(r)
-            && if edge.branches.is_empty() {
-                edge.branch.is_none_or(|i| self.picks[r].hits.contains(&i))
-            } else {
-                self.picks[r]
-                    .hits
-                    .first()
-                    .is_some_and(|&i| edge.branches[i])
-            }
+        self.active(r) && (edge.gate == Gate::Open || edge.gate.admits(&self.picks[r].hits))
     }
 }
 /// The order in which V1 runs the nodes of a row. Dropping a branch starts
@@ -98,18 +90,23 @@ impl Outcomes {
     }
 }
 impl Walk {
+    fn entry(nodes: &[Node]) -> usize {
+        let input = nodes.iter().position(|n| matches!(n.op, Op::Input(_)));
+        input.expect("a graph has one input")
+    }
     /// Which nodes must wait for the walk of a row to reach them: those that
     /// lead to no output, hang off no input, or can come after an output,
     /// or read what others published before them.
     pub(in crate::compiled) fn plan(links: Vec<Link>, nodes: &[Node]) -> Option<Self> {
-        if links.iter().all(|l| l.branch.is_none()) {
+        if links.iter().all(|l| l.gate == Gate::Open) {
             return None;
         }
         let output = |i: usize| matches!(nodes[i].op, Op::Output(_));
         let into = |i: usize| links.iter().filter(move |l| l.to == i);
         let mut loose = vec![false; nodes.len()];
-        for i in 1..nodes.len() {
-            loose[i] = into(i).next().is_none() || into(i).any(|l| loose[l.from])
+        for i in 0..nodes.len() {
+            loose[i] = i != Self::entry(nodes)
+                && (into(i).next().is_none() || into(i).any(|l| loose[l.from]))
         }
         let mut upward: Vec<_> = links.iter().map(|l| (l.from, l.to)).collect();
         upward.sort_unstable();
@@ -163,13 +160,13 @@ impl Walk {
     }
     /// The arms of a switch behind which each node lies, if it can
     /// only be reached through that switch.
-    fn arms(switch: usize, inward: &[&Link], len: usize) -> Vec<Option<BTreeSet<usize>>> {
-        let mut arms: Vec<Option<BTreeSet<usize>>> = vec![None; len];
+    fn arms<'l>(switch: usize, inward: &[&'l Link], len: usize) -> Vec<Option<BTreeSet<&'l Gate>>> {
+        let mut arms: Vec<Option<BTreeSet<_>>> = vec![None; len];
         for into in inward.chunk_by(|a, b| a.to == b.to) {
             let mut all = Some(BTreeSet::new());
             for link in into {
                 let behind = match link.from == switch {
-                    true => Some(link.branch.into_iter().collect()),
+                    true => Some([&link.gate].into()),
                     false => arms[link.from].clone(),
                 };
                 all = all.zip(behind).map(|(a, b)| &a | &b)
@@ -214,11 +211,13 @@ impl Walk {
         let mut live = vec![true; self.links.len()];
         let mut places = vec![None; nodes.len()];
         let mut next = 0..;
+        let entry = Self::entry(nodes);
         let seen = 'walk: loop {
             let mut seen = vec![false; nodes.len()];
             let mut stack = vec![];
-            if self.select(&live, |l| l.from == 0).next().is_some() {
-                stack.push(0)
+            let linked = |l: &Link| l.from == entry || l.to == entry;
+            if self.select(&live, linked).next().is_some() {
+                stack.push(entry)
             }
             while let Some(i) = stack.pop() {
                 if seen[i] {
@@ -235,10 +234,7 @@ impl Walk {
                 seen[i] = true;
                 if nodes[i].routes() && routes[i].active(row) {
                     let hits = &routes[i].picks[row].hits;
-                    let missed = |&l: &usize| {
-                        let branch = self.links[l].branch;
-                        branch.is_none_or(|b| !hits.contains(&b))
-                    };
+                    let missed = |&l: &usize| !self.links[l].gate.admits(hits);
                     let next = self.select(&live, |l| l.from == i);
                     let missed: Vec<_> = next.filter(missed).collect();
                     if !missed.is_empty() {
@@ -321,12 +317,13 @@ impl<'a> Frame<'a> {
                     straight.as_ref()
                 } else {
                     selected.clear();
-                    let candidates =
-                        if !serial && matches!(node.edges.as_slice(),[e] if e.branch.is_some()) {
-                            routes[index].selected.as_slice()
-                        } else {
-                            rows
-                        };
+                    let candidates = if !serial
+                        && matches!(node.edges.as_slice(), [e] if e.gate != Gate::Open)
+                    {
+                        routes[index].selected.as_slice()
+                    } else {
+                        rows
+                    };
                     selected.extend(candidates.iter().copied().filter(|&r| {
                         !stopped[r]
                             && !routes[index].active(r)
@@ -497,8 +494,7 @@ impl<'a> Frame<'a> {
         };
         let shared = join.base.filter(|_| whole);
         if let Some(base) = shared {
-            self.data.forward(node.input, base);
-            self.changed(node.input)
+            self.data.forward(node.input, base)
         }
         let live = |r: usize| (0..node.edges.len()).filter(move |&e| passes(e, r));
         let merged = |r: usize| live(r).nth(1).is_some();
@@ -569,7 +565,6 @@ impl<'a> Frame<'a> {
                         && (*edge == 0 || !self.data.absent(*source, &normal))
                     {
                         self.data.forward(f.target, *source);
-                        self.changed(f.target);
                         continue;
                     }
                 }
@@ -594,8 +589,7 @@ impl<'a> Frame<'a> {
                 && self.data.forwards(node.input, slot, live)
                 && (record(&self.data) || self.data.list(slot).is_some())
             {
-                self.data.forward(node.input, slot);
-                self.changed(node.input)
+                self.data.forward(node.input, slot)
             } else if let Some(v) = self.data.input_view(slot).filter(|v| {
                 matches!(v.column(), Column::Struct(_) | Column::List(..))
                     && matches!(v.selection(), lane::Selection::All)
@@ -611,6 +605,8 @@ impl<'a> Frame<'a> {
                     }
                 })
             }
+        } else if node.edges.is_empty() && !matches!(node.op, Op::Input(_)) {
+            self.write(node.input, live, |_, _| Cell::EmptyRecord)
         }
     }
     fn argument(&mut self, node: &Node, live: &[usize], cx: &mut Context) {
@@ -658,8 +654,7 @@ impl<'a> Frame<'a> {
     fn forward(&mut self, node: &Node, rows: &[usize], cx: &mut Context) -> bool {
         match &node.publish {
             Publish::Wrap(target) if !cx.mutable && rows.len() == self.data.len() => {
-                self.data.forward(*target, node.value);
-                self.changed(*target)
+                self.data.forward(*target, node.value)
             }
             Publish::Fields(patches) if !cx.mutable => {
                 let input = node.each.map_or(node.input, |e| e.item);
@@ -669,9 +664,7 @@ impl<'a> Frame<'a> {
                     return false;
                 }
                 self.data.forward(node.output, input);
-                self.changed(node.output);
                 for p in patches {
-                    self.changed(p.target);
                     self.data.merge_field(p.target, p.prior, p.value, rows)
                 }
             }
@@ -683,8 +676,7 @@ impl<'a> Frame<'a> {
                     && self.data.forwards(node.output, node.value, rows)
                     && self.data.flat(node.value, rows, Some(node.input)).len() == rows.len() =>
             {
-                self.data.forward(node.output, node.value);
-                self.changed(node.output)
+                self.data.forward(node.output, node.value)
             }
             _ => return false,
         }
@@ -754,8 +746,7 @@ impl<'a> Frame<'a> {
                     })
                 } else if whole && g.value != g.result {
                     if !cx.mutable && self.data.forwards(g.value, g.result, rows) {
-                        self.data.forward(g.value, g.result);
-                        self.changed(g.value)
+                        self.data.forward(g.value, g.result)
                     } else {
                         self.write(g.value, rows, |data, r| data.at(g.result, r))
                     }
@@ -765,7 +756,6 @@ impl<'a> Frame<'a> {
                     self.write(g.value, rows, |_, _| Cell::EmptyRecord)
                 }
                 for p in &g.exports {
-                    self.changed(p.target);
                     self.data.merge_field(p.target, p.prior, p.value, rows)
                 }
                 for &r in rows {
@@ -832,7 +822,9 @@ impl<'a> Frame<'a> {
         let dense = |o: &[usize]| full && o.len() == rows.len() + 1;
         let input = self.data.input(node.arg).and_then(Column::items);
         let direct = input.filter(|v| dense(v.0));
-        let previous = self.data.list(node.arg).filter(|v| full && v.2 == item);
+        // The body may read the list again as a result of the node before.
+        let lent = |v: &(_, _, Slot)| full && v.2 == item && !node.needs_history;
+        let previous = self.data.list(node.arg).filter(lent);
         let grouped = self.data.grouped(node.arg).filter(|v| dense(v.0));
         let chained = previous.is_some();
         let shared = grouped.map(|(_, items)| items.clone());
@@ -915,14 +907,8 @@ impl<'a> Frame<'a> {
         if cx.options.trace {
             items = self.record_items(node, rows, &offsets, &mut frame, &picks)
         }
-        if frame.failed > 0 {
-            for (&r, range) in rows.iter().zip(offsets.windows(2)) {
-                let mut errors = frame.errors[range[0]..range[1]].iter_mut();
-                if let Some(error) = errors.find_map(Option::take) {
-                    self.fail(r, *error)
-                }
-            }
-        }
+        let ranges = offsets.windows(2).map(|range| range[0]..range[1]);
+        self.raise(&mut frame, rows.iter().copied().zip(ranges));
         let attrs = &node.attrs;
         let result = node.item_result();
         let record = || self.data.reader(node.input).kinds(rows) == Kinds::RECORD;
@@ -940,37 +926,35 @@ impl<'a> Frame<'a> {
             !attrs.pass_through || !cx.mutable && record() && (node.patched() || flat())
         });
         let list = list.filter(|_| !node.patched() || frame.forward(node, &domain, cx));
+        let mut lists = vec![];
+        if list.is_none() {
+            cx.observe(|d| d.records += len);
+            lists.extend(offsets.windows(2).map(|range| {
+                let values = (range[0]..range[1]).map(|i| {
+                    let v = frame.data.at(node.value, i).materialize();
+                    if attrs.pass_through {
+                        frame.data.at(item, i).materialize().merge_clone(&v)
+                    } else {
+                        v
+                    }
+                });
+                Variable::from_array(values.collect())
+            }))
+        }
+        if chained {
+            self.data.exchange_list(node.arg, &mut frame.data)
+        }
         if let Some(target) = list {
             if attrs.pass_through && target != node.output {
-                self.data.forward(node.output, node.input);
-                self.changed(node.output);
+                self.data.forward(node.output, node.input)
             }
             if chained {
-                self.data.exchange_list(node.arg, &mut frame.data);
                 self.data.project_list(target, node.arg, result)
             } else {
                 self.data
                     .publish_items(target, rows, offsets, &mut frame.data, result)
             }
-            self.changed(target);
         } else {
-            cx.observe(|d| d.records += len);
-            let lists: Vec<_> = (offsets.windows(2))
-                .map(|range| {
-                    let values = (range[0]..range[1]).map(|i| {
-                        let v = frame.data.at(node.value, i).materialize();
-                        if attrs.pass_through {
-                            frame.data.at(item, i).materialize().merge_clone(&v)
-                        } else {
-                            v
-                        }
-                    });
-                    Variable::from_array(values.collect())
-                })
-                .collect();
-            if chained {
-                self.data.exchange_list(node.arg, &mut frame.data)
-            }
             let mut output = self.data.buffer();
             let dst = output.values();
             for (&r, list) in rows.iter().zip(lists) {

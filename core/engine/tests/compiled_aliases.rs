@@ -123,6 +123,24 @@ async fn overlapping_writes_stay_in_their_branch() {
 }
 
 #[tokio::test]
+async fn copies_made_in_an_expression_stay_apart_from_the_request() {
+    let copies = [("same", "c = inp; c"), ("copy", "c = inp; c.x = 5; c")];
+    let body = "input.same.x = 99; return {seen: [input.same.x, input.copy.x]}";
+    let custom =
+        json!({"id":"t","name":"t","type":"customNode","content":{"kind":"k","config":{}}});
+    let own = ("inp", "c = inp; c.y = 1; $root.inp");
+    for (h, t, hazard, records) in [
+        (assign("h", true, &copies), js("t", body), json!([99, 5]), 9),
+        (assign("h", false, &[own]), custom, json!(99), 0),
+    ] {
+        let mut edges = vec![("t", "u"), ("u", "o"), ("s", "o")];
+        edges.extend([("i", "h"), ("h", "t"), ("i", "s")]);
+        let nodes = vec![h, t, assign("u", false, &[("hazard", "seen")]), sibling()];
+        check(decision(nodes, &edges), |_| hazard.clone(), records).await;
+    }
+}
+
+#[tokio::test]
 async fn a_handler_sees_one_object_behind_two_names() {
     let nodes = vec![
         assign("h", true, &[("left", "inp"), ("right", "inp")]),

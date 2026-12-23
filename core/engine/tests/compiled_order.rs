@@ -101,7 +101,7 @@ impl Random {
         let mut nodes = vec![Case::node("n0", "inputNode", json!({}))];
         let mut edges = vec![];
         for i in 1..size {
-            let node = match self.below(10) {
+            let node = match self.below(11) {
                 0..=2 => {
                     let tests = ["true", "false", "a > 1", "a <= 1", ""];
                     let tests = [0; 3].map(|_| tests[self.below(5)]);
@@ -111,6 +111,7 @@ impl Random {
                 3..=5 => Case::node(&id(i), "outputNode", json!({})),
                 6 => Case::expression(&id(i), "flag + 1"),
                 7 => Case::expression(&id(i), "len(keys($nodes))"),
+                9 => Case::expression(&id(i), "[type($root), len(keys($root))]"),
                 8 => {
                     let other = self.below(size);
                     Case::expression(&id(i), &format!("$nodes.n{other}.a ?? 0"))
@@ -130,6 +131,18 @@ impl Random {
             for j in from {
                 let arm = (nodes[j]["type"] == "switchNode").then(|| self.below(2));
                 edges.push(Case::edge(&id(j), &id(i), arm))
+            }
+        }
+        if self.below(4) == 0 {
+            nodes.push(match self.below(4) {
+                0 => Case::switch("early", "first", &["a == null", "true"]),
+                1 => Case::expression("early", "$nodes.n0.a ?? 5"),
+                _ => Case::expression("early", "5"),
+            });
+            let arm = (nodes[size]["type"] == "switchNode").then(|| self.below(2));
+            edges.push(Case::edge("early", "n0", arm));
+            if self.below(2) == 0 {
+                edges.push(Case::edge("early", &id(1 + self.below(size - 1)), arm))
             }
         }
         for i in (1..edges.len()).rev() {
@@ -166,12 +179,102 @@ async fn nothing_runs_after_the_output_that_ends_a_row() {
 }
 
 #[tokio::test]
+async fn an_input_node_reads_the_request_after_its_edges() {
+    let rows = [json!({"a": 1}), json!({"a": {"x": 1}, "early": 2})];
+    let nodes = json!([
+        Case::node("i", "inputNode", json!({})),
+        Case::expression("early", "9"),
+        Case::expression("other", "[$nodes.early, a]"),
+        Case::expression("r", "[a, early, $nodes.i, $nodes.early, keys($root)]"),
+        Case::node("o", "outputNode", json!({})),
+    ]);
+    for edges in [
+        &[("early", "i"), ("i", "r"), ("r", "o")][..],
+        &[("early", "i"), ("i", "r"), ("early", "r"), ("r", "o")],
+        &[("early", "i"), ("other", "i"), ("i", "r"), ("r", "o")],
+        &[
+            ("early", "other"),
+            ("other", "i"),
+            ("i", "o"),
+            ("other", "o"),
+        ],
+        &[("early", "i"), ("i", "o")],
+        &[("early", "i")],
+    ] {
+        let edges = edges.iter().map(|(a, b)| Case::edge(a, b, None));
+        let graph = json!({"nodes": nodes, "edges": edges.collect::<Vec<_>>()});
+        Case::agrees(graph, &rows).await
+    }
+}
+
+#[tokio::test]
+async fn a_null_is_not_an_environment_to_assign_in() {
+    let table = |attributes: Value| {
+        let mut content = json!({"hitPolicy": "first",
+            "inputs": [{"id": "i", "name": "i", "field": "(q = 1; q)"}],
+            "outputs": [{"id": "o", "name": "o", "field": "r"}],
+            "rules": [{"_id": "1", "i": "1", "o": "(q = 2; q)"}]});
+        let known = content.as_object_mut().unwrap();
+        known.extend(attributes.as_object().unwrap().clone());
+        let nodes = json!([
+            Case::node("i", "inputNode", json!({})),
+            Case::node("t", "decisionTableNode", content),
+        ]);
+        json!({"nodes": nodes, "edges": [Case::edge("i", "t", None)]})
+    };
+    let rows = [
+        json!(null),
+        json!({}),
+        json!({"a": null}),
+        json!({"a": [null, {}]}),
+    ];
+    for attributes in [
+        json!({}),
+        json!({"inputField": "a"}),
+        json!({"inputField": "a", "executionMode": "loop"}),
+    ] {
+        Case::agrees(table(attributes), &rows).await
+    }
+}
+
+#[tokio::test]
 async fn random_graphs_end_where_v1_ends() {
     let rows = [(1, json!(false)), (2, json!(1)), (2, json!(false))]
         .map(|(a, b)| json!({"a": a, "flag": b}));
     for seed in 1..4000u64 {
         let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         Case::agrees(random.graph(), &rows).await
+    }
+}
+
+#[tokio::test]
+async fn loops_read_the_lists_before_them() {
+    let list = |id: &str, pass: bool, output: Value, key: &str, value: &str| {
+        let content = json!({"executionMode": "loop", "inputField": "items", "outputPath": output,
+            "passThrough": pass, "expressions": [{"id": "x", "key": key, "value": value}]});
+        Case::node(id, "expressionNode", content)
+    };
+    let rows = [
+        json!({"items": [{"price": 3}]}),
+        json!({"items": []}),
+        json!({"items": [{"price": 1}, {"price": 2}]}),
+    ];
+    for pass in [true, false] {
+        for (seen, output) in [
+            ("$nodes.a.items", json!("items")),
+            ("[len($nodes.a.items), $nodes.i.items]", json!("items")),
+            ("$nodes", json!("items")),
+            ("$nodes.a.items[0].cost", json!("other")),
+        ] {
+            let nodes = [
+                Case::node("i", "inputNode", json!({})),
+                list("a", pass, json!("items"), "cost", "(price ?? 1) * 2"),
+                list("b", pass, output, "seen", seen),
+                Case::expression("c", "[$nodes.a.items, $nodes.b]"),
+            ];
+            let edges = [("i", "a"), ("a", "b"), ("b", "c")].map(|(a, b)| Case::edge(a, b, None));
+            Case::agrees(json!({"nodes": nodes, "edges": edges}), &rows).await;
+        }
     }
 }
 

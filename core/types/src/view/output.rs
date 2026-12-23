@@ -859,24 +859,6 @@ impl<'a> Storage<'a> {
     }
     /// Sparse null and missing parents have no children. Keep them distinct
     /// from real empty arrays and exclude them from dense list borrowing.
-    pub fn list_absences(&mut self, s: Slot, absent: Vec<(usize, bool)>) {
-        self.list_exceptions(
-            s,
-            absent
-                .into_iter()
-                .map(|(r, null)| {
-                    (
-                        r,
-                        if null {
-                            ValueRef::Null
-                        } else {
-                            ValueRef::Missing
-                        },
-                    )
-                })
-                .collect(),
-        )
-    }
     pub fn list_exceptions(&mut self, s: Slot, absent: Vec<(usize, ValueRef<'a>)>) {
         let (id, _) = self.list_binding(s).expect("expected list");
         let domain = &mut self.domains[id];
@@ -985,12 +967,12 @@ impl<'a> Storage<'a> {
             if rows.get(k) == Some(&r) {
                 k += 1
             } else {
-                absent.push((r, false))
+                absent.push((r, ValueRef::Missing))
             }
             full.push(offsets[k])
         }
         self.publish_list(slot, full, child, item);
-        self.list_absences(slot, absent);
+        self.list_exceptions(slot, absent);
     }
     pub fn publish_list(
         &mut self,
@@ -1013,11 +995,11 @@ impl<'a> Storage<'a> {
     /// Temporarily lend a domain to a downstream block in the same plan.
     /// Exchange again before accessing either list.
     pub fn exchange_list(&mut self, slot: Slot, child: &mut Storage<'a>) {
-        assert!(std::ptr::eq(self.layout, child.layout));
         let (id, _) = self.list_binding(slot).expect("expected list");
-        self.lend(id, child);
+        self.lend(id, child)
     }
     pub fn lend(&mut self, id: usize, child: &mut Storage<'a>) {
+        assert!(std::ptr::eq(self.layout, child.layout));
         std::mem::swap(&mut *self.domains[id].data, child);
     }
     pub fn items(&mut self, id: usize) -> &mut Storage<'a> {

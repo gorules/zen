@@ -15,25 +15,6 @@ use rust_decimal::{prelude::ToPrimitive, Decimal};
 use std::ops::Bound;
 pub type DecimalRange = (Bound<Decimal>, Bound<Decimal>);
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub enum Access {
-    Read(Slot),
-    Write(Slot),
-    /// The base and key dependencies precede this access in evaluation order.
-    Dynamic {
-        base: Option<Slot>,
-    },
-}
-#[derive(Debug, Copy, Clone)]
-pub struct Dependency {
-    pub access: Access,
-    pub scope: Slot,
-    pub conditional: bool,
-    /// Sequence number of the last preceding (possibly guarded) store.
-    pub version: u32,
-    pub original: bool,
-}
-
 #[derive(Debug, Clone)]
 pub struct ExpressionStep {
     pub expression: std::sync::Arc<str>,
@@ -90,9 +71,9 @@ pub struct Program {
     pub(super) locals: bool,
     draws: bool,
     pub(super) clock: bool,
-    pub(super) mutable_aliases: bool,
     slots: Slots,
-    dependencies: Vec<Dependency>,
+    reads: Vec<Slot>,
+    writes: bool,
 }
 
 impl Program {
@@ -135,7 +116,7 @@ impl Program {
         };
         let dollar = if kind == ExpressionKind::Unary {
             let slot = c.slots.intern("$");
-            c.note(Access::Read(slot), false);
+            c.note(Some(slot));
             Some(slot)
         } else {
             None
@@ -148,7 +129,6 @@ impl Program {
         // paths, escaping result objects and item scopes retain Row semantics.
         let locals = c.ordered
             && !c.draws
-            && !c.mutable_aliases
             && matches!(
                 body.code.first().map(|i| &i.op),
                 Some(Op::BeginAssignments(false))
@@ -182,28 +162,22 @@ impl Program {
             dollar,
             count: c.peak,
             slots: c.slots,
-            dependencies: c.dependencies,
+            reads: c.accesses.iter().filter_map(|a| a.0).collect(),
+            writes: c.stores > 0,
             ordered: c.ordered && !locals,
             draws: c.draws,
             clock: c.clock,
-            mutable_aliases: c.mutable_aliases,
         })
     }
     pub fn slots(&self) -> &Slots {
         &self.slots
     }
-    pub fn dependencies(&self) -> &[Dependency] {
-        &self.dependencies
+    /// The slots read at known addresses, in evaluation order.
+    pub fn reads(&self) -> impl Iterator<Item = Slot> + '_ {
+        self.reads.iter().copied()
     }
-    pub fn reads(&self) -> impl Iterator<Item = &Dependency> {
-        self.dependencies
-            .iter()
-            .filter(|d| !matches!(d.access, Access::Write(_)))
-    }
-    pub fn writes(&self) -> impl Iterator<Item = &Dependency> {
-        self.dependencies
-            .iter()
-            .filter(|d| matches!(d.access, Access::Write(_)))
+    pub fn writes(&self) -> bool {
+        self.writes
     }
     pub fn is_unary(&self) -> bool {
         self.dollar.is_some()
@@ -211,21 +185,8 @@ impl Program {
     pub fn local_stores(&self) -> bool {
         self.locals
     }
-    pub fn mutates_aliases(&self) -> bool {
-        self.mutable_aliases
-    }
-    pub fn detach(&mut self) {
-        self.mutable_aliases = false
-    }
-    /// With a live clock, reads of the current time are observable too.
+    /// One run reads one instant. Local stores can still require row order.
     pub fn ordered(&self) -> bool {
-        self.ordered || self.clock
-    }
-    pub fn observable(&self) -> bool {
-        self.draws || self.clock
-    }
-    /// A fixed instant is immutable. Local stores can still require row order.
-    pub fn ordered_with_frozen_time(&self) -> bool {
         self.ordered
     }
     pub fn draws(&self) -> bool {
@@ -259,7 +220,6 @@ pub(super) enum Lookup {
 }
 
 pub(super) struct Iteration {
-    pub map_step: u32,
     pub input: Reg,
     pub kind: Loop,
     pub scope: Slot,
@@ -308,16 +268,16 @@ struct Compiler<'a> {
     >,
     steps: Vec<StepSource>,
     slots: Slots,
-    dependencies: Vec<Dependency>,
+    /// The slot of each read and the number of stores before it. A store
+    /// or a computed key has no known slot.
+    accesses: Vec<(Option<Slot>, usize)>,
     scopes: Vec<(Slot, Option<&'a str>)>,
-    guards: usize,
-    version: u32,
+    stores: usize,
     next: usize,
     peak: usize,
     ordered: bool,
     draws: bool,
     pub(super) clock: bool,
-    mutable_aliases: bool,
 }
 type ResultReg = Result<Reg, Error>;
 impl<'a> Compiler<'a> {
@@ -341,14 +301,8 @@ impl<'a> Compiler<'a> {
     fn scope(&self) -> Slot {
         self.scopes.last().map_or(Slot::ROOT, |s| s.0)
     }
-    fn note(&mut self, access: Access, original: bool) {
-        self.dependencies.push(Dependency {
-            access,
-            scope: self.scope(),
-            conditional: self.guards > 0,
-            version: self.version,
-            original,
-        });
+    fn note(&mut self, slot: Option<Slot>) {
+        self.accesses.push((slot, self.stores))
     }
     fn alias(&self, name: &str) -> Option<Slot> {
         self.scopes
@@ -447,7 +401,7 @@ impl<'a> Compiler<'a> {
                     if matches!(n,Node::Identifier(k) if self.alias(k).is_none()) {
                         mode = Lookup::Identifier
                     }
-                    self.note(Access::Read(s), mode == Lookup::Original);
+                    self.note(Some(s));
                     // Adjacent reads of the same live sibling need one load.
                     if let Some(Instruction {
                         dst: prev,
@@ -464,8 +418,7 @@ impl<'a> Compiler<'a> {
                 } else if let Node::Member { node, property } = n {
                     let a = self.node(node, code)?;
                     let b = self.node(property, code)?;
-                    let base = self.path(node).map(|p| p.0);
-                    self.note(Access::Dynamic { base }, false);
+                    self.note(None);
                     Op::Fetch(a, b)
                 } else {
                     unreachable!()
@@ -499,9 +452,7 @@ impl<'a> Compiler<'a> {
                 let a = self.node(left, code)?;
                 match operator {
                     Operator::Logical(l @ (L::Or | L::And | L::NullishCoalescing)) => {
-                        self.guards += 1;
                         let rhs = self.block(right)?;
-                        self.guards -= 1;
                         Op::Branch(a, Box::new(Branch::Short(*l, rhs)))
                     }
                     Operator::Comparison(C::In | C::NotIn)
@@ -526,9 +477,7 @@ impl<'a> Compiler<'a> {
                 on_false,
             } => {
                 let a = self.node(condition, code)?;
-                self.guards += 1;
                 let branch = Branch::If(self.block(on_true)?, self.block(on_false)?);
-                self.guards -= 1;
                 Op::Branch(a, Box::new(branch))
             }
             Node::Interval {
@@ -570,23 +519,14 @@ impl<'a> Compiler<'a> {
             Node::Assignments { list, output } => {
                 self.ordered = true;
                 self.emit(Op::BeginAssignments(output.is_none()), code);
-                let mut assigned = Vec::new();
                 for (key, v) in *list {
                     let Node::String(key) = key else {
                         return Err(Error::UnexpectedAssignedObject);
                     };
                     let value = self.node(v, code)?;
                     let s = self.slots.intern(key);
-                    let mut p = self.slots[s].parent;
-                    while p != Slot::ROOT {
-                        if assigned.contains(&p) {
-                            self.mutable_aliases = true
-                        }
-                        p = self.slots[p].parent;
-                    }
-                    assigned.push(s);
-                    self.note(Access::Write(s), false);
-                    self.version += 1;
+                    self.note(None);
+                    self.stores += 1;
                     self.emit(Op::Store(s, value), code);
                     self.next = mark;
                 }
@@ -617,29 +557,20 @@ impl<'a> Compiler<'a> {
                     FunctionKind::Deprecated(_) => self.clock = true,
                     _ => {}
                 }
-                if let (
-                    FunctionKind::Internal(F::Sum),
+                match *arguments {
+                    _ if self.metadata.is_some() => {
+                        Op::Call(Box::new(call), self.args(arguments, code)?)
+                    }
                     [Node::FunctionCall {
                         kind: FunctionKind::Closure(Loop::Map),
                         arguments: inner,
-                    }],
-                ) = (kind, *arguments)
-                {
-                    let map_step = self.step(arguments[0]);
-                    let mut op = self.iteration(Loop::Map, inner, true, code)?;
-                    if let Op::Iterate(it) = &mut op {
-                        it.map_step = map_step
+                    }] if matches!(kind, FunctionKind::Internal(F::Sum)) => {
+                        self.iteration(Loop::Map, inner, true, code)?
                     }
-                    op
-                } else {
-                    match *arguments {
-                        [Node::Array(items)]
-                            if call.aggregate() && self.metadata.is_none() && !items.is_empty() =>
-                        {
-                            Op::Fold(Box::new(call), self.args(items, code)?)
-                        }
-                        _ => Op::Call(Box::new(call), self.args(arguments, code)?),
+                    [Node::Array(items)] if call.aggregate() && !items.is_empty() => {
+                        Op::Fold(Box::new(call), self.args(items, code)?)
                     }
+                    _ => Op::Call(Box::new(call), self.args(arguments, code)?),
                 }
             }
             Node::MethodCall {
@@ -702,23 +633,19 @@ impl<'a> Compiler<'a> {
         };
         let scope = self.slots.scope();
         self.scopes.push((scope, alias));
-        self.guards += 1;
-        let start = self.dependencies.len();
+        let start = self.accesses.len();
         let body = self.block(body)?;
         self.scopes.pop();
-        self.guards -= 1;
-        let independent = self.dependencies[start..].iter().all(|d| match d.access {
-            Access::Read(mut s) => {
+        let independent = self.accesses[start..].iter().all(|&(slot, stores)| {
+            slot.is_some_and(|mut s| {
                 while !matches!(self.slots[s].step, Step::Scope) {
                     s = self.slots[s].parent
                 }
                 // Nested lexical scopes are allocated after this one.
-                s.index() >= scope.index() || d.version == 0
-            }
-            _ => false,
+                s.index() >= scope.index() || stores == 0
+            })
         });
         Ok(Op::Iterate(Box::new(Iteration {
-            map_step: 0,
             kind,
             input,
             body,

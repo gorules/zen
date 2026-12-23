@@ -100,8 +100,7 @@ fn computed_views_borrow_fields_lists_and_repeated_logical_positions() {
         row.materialize().to_value(),
         json!({"a":11,"items":[{"x":0},{"x":2}]})
     );
-    let mut keys = vec![];
-    row.for_each_key(|k| keys.push(k.to_owned()));
+    let keys: Vec<_> = (row.fields().iter().map(|(k, _)| k.to_string())).collect();
     assert_eq!(keys, ["a", "items"]);
     data.clear(1);
     assert!(matches!(data.observe(root, 0), ValueRef::Missing));
@@ -129,7 +128,7 @@ fn borrowed_and_owned_reads_agree_on_masked_and_absent_rows() {
     let mut items = Storage::new(&slots, 1);
     items.bind(item, Column::I64(&[5]));
     data.publish_list(list, vec![0, 1, 1], &mut items, item);
-    data.list_absences(list, vec![(1, true)]);
+    data.list_exceptions(list, vec![(1, ValueRef::Null)]);
     data.bind(extra, Column::I64(&[3, 4]));
     assert_eq!(data.observe(nested, 0).field("b").number(), Some(1.into()));
     assert_eq!(data.observe(nested, 1).number(), Some(7.into()));
@@ -241,7 +240,7 @@ fn a_column_answers_for_its_rows_what_each_row_answers() {
     let mut items = Storage::new(&slots, 1);
     items.bind(item, Column::I64(&[5]));
     data.publish_list(list, vec![0, 1, 1, 1], &mut items, item);
-    data.list_absences(list, vec![(2, false)]);
+    data.list_exceptions(list, vec![(2, ValueRef::Missing)]);
     for s in [Slot::ROOT, x, first, a, last, b, list, empty] {
         let reader = data.reader(s);
         for rows in [&[0, 1, 2][..], &[0, 1], &[2, 1], &[2]] {
@@ -471,9 +470,9 @@ fn a_scan_reads_what_the_storage_reads() {
     data.write(added, &[1], |_, _| ValueRef::Bool(true));
     let versions = [Slot::ROOT, first, nested, last];
     for rows in [&[0, 1, 2][..], &[1], &[]] {
-        let scan = Scan::default();
+        let scan = Scan::new(rows);
         for slot in versions {
-            let column = scan.column(data.view(slot).column(), rows);
+            let column = scan.column(data.view(slot).column());
             for &row in rows {
                 let (read, direct) = (column.at(row), data.observe(slot, row));
                 assert_eq!(read.kind(), direct.kind());
@@ -508,8 +507,8 @@ fn pairs_hold_every_difference_in_key_order() {
     data.forward(next, Slot::ROOT);
     data.write(b, &[0, 1], |_, _| ValueRef::Null);
     data.write(a, &[0], |_, _| ValueRef::Bool(true));
-    let scan = Scan::default();
-    let read = |slot| scan.column(data.view(slot).column(), &[0, 1]);
+    let scan = Scan::new(&[0, 1]);
+    let read = |slot| scan.column(data.view(slot).column());
     let owned = |v: &ValueRef| ValueRef::from(v.materialize());
     let present = |v: &ValueRef| !matches!(v, ValueRef::Missing);
     let expected = [&["a", "b"][..], &["b"]];

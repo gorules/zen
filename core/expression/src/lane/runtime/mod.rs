@@ -271,7 +271,7 @@ impl<'a> Runner<'a> {
         b: &Bound<'_, 'a>,
         i: usize,
     ) -> std::result::Result<Cell<'a>, IsolateError> {
-        self.row.reset(b, i);
+        self.row.reset(i);
         if let Some(evaluation) = b.evaluation.filter(|_| b.program.draws()) {
             evaluation.enter(b.origin(i))
         }
@@ -393,7 +393,7 @@ impl<'a> Runner<'a> {
             }
             Op::Iterate(it) => self.iterate(b, it, get(it.input).clone())?,
             Op::BeginAssignments(build) => {
-                self.row.begin(*build || b.program.mutable_aliases);
+                self.row.begin(*build);
                 Cell::Missing
             }
             Op::Store(s, r) => {
@@ -401,7 +401,7 @@ impl<'a> Runner<'a> {
                 Cell::Missing
             }
             Op::EndAssignments(result) => {
-                let obj = self.row.end();
+                let obj = self.row.end(b);
                 result.map(|r| get(r).clone()).unwrap_or(obj)
             }
         })

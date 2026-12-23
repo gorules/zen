@@ -142,9 +142,6 @@ impl<'s, 'a> Reader<'s, 'a> {
         }
         rows
     }
-    pub fn record(&self, row: usize) -> bool {
-        self.scoped() || self.observe(row).is_record()
-    }
     pub fn direct(&self) -> Option<Column<'s>>
     where
         'a: 's,

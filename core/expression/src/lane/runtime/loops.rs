@@ -26,12 +26,7 @@ impl<'a> Runner<'a> {
             self.row.pop_item();
             let v = result?;
             match it.kind {
-                Loop::Map if it.sum => {
-                    sum.add(&v);
-                    if it.map_step != 0 && !self.steps.is_empty() {
-                        values.push(v.materialize())
-                    }
-                }
+                Loop::Map if it.sum => sum.add(&v),
                 Loop::Map => values.push(v.materialize()),
                 Loop::FlatMap => {
                     if let Some(n) = v.list_len() {
@@ -66,12 +61,7 @@ impl<'a> Runner<'a> {
             }
         }
         Ok(match it.kind {
-            Loop::Map if it.sum => {
-                if it.map_step != 0 && !self.steps.is_empty() {
-                    self.observe(b, it.map_step, Variable::from_array(values))
-                }
-                sum.finish()?
-            }
+            Loop::Map if it.sum => sum.finish()?,
             Loop::Map | Loop::FlatMap | Loop::Filter => Variable::from_array(values).into(),
             Loop::All | Loop::None => Cell::Bool(true),
             Loop::Some => Cell::Bool(false),
@@ -188,7 +178,7 @@ impl<'a> Runner<'a> {
                 let Ok(k) = exceptions.binary_search_by_key(&r, |v| v.0) else {
                     continue;
                 };
-                self.row.reset(b, row);
+                self.row.reset(row);
                 if let Some(stats) = &mut self.stats {
                     stats.scalar_cells += 1
                 }

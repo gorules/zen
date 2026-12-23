@@ -2,40 +2,107 @@ use super::*;
 use crate::lane::compiler::Lookup;
 use crate::lane::{Slots, Step};
 use smallvec::SmallVec;
+use std::rc::Rc;
 
+/// A value and the fields written over it, in the order of their first write.
+/// With such fields it is a record, whatever it was before.
+/// Without a base it is the input at the same slot. Values are never changed
+/// in place, so another holder of the base cannot see a write.
 #[derive(Default)]
-struct Entry<'a> {
-    cached: Option<Cell<'a>>,
-    local: Option<Cell<'a>>,
-    patched: bool,
+struct Layer<'a> {
+    base: Option<Cell<'a>>,
+    fields: Vec<(Slot, Self)>,
 }
+impl<'a> Layer<'a> {
+    fn new(value: Cell<'a>) -> Self {
+        Self {
+            base: Some(value),
+            fields: Vec::new(),
+        }
+    }
+    fn child(&mut self, slots: &Slots, s: Slot) -> &mut Self {
+        let known = self.fields.iter().position(|(k, _)| *k == s);
+        let at = known.unwrap_or_else(|| {
+            let base = self.base.as_ref().map(|v| v.project(&slots[s].step));
+            let fields = Vec::new();
+            self.fields.push((s, Self { base, fields }));
+            self.fields.len() - 1
+        });
+        &mut self.fields[at].1
+    }
+    /// The layer of a written slot, or the value around it projected. With
+    /// neither, the slot still reads the input.
+    fn find(&mut self, slots: &Slots, s: Slot) -> std::result::Result<&mut Self, Option<Cell<'a>>> {
+        let path = &slots[s];
+        if matches!(path.step, Step::Scope) {
+            return Ok(self);
+        }
+        let around = self.find(slots, path.parent);
+        let around = around.map_err(|v| v.map(|v| v.project(&path.step)))?;
+        match around.fields.iter().position(|(k, _)| *k == s) {
+            Some(at) => Ok(&mut around.fields[at].1),
+            None if !around.fields.is_empty() && matches!(path.step, Step::Index(_)) => {
+                Err(Some(Cell::Missing))
+            }
+            None => Err(around.base.as_ref().map(|v| v.project(&path.step))),
+        }
+    }
+    fn whole(&mut self, b: &Bound<'_, 'a>, row: usize, slot: Slot) -> Cell<'a> {
+        let base = self.base.clone().unwrap_or_else(|| b.direct(slot, row));
+        if self.fields.is_empty() {
+            return base;
+        }
+        let mut record = base.materialize().as_object().unwrap_or_default();
+        let map = Rc::make_mut(&mut record).get_mut();
+        for (s, mut field) in self.fields.drain(..) {
+            if let Step::Field(k) = &b.program.slots()[s].step {
+                map.insert(k.as_str().into(), field.whole(b, row, s).materialize());
+            }
+        }
+        let value = Cell::Owned(Variable::Object(record));
+        self.base = Some(value.clone());
+        value
+    }
+    /// The layer of a slot that gets a field. A scalar gives way to a record,
+    /// unless it is `fixed`.
+    fn open(&mut self, slots: &Slots, s: Slot, fixed: bool) -> Option<&mut Self> {
+        if matches!(slots[s].step, Step::Scope) {
+            return Some(self);
+        }
+        let around = self.open(slots, slots[s].parent, fixed)?;
+        let layer = around.child(slots, s);
+        let scalar = |v: &Cell| !v.is_record() && !matches!(v, Cell::Missing);
+        let stays = fixed && layer.fields.is_empty() && layer.base.as_ref().is_some_and(scalar);
+        (!stays).then_some(layer)
+    }
+    fn write(&mut self, slots: &Slots, s: Slot, value: Cell<'a>, fixed: bool) {
+        if let Some(around) = self.open(slots, slots[s].parent, fixed) {
+            *around.child(slots, s) = Self::new(value)
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Row<'a> {
     pub index: usize,
-    entries: Vec<Entry<'a>>,
-    objects: SmallVec<[Option<Variable>; 1]>,
+    environment: Layer<'a>,
+    results: SmallVec<[Option<Layer<'a>>; 1]>,
     items: SmallVec<[(Slot, Cell<'a>, usize); 2]>,
-    original: Option<Cell<'a>>,
+    /// What closures read from the input, which never changes.
+    outer: SmallVec<[(Slot, Cell<'a>); 2]>,
     captured: SmallVec<[(Cell<'a>, Variable); 2]>,
 }
 
 impl<'a> Row<'a> {
     #[inline]
-    pub fn reset(&mut self, b: &Bound<'_, 'a>, i: usize) {
+    pub fn reset(&mut self, i: usize) {
         self.index = i;
-        self.entries.clear();
-        if b.program.ordered || b.program.locals {
-            self.entries
-                .resize_with(b.program.slots().len(), Entry::default);
-        }
-        self.objects.clear();
+        self.environment.base = None;
+        self.environment.fields.clear();
+        self.results.clear();
         self.items.clear();
+        self.outer.clear();
         self.captured.clear();
-        self.original = if b.program.mutable_aliases {
-            Some(b.direct(b.root, i).materialize().into())
-        } else {
-            None
-        };
     }
     pub fn push_item(&mut self, s: Slot, item: Cell<'a>) {
         self.items.push((s, item, self.captured.len()))
@@ -58,12 +125,9 @@ impl<'a> Row<'a> {
             }
         }
         b.check(slot, mode, self.index)?;
-        if !b.program.ordered && !b.program.locals && self.items.is_empty() {
-            return Ok(b.direct(slot, self.index));
-        }
-        let mut p = slot;
-        let slots = b.program.slots();
         if !self.items.is_empty() {
+            let slots = b.program.slots();
+            let mut p = slot;
             while !matches!(slots[p].step, Step::Scope) {
                 p = slots[p].parent
             }
@@ -71,10 +135,22 @@ impl<'a> Row<'a> {
                 return Ok(Self::descend(slots, p, slot, item.clone()));
             }
         }
-        if self.entries.is_empty() {
-            self.entries.resize_with(slots.len(), Entry::default)
+        if b.program.writes() && mode != Lookup::Original {
+            match self.environment.find(b.program.slots(), slot) {
+                Ok(layer) => return Ok(layer.whole(b, self.index, slot)),
+                Err(Some(value)) => return Ok(value),
+                Err(None) => {}
+            }
         }
-        Ok(self.resolve(b, slot, mode == Lookup::Original, true))
+        if self.items.is_empty() {
+            return Ok(b.direct(slot, self.index));
+        }
+        let known = self.outer.iter().find(|(s, _)| *s == slot);
+        Ok(known.map(|(_, v)| v.clone()).unwrap_or_else(|| {
+            let value = b.direct(slot, self.index);
+            self.outer.push((slot, value.clone()));
+            value
+        }))
     }
     fn descend(slots: &Slots, ancestor: Slot, s: Slot, item: Cell<'a>) -> Cell<'a> {
         if s == ancestor {
@@ -82,58 +158,6 @@ impl<'a> Row<'a> {
         }
         let path = &slots[s];
         Self::descend(slots, ancestor, path.parent, item).project(&path.step)
-    }
-    // Descending through a patched parent must use its unpatched base.
-    // Only an explicit request for the complete parent constructs the overlay.
-    fn resolve(&mut self, b: &Bound<'_, 'a>, s: Slot, original: bool, whole: bool) -> Cell<'a> {
-        let slots = b.program.slots();
-        let entry = &self.entries[s.index()];
-        let path = &slots[s];
-        let local = if original { None } else { entry.local.clone() };
-        let mut v = if let Some(v) = local {
-            v
-        } else if s == b.root && self.original.is_some() {
-            self.original.clone().unwrap()
-        } else if !original && entry.cached.is_some() {
-            entry.cached.clone().unwrap()
-        } else {
-            let unpatched =
-                self.original.is_none() && (original || !self.entries[b.root.index()].patched);
-            let v = if unpatched || s == b.root {
-                b.direct(s, self.index)
-            } else if matches!(path.step, Step::Scope) {
-                Cell::Missing
-            } else {
-                self.resolve(b, path.parent, original, false)
-                    .project(&path.step)
-            };
-            if !original && !b.program.mutable_aliases {
-                self.entries[s.index()].cached = Some(v.clone())
-            }
-            v
-        };
-        if !original && whole && self.entries[s.index()].patched {
-            let obj = if v.is_record() {
-                v.materialize().depth_clone(1)
-            } else {
-                Variable::empty_object()
-            };
-            for &child in slots.children(s) {
-                let path = &slots[child];
-                let e = &self.entries[child.index()];
-                if e.local.is_none() && !e.patched {
-                    continue;
-                }
-                if let Step::Field(k) = &path.step {
-                    obj.as_object().unwrap().borrow_mut().insert(
-                        k.as_str().into(),
-                        self.resolve(b, child, false, true).materialize(),
-                    );
-                }
-            }
-            v = obj.into();
-        }
-        v
     }
 
     /// Repeated references in an escaping container must refer to one
@@ -154,17 +178,15 @@ impl<'a> Row<'a> {
     }
 
     pub fn begin(&mut self, materialize: bool) {
-        self.objects.push(materialize.then(Variable::empty_object))
+        let result = materialize.then(|| Layer::new(Cell::EmptyRecord));
+        self.results.push(result)
     }
-    pub fn end(&mut self) -> Cell<'a> {
-        self.objects
-            .pop()
-            .flatten()
-            .map(Cell::from)
-            .unwrap_or_default()
+    pub fn end(&mut self, b: &Bound<'_, 'a>) -> Cell<'a> {
+        let result = self.results.pop().flatten();
+        result.map_or(Cell::Missing, |mut v| v.whole(b, self.index, Slot::ROOT))
     }
 
-    pub fn store(&mut self, b: &Bound<'_, 'a>, s: Slot, value: Cell<'a>) -> Result<()> {
+    pub fn store(&mut self, b: &Bound<'_, 'a>, s: Slot, mut value: Cell<'a>) -> Result<()> {
         if !b.record(self.index) {
             return Err(Kernel::error(
                 "AssignedObjectStep",
@@ -172,78 +194,13 @@ impl<'a> Row<'a> {
             ));
         }
         let slots = b.program.slots();
-        let mut p = s;
-        let mut keys = SmallVec::<[&super::super::Key; 4]>::new();
-        if matches!(self.objects.last(), Some(Some(_))) {
-            while let Step::Field(key) = &slots[p].step {
-                keys.push(key);
-                if slots[p].parent == Slot::ROOT {
-                    break;
-                }
-                p = slots[p].parent;
-            }
+        if matches!(self.results.last(), Some(Some(_))) {
+            value = self.capture(&value).into()
         }
-        let mut target = s;
-        let mut local = value.clone();
-        // V1 detaches the environment first. An overlapping write into the
-        // assigned result can then mutate an object reachable by another alias.
-        if b.program.mutable_aliases && s != p {
-            let prior = self.resolve(b, p, false, true);
-            let copy = if prior.is_record() {
-                prior.materialize().depth_clone(1)
-            } else {
-                Variable::empty_object()
-            };
-            Self::insert(
-                &copy,
-                &keys[..keys.len() - 1],
-                value.materialize(),
-                true,
-                true,
-            );
-            local = copy.into();
-            target = p;
+        if let Some(Some(result)) = self.results.last_mut() {
+            result.write(slots, s, value.clone(), true)
         }
-        if let Some(Some(obj)) = self.objects.last().cloned() {
-            let assigned = |s: Slot| self.entries[s.index()].local.is_some();
-            let detach = !b.program.mutable_aliases && slots.ancestors(s).any(assigned);
-            Self::insert(&obj, &keys, self.capture(&value), detach, false);
-        }
-        for slot in slots.descendants(target) {
-            self.entries[slot.index()] = Entry::default()
-        }
-        self.entries[target.index()] = Entry {
-            local: Some(local),
-            ..Entry::default()
-        };
-        for parent in slots.ancestors(target) {
-            let entry = &mut self.entries[parent.index()];
-            entry.patched = true;
-            entry.cached = None;
-        }
+        self.environment.write(slots, s, value, false);
         Ok(())
-    }
-    fn insert(
-        obj: &Variable,
-        keys: &[&super::super::Key],
-        value: Variable,
-        detach: bool,
-        replace: bool,
-    ) {
-        let mut head = obj.clone();
-        for &k in keys[1..].iter().rev() {
-            let Some(map) = head.as_object() else { return };
-            let mut map = map.borrow_mut();
-            let next = match map.get_str(k) {
-                Some(v) if detach && v.is_object() => v.depth_clone(1),
-                Some(v) if !replace => v.clone(),
-                _ => Variable::empty_object(),
-            };
-            map.insert_str(k, next.clone());
-            head = next;
-        }
-        if let Some(map) = head.as_object() {
-            map.borrow_mut().insert_str(keys[0], value);
-        }
     }
 }

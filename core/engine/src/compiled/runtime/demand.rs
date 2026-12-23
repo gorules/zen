@@ -39,9 +39,9 @@ impl<'a> Frame<'a> {
             }
             self.publish(Slot::ROOT, out)
         }
-        let pooled = |t: &Table| p.references.iter().any(|f| f.pool == t.source);
-        for &i in p.written.iter().filter(|&&i| pooled(&p.tables[i])) {
-            self.table(p, i, cx);
+        let pooled = |t: &EntityList| p.references.iter().any(|f| f.pool == t.source);
+        for &i in p.written.iter().filter(|&&i| pooled(&p.lists[i])) {
+            self.expand(p, i, cx);
         }
         for field in &p.references {
             let mut out = self.data.buffer();
@@ -68,8 +68,8 @@ impl<'a> Frame<'a> {
             self.publish(field.slot, out)
         }
         self.require(p);
-        for &i in p.written.iter().filter(|&&i| !pooled(&p.tables[i])) {
-            self.table(p, i, cx);
+        for &i in p.written.iter().filter(|&&i| !pooled(&p.lists[i])) {
+            self.expand(p, i, cx);
         }
     }
     fn require(&mut self, p: &Policy) {
@@ -228,7 +228,7 @@ impl<'a> Frame<'a> {
         s: &Switch,
         picks: &[Pick],
         rows: &[usize],
-        table: Option<usize>,
+        list: Option<usize>,
         visited: &mut [Vec<bool>],
         cx: &mut Context,
     ) {
@@ -244,7 +244,7 @@ impl<'a> Frame<'a> {
                     }
                 }
             };
-            if let Some(k) = table {
+            if let Some(k) = list {
                 let mut reads: Vec<_> = picks[self.members[k].spans[r].0.clone()]
                     .iter()
                     .flat_map(|pick| pick.reads(s))
@@ -292,10 +292,10 @@ impl<'a> Frame<'a> {
         visited: &mut [Vec<bool>],
         cx: &mut Context,
     ) {
-        let Some(k) = self.table(p, m.table, cx) else {
+        let Some(k) = self.expand(p, m.list, cx) else {
             return;
         };
-        let table = &p.tables[m.table];
+        let list = &p.lists[m.list];
         let id = self.members[k].id;
         let spans = |f: &Self, r: usize| f.members[k].spans[r].0.clone();
         let mut selected: Vec<_> = rows.iter().flat_map(|&r| spans(self, r)).collect();
@@ -308,98 +308,85 @@ impl<'a> Frame<'a> {
             0 | 1 => selected.len(),
             _ => 1,
         };
-        self.bind(k, table, b, m, cx);
-        self.data.lend(id, &mut self.members[k].frame.data);
         let mut picks = vec![];
         let mut rows = Cow::Borrowed(rows);
         if let Op::Switch(s) = &b.op {
-            let frame = &mut self.members[k].frame;
-            for items in selected.chunks(step) {
-                frame.select(s, items, Site::Policy(b), &mut picks, cx)
-            }
-            self.data.lend(id, &mut frame.data);
-            if frame.failed > 0 {
-                for &r in &*rows {
-                    let span = spans(self, r);
-                    let mut errors = self.members[k].frame.errors[span].iter_mut();
-                    if let Some(err) = errors.find_map(Option::take) {
-                        self.fail(r, *err)
-                    }
+            self.bind(k, list, b, m, cx);
+            self.lend(k, &rows, |_, state| {
+                for items in selected.chunks(step) {
+                    (state.frame).select(s, items, Site::Policy(b), &mut picks, cx)
                 }
-            }
+            });
             self.conditional(p, s, &picks, &rows, Some(k), visited, cx);
             if self.failed > 0 {
                 rows.to_mut().retain(|&r| self.live(r))
             }
-            self.bind(k, table, b, m, cx);
-            self.data.lend(id, &mut self.members[k].frame.data);
         }
-        let state = &mut self.members[k];
-        if self.failed > 0 {
-            selected.retain(|&i| self.errors[state.parents[i]].is_none())
-        }
-        for items in selected.chunks(step) {
-            state.frame.block(b, items, &mut picks, cx)
-        }
-        if cx.options.trace {
-            let notes = state.frame.notes.take();
-            let mut executions = Executions::new(p, b, &state.frame.data, &picks, notes);
-            for &r in &*rows {
-                let (span, single) = state.spans[r].clone();
-                let items: Vec<_> = span
-                    .take_while(|&i| state.frame.live(i))
-                    .filter(|i| selected.binary_search(i).is_ok())
-                    .collect();
-                let mut path = Json::path(&table.path);
-                if !single && items.len() == 1 {
-                    path.push_str("/0")
-                }
-                if !items.is_empty() {
-                    executions.write(&mut self.traces[r], &items, Some(&path))
+        self.bind(k, list, b, m, cx);
+        self.lend(k, &rows, |parent, state| {
+            if parent.failed > 0 {
+                selected.retain(|&i| parent.errors[state.parents[i]].is_none())
+            }
+            for items in selected.chunks(step) {
+                state.frame.block(b, items, &mut picks, cx)
+            }
+            if cx.options.trace {
+                let notes = state.frame.notes.take();
+                let mut executions = Executions::new(p, b, &state.frame.data, &picks, notes);
+                for &r in &*rows {
+                    let (span, single) = state.spans[r].clone();
+                    let items: Vec<_> = span
+                        .take_while(|&i| state.frame.live(i))
+                        .filter(|i| selected.binary_search(i).is_ok())
+                        .collect();
+                    let mut path = Json::path(&list.path);
+                    if !single && items.len() == 1 {
+                        path.push_str("/0")
+                    }
+                    if !items.is_empty() {
+                        executions.write(&mut parent.traces[r], &items, Some(&path))
+                    }
                 }
             }
-        }
-        for &item in &m.writes {
-            state.frame.write(item, &state.bare, |_, _| Cell::Missing)
-        }
-        self.data.lend(id, &mut state.frame.data);
-        if state.frame.failed > 0 {
-            for &r in &*rows {
-                let span = spans(self, r);
-                let mut errors = self.members[k].frame.errors[span].iter_mut();
-                if let Some(err) = errors.find_map(Option::take) {
-                    self.fail(r, *err)
-                }
+            for &item in &m.writes {
+                state.frame.write(item, &state.bare, |_, _| Cell::Missing)
             }
-        }
+        });
         self.report(&rows, cx);
         let escaped = self.data.items(id).escaped();
-        for members in &mut self.members {
-            members.release(
-                self.data.layout(),
-                if escaped { Slot::ROOT } else { table.source },
-            )
-        }
+        self.changed(if escaped { Slot::ROOT } else { list.source })
     }
-    fn table(&mut self, p: &Policy, index: usize, cx: &mut Context) -> Option<usize> {
-        if let Some(k) = self.members.iter().position(|m| m.table == index) {
+    /// Lend the list domain to its items while `run` executes, then raise
+    /// their errors to the parent rows.
+    fn lend(&mut self, k: usize, rows: &[usize], run: impl FnOnce(&mut Self, &mut Members<'a>)) {
+        let mut members = std::mem::take(&mut self.members);
+        let state = &mut members[k];
+        self.data.lend(state.id, &mut state.frame.data);
+        run(self, state);
+        self.data.lend(state.id, &mut state.frame.data);
+        let spans = rows.iter().map(|&r| (r, state.spans[r].0.clone()));
+        self.raise(&mut state.frame, spans);
+        self.members = members
+    }
+    fn expand(&mut self, p: &Policy, index: usize, cx: &mut Context) -> Option<usize> {
+        if let Some(k) = self.members.iter().position(|m| m.list == index) {
             return Some(k);
         }
-        let table = &p.tables[index];
+        let list = &p.lists[index];
         let n = self.data.len();
         let mut frame = self.take_child();
         let mut items = frame.data.buffer();
         let mut offsets = vec![0];
         let mut absent = vec![];
         let mut singles = vec![];
-        let direct = (self.data.input(table.source).and_then(Column::items))
+        let direct = (self.data.input(list.source).and_then(Column::items))
             .filter(|(o, c)| matches!(c, Column::Struct(_)) && o.len() == n + 1);
         let values = items.values();
         if let Some((o, _)) = direct {
             offsets = o.to_vec()
         } else {
             for r in 0..n {
-                let v = self.data.at(table.source, r);
+                let v = self.data.at(list.source, r);
                 if let Some(len) = v.list_len() {
                     values.extend((0..len).map(|i| v.element(i)))
                 } else {
@@ -422,14 +409,14 @@ impl<'a> Frame<'a> {
             .collect();
         frame.start_child(len, cx);
         match direct {
-            Some((_, column)) => frame.data.bind(table.item, *column),
-            None => frame.data.set(table.item, items),
+            Some((_, column)) => frame.data.bind(list.item, *column),
+            None => frame.data.set(list.item, items),
         }
-        frame.data.share(table.item);
+        frame.data.share(list.item);
         let mut spans: Vec<_> = offsets.windows(2).map(|w| (w[0]..w[1], false)).collect();
         for (i, &(k, _)) in (offsets[n]..).zip(&singles) {
             let (r, v) = &mut absent[k];
-            *v = frame.data.at(table.item, i);
+            *v = frame.data.at(list.item, i);
             spans[*r] = (i..i + 1, true)
         }
         let mut parents = vec![0; len];
@@ -437,10 +424,10 @@ impl<'a> Frame<'a> {
             parents[span.clone()].fill(r)
         }
         frame.descend(self, parents.iter().copied(), cx);
-        let id = (self.data).publish_list(table.source, offsets, &mut frame.data, table.item);
-        self.data.list_exceptions(table.source, absent);
+        let id = (self.data).publish_list(list.source, offsets, &mut frame.data, list.item);
+        self.data.list_exceptions(list.source, absent);
         self.members.push(Members {
-            table: index,
+            list: index,
             id,
             parents: parents.into(),
             spans,
@@ -450,10 +437,10 @@ impl<'a> Frame<'a> {
         });
         Some(self.members.len() - 1)
     }
-    fn bind(&mut self, k: usize, table: &Table, b: &Block, m: &Member, cx: &Context) {
+    fn bind(&mut self, k: usize, list: &EntityList, b: &Block, m: &Member, cx: &Context) {
         let layout = self.data.layout();
         let state = &mut self.members[k];
-        let entity = |s: Slot| s == table.entity || layout.ancestors(s).any(|a| a == table.entity);
+        let entity = |s: Slot| s == list.entity || layout.ancestors(s).any(|a| a == list.entity);
         let traced = (b.operands.iter())
             .map(|(_, slot)| slot)
             .filter(|&&s| cx.options.trace && !entity(s));
@@ -463,17 +450,17 @@ impl<'a> Frame<'a> {
             }
         }
         let items = self.data.items(state.id);
-        items.forward(table.entity, table.item);
+        items.forward(list.entity, list.item);
         for &(view, item, parent) in &m.owners {
-            if !state.claim(layout, view, parent, table.entity) {
+            if !state.claim(layout, view, parent, list.entity) {
                 continue;
             }
             self.data.bind_items(state.id, view, parent, &state.parents);
             let items = self.data.items(state.id);
             let own: Vec<_> = (0..items.len())
                 .filter(|&i| {
-                    let v = items.observe(table.item, i);
-                    let name = table.owner.as_ref().expect("owner");
+                    let v = items.observe(list.item, i);
+                    let name = list.owner.as_ref().expect("owner");
                     !v.is_record() || !matches!(v.field(name), Cell::Missing)
                 })
                 .collect();
@@ -483,7 +470,7 @@ impl<'a> Frame<'a> {
 }
 
 pub(super) struct Members<'a> {
-    table: usize,
+    list: usize,
     id: usize,
     parents: std::rc::Rc<[usize]>,
     spans: Vec<(std::ops::Range<usize>, bool)>,

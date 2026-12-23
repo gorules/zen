@@ -16,6 +16,7 @@ use crate::nodes::NodeHandlerExtensions;
 use crate::policy::EvaluationError as PolicyError;
 use matching::Pick;
 use record::{Executions, Items, Note, Notes, Trail};
+use std::ops::Range;
 use std::rc::Rc;
 use std::time::Instant;
 use zen_expression::context::{EvaluationContext, RuntimeOptions};
@@ -236,6 +237,17 @@ impl<'a> Frame<'a> {
         if self.live(row) {
             self.errors[row] = Some(Box::new(error));
             self.failed += 1
+        }
+    }
+    /// Give each row the first error among its items.
+    fn raise(&mut self, items: &mut Self, spans: impl Iterator<Item = (usize, Range<usize>)>) {
+        if items.failed == 0 {
+            return;
+        }
+        for (r, span) in spans {
+            if let Some(error) = items.errors[span].iter_mut().find_map(Option::take) {
+                self.fail(r, *error)
+            }
         }
     }
     fn publish(&mut self, target: Slot, out: Output<'a>) {

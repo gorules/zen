@@ -11,7 +11,7 @@ pub(super) use schema::Validation;
 use super::*;
 use crate::model::*;
 use ahash::HashMap;
-pub(super) use dispatch::{Address, Classes, Dispatch, Hit, Source};
+pub(super) use dispatch::{Address, Classes, Dispatch, Hit, Subject};
 
 #[derive(Copy, Clone, Eq, PartialEq, Hash)]
 enum Form {
@@ -34,7 +34,6 @@ struct Compiler {
     shared_state: bool,
     isolate: bool,
     merges: bool,
-    aliased: bool,
     nodes: usize,
 }
 

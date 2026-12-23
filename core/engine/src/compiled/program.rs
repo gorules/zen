@@ -110,6 +110,16 @@ impl Expr {
     pub fn ordered(&self) -> bool {
         self.ordered
     }
+    /// The slots which the expression reads at known addresses.
+    pub fn reads<'e>(
+        &'e self,
+        code: &'e [Result<lane::Program, IsolateError>],
+    ) -> impl Iterator<Item = Slot> + 'e {
+        let linked = self.linked.as_ref().ok().zip(code[self.id.0].as_ref().ok());
+        linked
+            .into_iter()
+            .flat_map(|(map, code)| code.reads().map(|s| map[s]))
+    }
     pub fn literal<'c>(
         &self,
         code: &'c [Result<lane::Program, IsolateError>],
@@ -125,15 +135,19 @@ pub(super) struct Target {
 }
 impl Target {
     pub fn clash<'t>(targets: impl Iterator<Item = &'t Self> + Clone) -> bool {
+        let clash = |(i, a): (usize, &Self)| {
+            let mut later = targets.clone().skip(i + 1);
+            later.any(|b| Self::overlap(&a.path, &b.path))
+        };
+        targets.clone().enumerate().any(clash)
+    }
+    /// Whether writing one path changes what is at the other.
+    pub fn overlap(a: &str, b: &str) -> bool {
         let within = |a: &str, b: &str| {
             let rest = a.strip_prefix(b);
             rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
         };
-        let clash = |(i, a): (usize, &Self)| {
-            let mut later = targets.clone().skip(i + 1);
-            later.any(|b| within(&a.path, &b.path) || within(&b.path, &a.path))
-        };
-        targets.clone().enumerate().any(clash)
+        within(a, b) || within(b, a)
     }
 }
 pub(super) struct Assignment {
@@ -174,6 +188,25 @@ pub(super) struct Script {
     pub bytecode: Option<Arc<Bytecode>>,
     pub sharing: Sharing,
 }
+impl Op {
+    pub fn assignments(&self) -> Option<&Assign> {
+        match self {
+            Self::Assign(list) => Some(list),
+            _ => None,
+        }
+    }
+    pub fn expressions(&self) -> impl Iterator<Item = &Expr> {
+        let (list, conditions, switch) = match self {
+            Self::Assign(a) => (&a.list[..], &[][..], None),
+            Self::Assert(_, conditions) => (&[][..], &conditions[..], None),
+            Self::Switch(s) => (&[][..], &[][..], Some(s)),
+            _ => (&[][..], &[][..], None),
+        };
+        (list.iter().map(|a| &a.source))
+            .chain(conditions.iter().map(|c| &c.expr))
+            .chain(switch.into_iter().flat_map(Switch::expressions))
+    }
+}
 pub(super) enum Child {
     Linked(Box<Graph>),
     Dynamic(Name),
@@ -208,6 +241,18 @@ pub(super) struct Switch {
     pub connected: Vec<bool>,
     pub fanout: Vec<Vec<NodeId>>,
 }
+impl Switch {
+    pub fn expressions(&self) -> impl Iterator<Item = &Expr> {
+        let cells = self
+            .cases
+            .iter()
+            .flat_map(|c| c.tests.iter().chain(&c.values));
+        (self.inputs.iter().flat_map(|f| &f.source)).chain(cells.flatten())
+    }
+    pub fn values(&self) -> impl Iterator<Item = &Expr> {
+        self.cases.iter().flat_map(|c| c.values.iter().flatten())
+    }
+}
 pub(super) struct Input {
     pub id: Name,
     pub source: Option<Expr>,
@@ -226,7 +271,6 @@ pub(super) struct Field {
 }
 #[derive(Default)]
 pub(super) struct Case {
-    pub duplicates: usize,
     pub shares: Option<usize>,
     pub tests: Vec<Option<Expr>>,
     pub values: Vec<Option<Expr>>,
@@ -234,10 +278,29 @@ pub(super) struct Case {
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct NodeId(pub usize);
+/// What the source of an edge must have picked for a row to follow it.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Gate {
+    Open,
+    /// The edge leaves an arm which does not exist.
+    Closed,
+    Arm(usize),
+    /// Arms of a first-hit switch which share a successor.
+    Arms(Vec<bool>),
+}
+impl Gate {
+    pub fn admits(&self, hits: &[usize]) -> bool {
+        match self {
+            Self::Open => true,
+            Self::Closed => false,
+            Self::Arm(arm) => hits.contains(arm),
+            Self::Arms(arms) => hits.first().is_some_and(|&i| arms[i]),
+        }
+    }
+}
 pub(super) struct Edge {
     pub from: NodeId,
-    pub branch: Option<usize>,
-    pub branches: Vec<bool>,
+    pub gate: Gate,
 }
 pub(super) struct Join {
     pub base: Option<Slot>,
@@ -267,7 +330,7 @@ pub(super) enum Publish {
 pub(super) struct Link {
     pub from: usize,
     pub to: usize,
-    pub branch: Option<usize>,
+    pub gate: Gate,
 }
 pub(super) struct Walk {
     pub links: Vec<Link>,
@@ -286,6 +349,8 @@ pub(super) struct Graph {
     pub exports: Vec<Patch>,
     pub straight: bool,
     pub history: bool,
+    /// Its result may share objects with its input.
+    pub aliased: bool,
 }
 impl Graph {
     pub fn output(&self, data: &Storage, row: usize, omit: Option<&[&str]>) -> Variable {
@@ -301,7 +366,7 @@ impl Node {
     }
     pub fn carries(&self) -> bool {
         self.attrs.pass_through
-            || matches!(&self.op, Op::Input(None) | Op::Output(None))
+            || matches!(&self.op, Op::Output(None))
             || self.routes()
     }
     pub fn routes(&self) -> bool {
@@ -348,7 +413,7 @@ pub(super) struct Policy {
     pub required: Vec<Required>,
     pub roots: Vec<BlockId>,
     pub blocks: Vec<Block>,
-    pub tables: Vec<Table>,
+    pub lists: Vec<EntityList>,
     pub written: Vec<usize>,
     pub pools: Vec<Name>,
     pub references: Vec<Reference>,
@@ -359,7 +424,7 @@ pub(super) struct Reference {
     pub pool: Slot,
     pub array: bool,
 }
-pub(super) struct Table {
+pub(super) struct EntityList {
     pub path: Name,
     pub source: Slot,
     pub entity: Slot,
@@ -372,7 +437,7 @@ pub(super) struct Required {
     pub fallback: Vec<Slot>,
 }
 pub(super) struct Member {
-    pub table: usize,
+    pub list: usize,
     pub parents: Vec<Slot>,
     pub owners: Vec<(Slot, Slot, Slot)>,
     pub writes: Vec<Slot>,

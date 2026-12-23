@@ -1,6 +1,6 @@
 use super::matching::Pick;
 use super::*;
-use compiler::{Address, Classes, Hit, Source};
+use compiler::{Address, Classes, Hit, Subject};
 
 #[derive(Default)]
 pub(super) struct Candidates {
@@ -55,8 +55,8 @@ impl<'a> Frame<'a> {
         cx: &mut Context,
     ) -> Vec<usize> {
         let mut found = Vec::with_capacity(rows.len());
-        match address.source {
-            Source::Slot { slot, root } => {
+        match address.subject {
+            Subject::Slot { slot, root } => {
                 let reader = self.data.reader(slot);
                 (address.classes).classify(&reader, rows.iter().copied(), &mut found);
                 let root = self.data.reader(root);
@@ -68,7 +68,7 @@ impl<'a> Frame<'a> {
                     }
                 }
             }
-            Source::Input(j) => {
+            Subject::Input(j) => {
                 let input = &s.inputs[j];
                 let source = input.source.as_ref().expect("field");
                 let mut out = self.eval(source, rows, Site::Quiet, cx);

@@ -31,7 +31,9 @@ impl Program {
         };
         let recorder = Arc::new(cache::Recorder::new(loader.clone()));
         let source: DynamicLoader = recorder.clone();
-        let mut graph = linker.graph(model, &source, Slot::ROOT, &mut stack).await?;
+        let mut graph = linker
+            .graph(model, &source, Slot::ROOT, false, &mut stack)
+            .await?;
         // A stateful module in the same request could have changed a
         // prototype, even in an earlier invocation of a linked function.
         linker.specialize(&mut graph);
@@ -116,19 +118,15 @@ impl Compiler {
 
     fn overlapping(content: &ExpressionNodeContent) -> bool {
         let mut keys: Vec<&str> = Vec::new();
-        content
-            .expressions
-            .iter()
-            .filter(|e| !e.key.is_empty() && !e.value.is_empty())
-            .any(|e| {
-                let within = |k: &&str| {
-                    let rest = e.key.strip_prefix(k);
-                    rest.is_some_and(|rest| rest.starts_with('.'))
-                };
-                let overlaps = keys.iter().any(within);
-                keys.push(&e.key);
-                overlaps
-            })
+        content.used().any(|e| {
+            let within = |k: &&str| {
+                let rest = e.key.strip_prefix(k);
+                rest.is_some_and(|rest| rest.starts_with('.'))
+            };
+            let overlaps = keys.iter().any(within);
+            keys.push(&e.key);
+            overlaps
+        })
     }
     fn schema(
         &mut self,
@@ -160,6 +158,7 @@ impl Compiler {
         key: &Name,
         loader: &DynamicLoader,
         input: Slot,
+        aliased: bool,
         stack: &mut Vec<Name>,
     ) -> Child {
         let full = self.nodes >= Self::INLINED;
@@ -170,7 +169,7 @@ impl Compiler {
         };
         let Some(Ok(child)) = child else {
             self.effects += 1;
-            self.isolate |= self.aliased;
+            self.isolate |= aliased;
             self.shared_state = true;
             self.merges = true;
             return Child::Dynamic(key.clone());
@@ -179,7 +178,7 @@ impl Compiler {
             return Child::Invalid(format!("sub-decision '{key}' is a policy, expected graph"));
         };
         stack.push(key.clone());
-        let linked = Box::pin(self.graph(child.clone(), loader, input, stack)).await;
+        let linked = Box::pin(self.graph(child.clone(), loader, input, aliased, stack)).await;
         stack.pop();
         match linked {
             Ok(g) => Child::Linked(Box::new(g)),
@@ -257,11 +256,7 @@ impl Compiler {
         Some(roots.map(Name::from).collect())
     }
     fn reads(&self, e: &Expr, slot: Slot) -> bool {
-        let (Ok(map), Ok(code)) = (&e.linked, &self.code[e.id.0]) else {
-            return false;
-        };
-        code.reads()
-            .any(|dep| matches!(dep.access, lane::Access::Read(s) if map[s] == slot))
+        e.reads(&self.code).any(|s| s == slot)
     }
     fn shape(&self, node: &Node, shapes: &[Option<Vec<Name>>]) -> Option<Vec<Name>> {
         let mut all = vec![];
@@ -340,6 +335,7 @@ impl Compiler {
         model: Arc<GraphContent>,
         loader: &DynamicLoader,
         root: Slot,
+        shared_input: bool,
         stack: &mut Vec<Name>,
     ) -> Result<Graph, Failure> {
         use DecisionNodeKind::*;
@@ -355,7 +351,6 @@ impl Compiler {
         let mut ids = HashMap::default();
         let mut terminals = Vec::new();
         let mut straight = true;
-        let shared_input = self.aliased;
         let mut aliased: Vec<bool> = Vec::new();
         let order = Self::topology(&model);
         // In a split graph a name can be linked only when its definition
@@ -409,21 +404,20 @@ impl Compiler {
             let incoming = model.edges.iter().enumerate().rev();
             for (index, e) in incoming.filter(|(_, e)| e.target_id == node.id) {
                 let from: NodeId = ids[&e.source_id];
-                let branch = match &nodes[from.0].model.kind {
+                let gate = match &nodes[from.0].model.kind {
                     SwitchNode { content } => {
                         let mut arms = content.statements.iter();
                         let arm = arms.position(|s| Some(&s.id) == e.source_handle.as_ref());
-                        Some(arm.unwrap_or(usize::MAX))
+                        arm.map_or(Gate::Closed, Gate::Arm)
                     }
-                    _ => None,
+                    _ => Gate::Open,
                 };
                 let (from, to) = (from.0, id.0);
-                links.push((index, Link { from, to, branch }));
                 edges.push(Edge {
                     from: NodeId(from),
-                    branch,
-                    branches: vec![],
+                    gate: gate.clone(),
                 });
+                links.push((index, Link { from, to, gate }));
             }
             // First-hit arms routed to a common successor are one edge.
             if edges.len() > 1 && edges.iter().all(|e| e.from == edges[0].from) {
@@ -431,17 +425,19 @@ impl Compiler {
                     if s.mode == Mode::Route {
                         let mut mask = vec![false; s.cases.len()];
                         for e in &edges {
-                            if let Some(bit) = e.branch.and_then(|i| mask.get_mut(i)) {
-                                *bit = true
+                            if let Gate::Arm(i) = e.gate {
+                                mask[i] = true
                             }
                         }
                         edges.truncate(1);
-                        edges[0].branches = mask;
+                        edges[0].gate = Gate::Arms(mask);
                     }
                 }
             }
-            let input = match edges.as_slice() {
-                [] if matches!(node.kind, InputNode { .. }) => root,
+            let entry = matches!(node.kind, InputNode { .. });
+            let sources = if entry { &[] } else { edges.as_slice() };
+            let input = match sources {
+                [] if entry => root,
                 [] => self.slots.scope(),
                 [edge] => nodes[edge.from.0].output,
                 _ => self.slots.scope(),
@@ -459,7 +455,7 @@ impl Compiler {
                 matches!(&node.kind, ExpressionNode { content } if Self::overlapping(content));
             // Only arrays and records pass intact between nodes. Keep the original
             // slot for history and trace, even when the incoming value is scalar.
-            let incoming = match edges.as_slice() {
+            let incoming = match sources {
                 [edge] => {
                     let source = &nodes[edge.from.0];
                     let nullable = source.output == source.value
@@ -495,8 +491,8 @@ impl Compiler {
                     slot: history,
                     names: &names,
                     nested_input: nodes
-                        .first()
-                        .filter(|_| !stack.is_empty())
+                        .iter()
+                        .find(|n| !stack.is_empty() && matches!(n.op, Op::Input(_)))
                         .map(|n| n.output),
                     items: false,
                 }),
@@ -521,7 +517,7 @@ impl Compiler {
             }
             scope.input = item.unwrap_or(arg);
             let mut value = self.slots.scope();
-            let received = match edges.as_slice() {
+            let received = match sources {
                 [] => shared_input,
                 edges => edges.iter().any(|e| aliased[e.from.0]),
             };
@@ -573,11 +569,7 @@ impl Compiler {
                 ExpressionNode { content } => {
                     scope.dollar = None;
                     let mut list: Vec<Assignment> = Vec::new();
-                    for e in content
-                        .expressions
-                        .iter()
-                        .filter(|e| !e.key.is_empty() && !e.value.is_empty())
-                    {
+                    for e in content.used() {
                         list.push(self.assignment(scope, value, &e.key, &e.value));
                         scope.dollar = Some(value);
                     }
@@ -619,9 +611,10 @@ impl Compiler {
                     Op::Switch(self.table(scope, mode, &content.inputs, outputs, &content.rules))
                 }
                 DecisionNode { content } => {
-                    self.aliased =
+                    let aliased =
                         received || select.as_ref().is_some_and(|e| e.projection().is_none());
-                    let child = self.child(&content.key, loader, scope.input, stack).await;
+                    let child = self.child(&content.key, loader, scope.input, aliased, stack);
+                    let child = child.await;
                     if let Child::Linked(g) = &child {
                         value = g.value
                     }
@@ -652,12 +645,8 @@ impl Compiler {
                 received
                     || match &op {
                         Op::Assign(list) => !list.iter().all(|a| fresh(&a.source)),
-                        Op::Switch(s) => !s
-                            .cases
-                            .iter()
-                            .flat_map(|c| c.values.iter().flatten())
-                            .all(fresh),
-                        Op::Call(Child::Linked(_)) => attrs.pass_through || self.aliased,
+                        Op::Switch(s) => !s.values().all(fresh),
+                        Op::Call(Child::Linked(g)) => attrs.pass_through || g.aliased,
                         Op::Call(_) => true,
                         _ => false,
                     },
@@ -690,7 +679,7 @@ impl Compiler {
                 Some(p) if !p.is_empty() => Publish::Wrap(self.path(output, p)),
                 _ => Publish::Value,
             };
-            let join = self.join(&nodes, &shapes, &edges, input);
+            let join = self.join(&nodes, &shapes, sources, input);
             self.merges |= attrs.pass_through || join.is_some();
             if enabled && straight {
                 names.insert(node.name.clone(), output);
@@ -745,7 +734,7 @@ impl Compiler {
             last.changes = changes.as_ref().map(|keys| keys.iter().map(step).collect());
             shapes.push(self.shape(&nodes[id.0], &shapes));
         }
-        self.aliased = terminals.iter().any(|(_, id)| aliased[id.0]);
+        let aliased = terminals.iter().any(|(_, id)| aliased[id.0]);
         terminals.sort_by_key(|(i, _)| *i);
         let terminals: Vec<_> = terminals.into_iter().map(|(_, id)| id).collect();
         straight &= terminals.len() == 1
@@ -798,6 +787,7 @@ impl Compiler {
             exports,
             straight,
             history: false,
+            aliased,
         })
     }
 
@@ -825,18 +815,11 @@ impl Compiler {
             let scoped = |e: &Expr| e.records.is_some();
             n.needs_history &= n.select.as_ref().is_some_and(scoped)
                 || match &n.op {
-                    Op::Assign(a) => a.iter().any(|a| scoped(&a.source)),
-                    Op::Switch(s) => {
-                        s.inputs.iter().flat_map(|f| &f.source).any(scoped)
-                            || s.cases
-                                .iter()
-                                .any(|c| c.tests.iter().chain(&c.values).flatten().any(scoped))
-                    }
                     Op::Call(Child::Linked(child)) => child.history,
                     Op::Call(Child::Dynamic(_)) => true,
                     Op::Function(script) => script.handler.is_none(),
                     Op::Custom => true,
-                    _ => false,
+                    op => op.expressions().any(scoped),
                 };
             removed += effects - n.effects;
         }

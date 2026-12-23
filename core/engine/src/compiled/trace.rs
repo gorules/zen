@@ -238,8 +238,8 @@ impl Trace {
             let mut json = Json::default();
             let mut values = values.into_iter().map(Cell::from);
             match values.len() {
-                1 => json.literal(&values.next().expect("result")),
-                _ => json.list(values, |json, v| json.literal(&v)),
+                1 => json.encoded(&values.next().expect("result")),
+                _ => json.list(values, |json, v| json.encoded(&v)),
             }
             self.text.insert_str(at, &json);
             let later = self.marks.iter_mut().filter(|(position, _)| *position > at);
@@ -318,7 +318,7 @@ pub(super) struct Labels {
     pub id: Box<str>,
     pub head: Box<str>,
     pub keys: Vec<Box<str>>,
-    pub repeated: usize,
+    pub distinct: usize,
     pub inputs: Option<Box<str>>,
     rules: Vec<OnceLock<Rule>>,
 }
@@ -355,7 +355,7 @@ impl Model {
             }
             let mut inputs = Json::default();
             let mut keys = vec![];
-            let mut repeated = usize::MAX;
+            let mut distinct = usize::MAX;
             let mut rules = 0;
             match &self.kind {
                 Kind::DecisionTableNode { content } => {
@@ -371,11 +371,14 @@ impl Model {
                     }
                 }
                 Kind::ExpressionNode { content } => {
-                    let used = content.expressions.iter();
-                    let used = used.filter(|e| !e.key.is_empty() && !e.value.is_empty());
-                    keys.extend(used.map(|e| Json::quoted(&e.key)));
-                    let again = |i: &usize| keys[..*i].contains(&keys[*i]);
-                    repeated = (0..keys.len()).find(again).unwrap_or(repeated)
+                    let paths: Vec<&str> = content.used().map(|e| e.key.as_ref()).collect();
+                    let listed = |&i: &usize| {
+                        let mut earlier = paths[..i].iter();
+                        paths[i].starts_with('$')
+                            || earlier.any(|path| Target::overlap(path, paths[i]))
+                    };
+                    distinct = (0..paths.len()).find(listed).unwrap_or(distinct);
+                    keys.extend(paths.into_iter().map(Json::quoted))
                 }
                 Kind::SwitchNode { content } => {
                     keys.extend(content.statements.iter().map(|s| Json::quoted(&s.id)))
@@ -386,7 +389,7 @@ impl Model {
                 id,
                 head: head.as_str().into(),
                 keys,
-                repeated,
+                distinct,
                 inputs: (!inputs.is_empty()).then(|| format!("{{{}}}", *inputs).into()),
                 rules: (0..rules).map(|_| OnceLock::new()).collect(),
             }

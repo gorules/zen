@@ -169,7 +169,7 @@ fn unary_context_faults_precede_predicate_faults() {
 }
 
 #[test]
-fn local_writes_do_not_publish_and_clocks_remain_observable() {
+fn local_writes_do_not_publish_and_clocks_do_not_order_rows() {
     let p = Program::standard("a = x+1; b = a*2; b").unwrap();
     assert!(p.local_stores() && !p.ordered());
     let c = Columns::new(3).with("x", Column::I64(&[1, 2, 3]));
@@ -185,11 +185,10 @@ fn local_writes_do_not_publish_and_clocks_remain_observable() {
         (stats.path, stats.scalar_cells),
         (ExecutionPath::Columns, 0)
     );
-    for src in ["d()", "d('UTC')", "d(zone)", "rand(10)"] {
-        assert!(Program::standard(src).unwrap().observable(), "{src}");
-    }
-    for src in ["d('2025-01-01')", "d(0)"] {
-        assert!(!Program::standard(src).unwrap().observable(), "{src}");
+    assert!(Program::standard("rand(10)").unwrap().draws());
+    for src in ["d()", "d('UTC')", "d(zone)", "d('2025-01-01')", "d(0)"] {
+        let p = Program::standard(src).unwrap();
+        assert!(!p.draws() && !p.ordered(), "{src}");
     }
     assert!(Program::standard("a = obj; a.x = 2; a").unwrap().ordered())
 }
@@ -277,7 +276,7 @@ fn nested_result_checks_list_presence_without_reading_items() {
         parent.at(result, 0).materialize().to_value(),
         json!({"items":[]})
     );
-    parent.list_absences(field, vec![(0, true), (1, false)]);
+    parent.list_exceptions(field, vec![(0, ValueRef::Null), (1, ValueRef::Missing)]);
     assert_eq!(*parent.flat(result, &[0, 1, 2], None), [2]);
     assert!(matches!(parent.at(field, 0), ValueRef::Null));
     assert!(matches!(parent.at(field, 1), ValueRef::Missing));
@@ -364,7 +363,7 @@ fn sparse_linked_lists_keep_empty_and_absent_parents_separate() {
     let mut child = Storage::new(&slots, 3);
     child.bind(item, Column::I64(&[1, 4, 9]));
     data.publish_list(s, vec![0, 2, 2, 2, 3, 3], &mut child, item);
-    data.list_absences(s, vec![(1, true), (4, false)]);
+    data.list_exceptions(s, vec![(1, ValueRef::Null), (4, ValueRef::Missing)]);
     let mut vm = Runner::new();
     vm.enable_diagnostics(true);
     let mut out = Output::new();
@@ -443,7 +442,7 @@ fn frozen_batch_reaches_date_builtins_and_selected_items() {
         ])
     );
     let p = Program::standard("map(xs, d(#).timestamp())").unwrap();
-    assert!(p.observable() && !p.ordered_with_frozen_time());
+    assert!(!p.draws() && !p.ordered());
     let zones = Column::Text(&["UTC", "Asia/Tokyo", "Europe/Berlin"]);
     let input = Columns::new(3).with("xs", Column::List(&[0, 2, 2, 3], &zones));
     let mut runner = Runner::new();

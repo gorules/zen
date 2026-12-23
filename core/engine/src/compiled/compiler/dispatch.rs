@@ -107,12 +107,12 @@ impl Dispatch {
     }
 }
 #[derive(Clone, Copy, PartialEq)]
-pub(in crate::compiled) enum Source {
+pub(in crate::compiled) enum Subject {
     Slot { slot: Slot, root: Slot },
     Input(usize),
 }
 pub(in crate::compiled) struct Address {
-    pub source: Source,
+    pub subject: Subject,
     pub column: usize,
     pub classes: Classes,
     stride: usize,
@@ -211,7 +211,7 @@ impl Address {
             mark.map_or((*untested, 0), |mark| (mark.pass, mark.open))
         })
     }
-    fn build(source: Source, column: usize, rules: &[Rule], cases: usize) -> Self {
+    fn build(subject: Subject, column: usize, rules: &[Rule], cases: usize) -> Self {
         let mut classes = Classes::default();
         for rule in rules {
             rule.test.constants(&mut |v| {
@@ -273,7 +273,7 @@ impl Address {
         }
         drop(samples);
         Self {
-            source,
+            subject,
             column,
             classes,
             stride: 1,
@@ -287,14 +287,11 @@ impl Compiler {
     pub(super) fn optimize(&self, op: &mut Op) {
         let Op::Switch(s) = op else { return };
         self.isolate_outputs(s);
-        let sources = s.inputs.iter().filter_map(|f| f.source.as_ref());
-        let cells = |c: &'_ Case| c.tests.iter().chain(&c.values).flatten().any(Expr::ordered);
-        if s.reference.is_some() || sources.clone().any(Expr::ordered) || s.cases.iter().any(cells)
-        {
+        if s.reference.is_some() || s.expressions().any(Expr::ordered) {
             return;
         }
         let strict = matches!(s.mode, Mode::Fields | Mode::Match);
-        let mut addresses: Vec<(Source, usize, Vec<Rule>)> = vec![];
+        let mut addresses: Vec<(Subject, usize, Vec<Rule>)> = vec![];
         let mut residual = vec![0; s.cases.len().div_ceil(64)];
         for (case, c) in s.cases.iter().enumerate() {
             let mut open = false;
@@ -305,12 +302,13 @@ impl Compiler {
                     continue;
                 };
                 let (mut last, mut guarded) = (0, false);
-                for (source, test) in tests {
-                    let same = |a: &(Source, usize, _)| a.0 == source && (!strict || a.1 == column);
+                for (subject, test) in tests {
+                    let same =
+                        |a: &(Subject, usize, _)| a.0 == subject && (!strict || a.1 == column);
                     let found = addresses.iter().position(same);
                     let index = found.unwrap_or(addresses.len());
                     if found.is_none() {
-                        addresses.push((source, column, vec![]))
+                        addresses.push((subject, column, vec![]))
                     }
                     if strict && index < last {
                         (open, guarded) = (true, true);
@@ -345,8 +343,8 @@ impl Compiler {
             lazy: (s.inputs.iter().enumerate()).any(|(j, f)| f.traced().is_some() && !reached(j)),
             addresses: addresses
                 .iter()
-                .map(|(source, column, rules)| {
-                    Address::build(*source, *column, rules, s.cases.len())
+                .map(|(subject, column, rules)| {
+                    Address::build(*subject, *column, rules, s.cases.len())
                 })
                 .collect(),
             residual,
@@ -359,21 +357,11 @@ impl Compiler {
     fn isolate_outputs(&self, s: &mut Switch) {
         let computed = |e: &&Expr| e.literal(&self.code).is_none();
         let mut touched: Vec<_> = s.outputs.iter().map(|f| f.target.slot).collect();
-        for e in s
-            .cases
-            .iter()
-            .flat_map(|c| c.values.iter().flatten())
-            .filter(computed)
-        {
+        for e in s.values().filter(computed) {
             if e.records.is_some() || e.reads_context {
                 return;
             }
-            if let (Ok(map), Ok(code)) = (&e.linked, &self.code[e.id.0]) {
-                touched.extend(code.reads().filter_map(|d| match d.access {
-                    lane::Access::Read(slot) => Some(map[slot]),
-                    _ => None,
-                }))
-            }
+            touched.extend(e.reads(&self.code))
         }
         let mut seen = HashMap::default();
         for slot in touched {
@@ -394,7 +382,7 @@ impl Compiler {
         input: Option<&Input>,
         column: usize,
         test: &Expr,
-    ) -> Option<Vec<(Source, &'v lane::Test)>> {
+    ) -> Option<Vec<(Subject, &'v lane::Test)>> {
         if test.records.is_some() {
             return None;
         }
@@ -405,14 +393,14 @@ impl Compiler {
             Some((own, e)) if map[slot] == own => {
                 let links = e.linked.as_ref().ok()?;
                 Some(match e.projection.filter(|_| e.records.is_none()) {
-                    Some(slot) => Source::Slot {
+                    Some(slot) => Subject::Slot {
                         slot,
                         root: links[Slot::ROOT],
                     },
-                    None => Source::Input(column),
+                    None => Subject::Input(column),
                 })
             }
-            _ => Some(Source::Slot {
+            _ => Some(Subject::Slot {
                 slot: map[slot],
                 root: map[Slot::ROOT],
             }),

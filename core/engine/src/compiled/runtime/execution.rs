@@ -132,12 +132,12 @@ impl<'a> Frame<'a> {
                 let stepped = |p: &lane::Program| p.has_steps();
                 let stepped = traced && cx.code[a.source.id.0].as_ref().is_ok_and(stepped);
                 let position = || op.iter().position(|other| std::ptr::eq(other, a));
-                if stepped || traced && op.clash || record.is_some() {
+                let noted = traced && op.clash;
+                if stepped || noted || record.is_some() {
                     for (i, &r) in active.iter().enumerate() {
                         if !self.live(r) {
                             continue;
                         }
-                        let value = out.at(i).materialize();
                         if stepped {
                             let steps = self.vm.take_steps(i);
                             if !steps.is_empty() {
@@ -145,7 +145,11 @@ impl<'a> Frame<'a> {
                                     .push(r, Note::Steps(a.target.path.clone(), steps))
                             }
                         }
-                        if traced && op.clash {
+                        if !noted && record.is_none() {
+                            continue;
+                        }
+                        let value = out.at(i).materialize();
+                        if noted {
                             let k = position().expect("assignment");
                             self.notes.push(r, Note::Value(k, value.clone()))
                         }

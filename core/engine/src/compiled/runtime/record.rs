@@ -95,7 +95,7 @@ impl<'s> Batch<'s> {
     fn column(&self, slot: Slot) -> Column<'s> {
         match self.rows.len() {
             0..Self::FEW => Column::Computed(self.data, slot),
-            _ => self.scan.column(self.data.view(slot).column(), self.rows),
+            _ => self.scan.column(self.data.view(slot).column()),
         }
     }
     fn field(&self, record: Slot, step: &'s Step) -> Reader<'s, 's> {
@@ -146,17 +146,16 @@ impl<'s> Results<'s> {
         self.notes.stopped(row).unwrap_or(all)
     }
     fn row(&self, node: &Node, row: usize, done: usize, out: &mut Json) -> bool {
-        if done > self.labels.repeated {
+        if done > self.labels.distinct {
             let Kind::ExpressionNode { content } = &node.model.kind else {
                 unreachable!()
             };
-            let used = content.expressions.iter();
-            let used = used.filter(|e| !e.key.is_empty() && !e.value.is_empty());
+            let used = content.used();
             out.list(used.take(done).enumerate(), |out, (k, e)| {
                 out.push('{');
                 out.key("id").string(&e.id);
                 out.key("key").string(&e.key);
-                out.key("value").literal(&self.get(row, k));
+                out.key("value").encoded(&self.get(row, k));
                 out.push('}')
             });
             return true;
@@ -220,20 +219,25 @@ impl Node {
             false => Cell::Missing,
         })
     }
-    fn scope(&self, input: &Column, row: usize, items: usize, failed: bool, out: &mut Json) {
+    fn scope(&self, data: &Storage, row: usize, items: usize, failed: bool, out: &mut Json) {
         let Some(field) = &self.attrs.input_field else {
             return;
         };
         let path = Json::path(field);
-        if !self.looped() {
-            out.key("scope").string(&path)
-        } else if failed && items > 0 || self.table().is_some() && items == 1 {
+        let whole = self.looped() && (!failed || items == 0);
+        let key = if whole { "items" } else { "scope" };
+        if matches!(
+            Self::nested(data.observe(self.input, row), field),
+            Cell::Missing
+        ) {
+            let found = data.observe(self.arg, row);
+            if !matches!(found, Cell::Missing) {
+                out.key(key).encoded(&found)
+            }
+        } else if self.looped() && (!whole || self.table().is_some() && items == 1) {
             out.key("scope").string(&format!("{path}/{}", items - 1))
         } else {
-            let items = Self::nested(input.at(row), field);
-            if !matches!(items, Cell::Missing) {
-                out.key("items").string(&path)
-            }
+            out.key(key).string(&path)
         }
     }
     fn rules(&self, data: &Storage, row: usize, pick: &Pick, out: &mut Json, one: bool) {
@@ -402,7 +406,7 @@ impl<'a> Frame<'a> {
         if !g.straight && trail.visited.is_empty() {
             trail.visited.resize_with(data.len(), Default::default)
         }
-        let scan = Scan::default();
+        let scan = Scan::new(live);
         let batch = Batch {
             data,
             rows: live,
@@ -489,7 +493,7 @@ impl<'a> Frame<'a> {
                         }
                     }
                 }
-                Kind::DecisionNode { .. } => node.scope(&input, r, count.count, failed, out),
+                Kind::DecisionNode { .. } => node.scope(data, r, count.count, failed, out),
                 Kind::ExpressionNode { content } if node.looped() => {
                     if count.count == 0 {
                         if !failed {
@@ -500,7 +504,7 @@ impl<'a> Frame<'a> {
                     if !node.attrs.pass_through || failed {
                         continue;
                     }
-                    node.scope(&input, r, count.count, failed, out);
+                    node.scope(data, r, count.count, failed, out);
                     let attrs = &content.transform_attributes;
                     let replaced =
                         attrs.input_field == attrs.output_path && input.at(r).entries().len() == 1;
@@ -520,8 +524,7 @@ impl<'a> Frame<'a> {
                     out.key("results");
                     let lists = results.row(node, r, done, out);
                     if failed {
-                        let used = content.expressions.iter();
-                        let mut used = used.filter(|e| !e.key.is_empty() && !e.value.is_empty());
+                        let mut used = content.used();
                         if let Some(key) = used.nth(done).filter(|_| done > 0 || node.stepped) {
                             out.key("failedKey").string(&key.key)
                         }
@@ -553,7 +556,7 @@ impl<'a> Frame<'a> {
                         continue;
                     }
                     if !each || node.attrs.pass_through || count.uneven {
-                        node.scope(&input, r, count.count, failed, out)
+                        node.scope(data, r, count.count, failed, out)
                     }
                     if each {
                         continue;
@@ -570,7 +573,7 @@ impl<'a> Frame<'a> {
                 }
                 _ => {
                     if let Some(d) = notes.details(r).filter(|d| !matches!(d, Variable::Null)) {
-                        out.key("details").literal(&d.clone().into())
+                        out.key("details").encoded(&d.clone().into())
                     }
                 }
             }
@@ -594,8 +597,8 @@ impl<'a> Frame<'a> {
         let labels = node.model.labels();
         let notes = frame.notes.take();
         let mut items = vec![Items::default(); self.data.len()];
-        let scan = Scan::default();
         let all: Vec<usize> = (0..frame.data.len()).collect();
+        let scan = Scan::new(&all);
         let batch = Batch {
             data: &frame.data,
             rows: &all,
@@ -621,7 +624,7 @@ impl<'a> Frame<'a> {
                     out.key("resultsAt").string(&Json::path(path))
                 }
                 let done = |i: usize| results.done(i, !frame.live(i));
-                if range.len() > 1 && range.clone().all(|i| done(i) <= labels.repeated) {
+                if range.len() > 1 && range.clone().all(|i| done(i) <= labels.distinct) {
                     out.key("resultColumns").push('{');
                     for k in 0..done(range.start) {
                         out.item().push_str(&labels.keys[k]);
@@ -933,7 +936,7 @@ impl<'p, 's, 'a> Executions<'p, 's, 'a> {
                 return;
             }
             Self::column(out, key, items, |out, i| {
-                out.literal(&self.result(i, j));
+                out.encoded(&self.result(i, j));
                 true
             });
         };

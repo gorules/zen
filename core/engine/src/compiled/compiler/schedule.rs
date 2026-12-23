@@ -1,13 +1,5 @@
 use super::*;
 
-impl Op {
-    pub(in crate::compiled) fn assignments(&self) -> Option<&Assign> {
-        match self {
-            Op::Assign(list) => Some(list),
-            _ => None,
-        }
-    }
-}
 impl Compiler {
     pub(super) fn assignment(
         &mut self,
@@ -33,17 +25,13 @@ impl Compiler {
             let [edge] = g.nodes[i].edges.as_slice() else {
                 continue;
             };
-            let from = edge.from.0;
-            let Some(branch) = edge.branch else { continue };
-            let branches = std::mem::take(&mut g.nodes[i].edges[0].branches);
+            let (from, gate) = (edge.from.0, edge.gate.clone());
             if let Op::Switch(s) = &mut g.nodes[from].op {
-                for (k, targets) in s.fanout.iter_mut().enumerate() {
-                    if branches.get(k).copied().unwrap_or(k == branch) {
-                        targets.push(NodeId(i))
-                    }
+                let targets = s.fanout.iter_mut().enumerate();
+                for (_, targets) in targets.filter(|(k, _)| gate.admits(&[*k])) {
+                    targets.push(NodeId(i))
                 }
             }
-            g.nodes[i].edges[0].branches = branches;
         }
     }
 }

@@ -30,17 +30,28 @@ impl<'a> Patched<'a> {
     }
 }
 
-/// The columns behind computed values, looked up once for many reads. Later
-/// writes need a new one.
-#[derive(Default)]
+/// The columns behind computed values on some rows, looked up once for many
+/// reads. Later writes need a new one.
 pub struct Scan<'s> {
+    rows: &'s [usize],
     lists: Arena<Column<'s>>,
     records: Arena<Patched<'s>>,
     known: RefCell<Vec<((*const (), Slot), Column<'s>)>>,
 }
 impl<'s> Scan<'s> {
-    /// Reads the same on these rows. What has no columns stays computed.
-    pub fn column(&'s self, column: Column<'s>, rows: &[usize]) -> Column<'s> {
+    pub fn new(rows: &'s [usize]) -> Self {
+        Self {
+            rows,
+            lists: Default::default(),
+            records: Default::default(),
+            known: Default::default(),
+        }
+    }
+    /// Reads the same on the rows. What has no columns stays computed.
+    pub fn column(&'s self, column: Column<'s>) -> Column<'s> {
+        self.find(column, self.rows)
+    }
+    fn find(&'s self, column: Column<'s>, rows: &[usize]) -> Column<'s> {
         let Column::Computed(data, slot) = column else {
             return column;
         };
@@ -55,7 +66,7 @@ impl<'s> Scan<'s> {
     fn resolve(&'s self, data: &'s Storage<'s>, slot: Slot, rows: &[usize]) -> Option<Column<'s>> {
         if let Some((offsets, items, item)) = data.list(slot) {
             let all: Vec<usize> = (0..items.len()).collect();
-            let items = self.column(items.view(item).column(), &all);
+            let items = self.find(items.view(item).column(), &all);
             return Some(Column::List(offsets, self.lists.alloc(items)));
         }
         match data.kinds(slot, rows)? {
@@ -64,7 +75,7 @@ impl<'s> Scan<'s> {
             _ => return None,
         }
         let (base, fields) = data.patches(slot)?;
-        let own = |(k, c): (Text, _)| (k.as_str().into(), self.column(c, rows));
+        let own = |(k, c): (Text, _)| (k.as_str().into(), self.find(c, rows));
         let mut own: Vec<(Symbol, _)> = fields.into_iter().map(own).collect();
         own.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
         let len = data.len();

@@ -529,7 +529,7 @@ impl<'a> Runner<'a> {
                     inst.op,
                     Op::Branch(..) | Op::Iterate(_) | Op::Array(_) | Op::Object(_)
                 ) {
-                    self.row.reset(b, i);
+                    self.row.reset(i);
                 }
                 inst.op
                     .operands(|r| self.cells[r.index()] = self.vectors[r.index()].at(b, i));

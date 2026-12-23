@@ -67,14 +67,11 @@ impl Scope<'_> {
             nodes.bind(slot, local, slots, &mut aliases);
         }
         let mapping = slots.link_with(self.input, local, &aliases);
-        let mut root = (context && !program.local_stores() && program.writes().next().is_some())
-            .then_some(self.input);
+        let mut root =
+            (context && !program.local_stores() && program.writes()).then_some(self.input);
         let mut history = vec![];
         if self.nodes.is_some() || self.dollar.is_some() {
-            for dep in program.reads() {
-                let lane::Access::Read(s) = dep.access else {
-                    continue;
-                };
+            for s in program.reads() {
                 if s == Slot::ROOT {
                     root = Some(self.input);
                     dollar |= self.dollar.is_some();
@@ -116,11 +113,7 @@ impl Compiler {
         for code in self.code.iter().flatten() {
             let slots = code.slots();
             let step = &self.slots[list].step;
-            let mut reads = code.reads().filter_map(|d| match d.access {
-                lane::Access::Read(s) => Some(s),
-                _ => None,
-            });
-            if reads.any(|s| slots[s].step == *step) {
+            if code.reads().any(|s| slots[s].step == *step) {
                 for (scope, path) in slots.iter().skip(1) {
                     if matches!(path.step, Step::Scope) {
                         self.slots.adopt(item, scope, &slots.fields(scope))
@@ -150,10 +143,9 @@ impl Compiler {
         let mut projection = None;
         let mut ordered = false;
         let linked = self.code[id.0].as_ref().map_err(Clone::clone).map(|p| {
-            ordered = p.ordered_with_frozen_time();
+            ordered = p.ordered();
             self.effects += usize::from(p.draws());
             self.local_effects += usize::from(ordered);
-            self.isolate |= p.mutates_aliases();
             let links = scope.link(p, &mut self.slots);
             uses_dollar = links.dollar;
             reads_context = links.context;
@@ -275,22 +267,6 @@ impl Compiler {
                             }));
                         }
                     }
-                }
-            }
-        }
-        if predicates > 0 && mode == Mode::First {
-            for i in (1..cases.len()).rev() {
-                if cases[i]
-                    .tests
-                    .iter()
-                    .zip(&cases[i - 1].tests)
-                    .all(|(a, b)| match (a, b) {
-                        (None, None) => true,
-                        (Some(a), Some(b)) => a.predicate.is_some() && a.predicate == b.predicate,
-                        _ => false,
-                    })
-                {
-                    cases[i - 1].duplicates = cases[i].duplicates + 1
                 }
             }
         }

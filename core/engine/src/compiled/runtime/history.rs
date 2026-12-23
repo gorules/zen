@@ -212,11 +212,11 @@ impl lane::Records for Records<'_, '_> {
             let mut keys = vec![];
             let mut local = false;
             let mut history = false;
-            base.for_each_key(|name| {
-                local |= name == "$";
-                history |= name == "$nodes";
-                keys.push(Variable::String(name.into()));
-            });
+            for (name, _) in base.fields() {
+                local |= name.as_str() == "$";
+                history |= name.as_str() == "$nodes";
+                keys.push(Variable::String(name.as_str().into()));
+            }
             if self.history.is_some() && !history {
                 keys.push(Variable::String("$nodes".into()));
             }

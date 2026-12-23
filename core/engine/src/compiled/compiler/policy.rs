@@ -59,10 +59,10 @@ impl Program {
         let mut sources: Vec<_> = schema.entity_sources.iter().collect();
         sources.sort_by_key(|(name, _)| *name);
         let items: Vec<_> = sources.iter().map(|_| compiler.slots.scope()).collect();
-        let tables: Vec<_> = sources
+        let lists: Vec<_> = sources
             .iter()
             .zip(items)
-            .map(|((name, s), item)| Table {
+            .map(|((name, s), item)| EntityList {
                 path: s.path.clone(),
                 source: compiler.slots.intern(&s.path),
                 entity: compiler.slots.intern(name),
@@ -143,7 +143,7 @@ impl Program {
                 .filter(|r| !r.via_alias && !r.unresolved)
                 .map(|r| (r.path.clone(), compiler.slots.intern(&r.path)))
                 .collect();
-            let table = match rule.write_scope(&schema.classifier) {
+            let list = match rule.write_scope(&schema.classifier) {
                 WriteScope::Entity(entity) => sources.iter().position(|(name, _)| **name == entity),
                 _ => None,
             };
@@ -234,7 +234,7 @@ impl Program {
                     Op::Switch(switch)
                 }
             };
-            let member = table.map(|id| compiler.member(id, &tables[id], &mut op));
+            let member = list.map(|id| compiler.member(id, &lists[id], &mut op));
             compiler.optimize(&mut op);
             if let Op::Switch(s) = &mut op {
                 s.share();
@@ -249,16 +249,16 @@ impl Program {
                 operands,
             });
         }
-        let written: Vec<_> = (0..tables.len())
+        let written: Vec<_> = (0..lists.len())
             .filter(|&i| {
                 let mut members = blocks.iter().filter_map(|b| b.member.as_ref());
-                members.any(|m| m.table == i)
+                members.any(|m| m.list == i)
             })
             .collect();
-        for table in written.iter().map(|&i| &tables[i]) {
-            let fields = compiler.slots.fields(table.entity);
-            compiler.slots.adopt(table.item, table.entity, &fields);
-            compiler.widen(table.source, table.item);
+        for list in written.iter().map(|&i| &lists[i]) {
+            let fields = compiler.slots.fields(list.entity);
+            compiler.slots.adopt(list.item, list.entity, &fields);
+            compiler.widen(list.source, list.item);
         }
         let mut pools: Vec<_> = references.iter().map(|r| r.target.clone()).collect();
         pools.sort();
@@ -292,11 +292,6 @@ impl Program {
                 (count, true)
             }))
         };
-        compiler
-            .code
-            .iter_mut()
-            .flatten()
-            .for_each(lane::Program::detach);
         let body = Body::Policy(Policy {
             span,
             entry: key.into(),
@@ -305,7 +300,7 @@ impl Program {
             required,
             roots,
             blocks,
-            tables,
+            lists,
             written,
             pools,
             references,
@@ -366,8 +361,7 @@ impl Switch {
         let [field] = self.outputs.as_slice() else {
             return;
         };
-        let values = || self.cases.iter().flat_map(|c| &c.values).flatten();
-        if field.collect || values().any(|v| v.ordered) {
+        if field.collect || self.values().any(Expr::ordered) {
             return;
         }
         let mut seen = HashMap::default();
@@ -382,20 +376,6 @@ impl Switch {
     }
 }
 impl Op {
-    fn operands(&self, visit: impl FnMut(&Expr)) {
-        match self {
-            Self::Assign(items) => items.iter().map(|a| &a.source).for_each(visit),
-            Self::Assert(_, items) => items.iter().map(|a| &a.expr).for_each(visit),
-            Self::Switch(s) => (s.inputs.iter().filter_map(|i| i.source.as_ref()))
-                .chain(
-                    s.cases
-                        .iter()
-                        .flat_map(|c| c.tests.iter().chain(&c.values).flatten()),
-                )
-                .for_each(visit),
-            _ => {}
-        }
-    }
     fn targets(&mut self) -> Vec<&mut Target> {
         match self {
             Self::Assign(items) => items.list.iter_mut().map(|a| &mut a.target).collect(),
@@ -418,25 +398,19 @@ impl Compiler {
             Step::Scope => unreachable!(),
         }
     }
-    fn member(&mut self, id: usize, table: &Table, op: &mut Op) -> Member {
+    fn member(&mut self, id: usize, list: &EntityList, op: &mut Op) -> Member {
         let mut writes = vec![];
         for target in op.targets() {
-            target.slot = self.rebase(table.item, table.entity, target.slot);
+            target.slot = self.rebase(list.item, list.entity, target.slot);
             self.slots.collection(target.slot, std::iter::empty());
             writes.push(target.slot);
         }
-        let mut reads = vec![];
-        op.operands(|e| {
-            if let (Ok(map), Ok(code)) = (&e.linked, &self.code[e.id.0]) {
-                reads.extend(code.reads().filter_map(|d| match d.access {
-                    lane::Access::Read(s) => Some(map[s]),
-                    _ => None,
-                }))
-            }
-        });
-        let owner = table.owner.as_ref().map(|name| {
-            let parent = self.slots[table.source].parent;
-            (self.slots.field(table.entity, name), parent)
+        let reads: Vec<_> = (op.expressions())
+            .flat_map(|e| e.reads(&self.code))
+            .collect();
+        let owner = list.owner.as_ref().map(|name| {
+            let parent = self.slots[list.source].parent;
+            (self.slots.field(list.entity, name), parent)
         });
         let mut parents = vec![];
         let mut owners = vec![];
@@ -447,7 +421,7 @@ impl Compiler {
             if path.last() != Some(&Slot::ROOT) {
                 continue;
             }
-            if !path.contains(&table.entity) && !parents.contains(&slot) {
+            if !path.contains(&list.entity) && !parents.contains(&slot) {
                 parents.push(slot)
             }
             let Some((view, parent)) = owner else {
@@ -455,17 +429,17 @@ impl Compiler {
             };
             let read = if path.contains(&view) {
                 slot
-            } else if slot == table.entity || slot == Slot::ROOT {
+            } else if slot == list.entity || slot == Slot::ROOT {
                 view
             } else {
                 continue;
             };
-            let item = self.rebase(table.item, table.entity, read);
+            let item = self.rebase(list.item, list.entity, read);
             let source = self.rebase(parent, view, read);
             owners.push((read, item, source));
         }
         Member {
-            table: id,
+            list: id,
             parents,
             owners,
             writes,

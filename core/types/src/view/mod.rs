@@ -54,7 +54,7 @@ impl Kinds {
     pub const RECORD: Self = Self(8);
     pub const LIST: Self = Self(16);
     pub const ABSENT: Self = Self(3);
-    pub const PLAIN: Self = Self(20);
+    pub const FIELDLESS: Self = Self(20);
     pub const NESTED: Self = Self(24);
 
     pub fn has(self, any: Self) -> bool {
@@ -159,24 +159,6 @@ impl<'a> ValueRef<'a> {
             Self::Json(Value::Array(a)) => Some(a.len()),
             Self::Owned(Variable::Array(a)) => Some(a.borrow().len()),
             _ => None,
-        }
-    }
-    /// Enumerate present fields without materializing their values.
-    pub fn for_each_key(&self, mut visit: impl FnMut(&str)) {
-        self.visit_keys(&mut visit);
-    }
-    fn visit_keys(&self, visit: &mut dyn FnMut(&str)) {
-        match self {
-            Self::Record(c, row) => {
-                for (name, field) in &c.fields {
-                    if !matches!(field.at(*row), Self::Missing) {
-                        visit(name)
-                    }
-                }
-            }
-            Self::Json(Value::Object(map)) => map.keys().for_each(|k| visit(k)),
-            Self::Owned(Variable::Object(map)) => map.borrow().keys().for_each(|k| visit(k)),
-            _ => self.fields().iter().for_each(|(k, _)| visit(k)),
         }
     }
     pub fn fields(&self) -> Entries<'a> {
@@ -758,31 +740,6 @@ impl<'a> View<'a> {
     pub fn physical(self, row: usize) -> Option<usize> {
         let i = self.selection.index(row)?;
         (i < self.column.len()).then_some(i)
-    }
-    /// Returns None for a non-record scalar. The cached position is
-    /// validated on every row and may be reused with reordered records.
-    #[inline]
-    pub fn field(self, row: usize, key: &str, position: &mut usize) -> Option<ValueRef<'a>> {
-        let Some(i) = self.physical(row) else {
-            return Some(ValueRef::Missing);
-        };
-        match self.column {
-            Column::Any(values) => match &values[i] {
-                Variable::Object(o) => Some(
-                    o.borrow()
-                        .get_positioned(key, position)
-                        .cloned()
-                        .map(ValueRef::from)
-                        .unwrap_or_default(),
-                ),
-                Variable::Null => Some(ValueRef::Missing),
-                _ => None,
-            },
-            other => {
-                let v = other.at(i);
-                (v.is_record() || v.is_null()).then(|| v.field(key))
-            }
-        }
     }
     pub fn at(self, row: usize) -> ValueRef<'a> {
         self.physical(row)

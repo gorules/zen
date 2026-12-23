@@ -38,7 +38,8 @@ pub struct Entry {
     /// Rows with a matched rule or branch, next to its index in rules.
     pub matched: Vec<usize>,
     pub rules: Vec<usize>,
-    /// Rows which failed in this node or in a decision it called.
+    /// Rows which failed in this node or in a decision it called. A policy
+    /// block only names its own failures, not those of a block it needs.
     pub failed: Vec<usize>,
 }
 
@@ -74,8 +75,12 @@ impl Journal {
         self.current.replace(at)
     }
     pub(super) fn leave(&mut self, caller: Option<usize>, failed: impl Iterator<Item = usize>) {
-        if let Some(at) = std::mem::replace(&mut self.current, caller) {
-            self.entries[at].failed.extend(failed)
+        self.failed(failed);
+        self.current = caller
+    }
+    fn failed(&mut self, rows: impl Iterator<Item = usize>) {
+        if let Some(at) = self.current {
+            self.entries[at].failed.extend(rows)
         }
     }
     pub(super) fn matched(&mut self, row: usize, rules: impl IntoIterator<Item = usize>) {
@@ -83,6 +88,14 @@ impl Journal {
         for rule in rules {
             entry.matched.push(row);
             entry.rules.push(rule)
+        }
+    }
+}
+
+impl Frame<'_> {
+    pub(super) fn report(&self, rows: &[usize], cx: &mut Context) {
+        if let Some(journal) = cx.journal.as_deref_mut().filter(|_| self.failed > 0) {
+            journal.failed(rows.iter().copied().filter(|&r| !self.live(r)))
         }
     }
 }

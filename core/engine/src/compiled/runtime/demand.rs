@@ -1,6 +1,7 @@
 use super::*;
 use crate::compiled::wire::Json;
 use crate::policy::refs::Pools;
+use std::borrow::Cow;
 
 impl<'a> Frame<'a> {
     pub(super) fn admit(&mut self, p: &Policy, cx: &mut Context) {
@@ -151,9 +152,9 @@ impl<'a> Frame<'a> {
     ) {
         let b = &p.blocks[id.0];
         let seen = &mut visited[id.0];
-        let mut active = std::borrow::Cow::Borrowed(rows);
+        let mut active = Cow::Borrowed(rows);
         if self.failed != 0 || rows.iter().any(|&r| seen[r]) {
-            active = std::borrow::Cow::Owned(
+            active = Cow::Owned(
                 rows.iter()
                     .copied()
                     .filter(|&r| self.live(r) && !std::mem::replace(&mut seen[r], true))
@@ -178,14 +179,26 @@ impl<'a> Frame<'a> {
         if active.is_empty() {
             return;
         }
-        if let Some(journal) = cx.journal.as_deref_mut() {
+        let caller = cx.journal.as_deref_mut().and_then(|journal| {
             let rows = active.iter().copied();
-            journal.enter(Some(&b.owner.policy_path), &b.owner.block_id, rows);
+            journal.enter(Some(&b.owner.policy_path), &b.owner.block_id, rows)
+        });
+        match &b.member {
+            Some(member) => self.member(p, b, member, &active, visited, cx),
+            None => self.single(p, b, active, visited, cx),
         }
-        if let Some(member) = &b.member {
-            self.member(p, b, member, &active, visited, cx);
-            return;
+        if let Some(journal) = cx.journal.as_deref_mut() {
+            journal.leave(caller, std::iter::empty())
         }
+    }
+    fn single(
+        &mut self,
+        p: &Policy,
+        b: &Block,
+        mut active: Cow<[usize]>,
+        visited: &mut [Vec<bool>],
+        cx: &mut Context,
+    ) {
         let mut picks = if let Op::Switch(s) = &b.op {
             let picks = self.select(s, &active, Site::Policy(b), cx);
             self.conditional(p, s, &picks, &active, None, visited, cx);
@@ -197,6 +210,7 @@ impl<'a> Frame<'a> {
             vec![]
         };
         self.block(b, &active, &mut picks, cx);
+        self.report(&active, cx);
         if cx.options.trace {
             let notes = self.notes.take();
             let mut executions = Executions::new(p, b, &self.data, &picks, notes);
@@ -217,6 +231,7 @@ impl<'a> Frame<'a> {
         visited: &mut [Vec<bool>],
         cx: &mut Context,
     ) {
+        self.report(rows, cx);
         let mut waves: Vec<Vec<(BlockId, Vec<usize>)>> = Vec::new();
         let mut writers = Vec::new();
         for &r in rows.iter().filter(|r| self.live(**r)) {
@@ -290,12 +305,13 @@ impl<'a> Frame<'a> {
         self.bind(k, table, b, m, cx);
         self.data.lend(id, &mut self.members[k].frame.data);
         let mut picks = vec![];
+        let mut rows = Cow::Borrowed(rows);
         if let Op::Switch(s) = &b.op {
             let frame = &mut self.members[k].frame;
             picks = frame.select(s, &selected, Site::Policy(b), cx);
             self.data.lend(id, &mut frame.data);
             if frame.failed > 0 {
-                for &r in rows {
+                for &r in &*rows {
                     let span = spans(self, r);
                     let mut errors = self.members[k].frame.errors[span].iter_mut();
                     if let Some(err) = errors.find_map(Option::take) {
@@ -303,7 +319,10 @@ impl<'a> Frame<'a> {
                     }
                 }
             }
-            self.conditional(p, s, &picks, rows, Some(k), visited, cx);
+            self.conditional(p, s, &picks, &rows, Some(k), visited, cx);
+            if self.failed > 0 {
+                rows.to_mut().retain(|&r| self.live(r))
+            }
             self.bind(k, table, b, m, cx);
             self.data.lend(id, &mut self.members[k].frame.data);
         }
@@ -315,7 +334,7 @@ impl<'a> Frame<'a> {
         if cx.options.trace {
             let notes = state.frame.notes.take();
             let mut executions = Executions::new(p, b, &state.frame.data, &picks, notes);
-            for &r in rows {
+            for &r in &*rows {
                 let (span, single) = state.spans[r].clone();
                 let items: Vec<_> = span
                     .take_while(|&i| state.frame.live(i))
@@ -335,7 +354,7 @@ impl<'a> Frame<'a> {
         }
         self.data.lend(id, &mut state.frame.data);
         if state.frame.failed > 0 {
-            for &r in rows {
+            for &r in &*rows {
                 let span = spans(self, r);
                 let mut errors = self.members[k].frame.errors[span].iter_mut();
                 if let Some(err) = errors.find_map(Option::take) {
@@ -343,6 +362,7 @@ impl<'a> Frame<'a> {
                 }
             }
         }
+        self.report(&rows, cx);
         let escaped = self.data.items(id).escaped();
         for members in &mut self.members {
             members.release(

@@ -269,3 +269,29 @@ async fn rules_belong_to_the_policy_table_that_matched_them() {
     let inner = Case::entry(&session, &["inner"]);
     assert_eq!((&*inner.matched, &*inner.rules), (&[1, 2][..], &[0, 1][..]));
 }
+
+#[tokio::test]
+async fn a_failure_belongs_to_the_block_that_caused_it() {
+    let policy = json!({"blocks": [
+        {"id": "m", "type": "dataModel", "props": {"data": {"name": "order", "scope": "entity", "properties": [
+            {"id": "x", "name": "x", "type": "number"}, {"id": "s", "name": "s", "type": "string"},
+            {"id": "t", "name": "t", "type": "string"}]}}},
+        {"id": "rate", "type": "expression", "props": {"data": {"key": "order.rate", "value": "number(order.s)"}}},
+        {"id": "fee", "type": "decisionTable", "props": {"data": {
+            "hitPolicy": "first",
+            "rules": [{"_id": "a", "in": "> 5", "out": "number(order.t)"}, {"_id": "b", "in": "", "out": "order.rate"}],
+            "inputs": [{"id": "in", "name": "in", "field": "order.x"}],
+            "outputs": [{"id": "out", "name": "out", "field": "order.fee"}],
+        }}},
+    ]});
+    let program = Case::prepare(&[("main", policy)], &["order.fee".into()]).await;
+    let rows = [(1, "1", "-"), (1, "-", "1"), (9, "-", "-"), (9, "-", "2")];
+    let rows = rows.map(|(x, s, t)| json!({"order": {"x": x, "s": s, "t": t}}));
+    let mut session = program.session();
+    session.enable_journal(true);
+    session.run(&rows[..], Default::default()).await;
+    let failed: Vec<_> = (0..4).map(|row| session.error(row).is_some()).collect();
+    assert_eq!(failed, [false, true, true, false]);
+    assert_eq!(Case::entry(&session, &["rate"]).failed, [1]);
+    assert_eq!(Case::entry(&session, &["fee"]).failed, [2]);
+}

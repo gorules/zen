@@ -52,6 +52,15 @@ impl Tree<'_> {
     }
     pub fn check(session: &Session) -> Result<(), String> {
         let tree = Tree::from(session.columns());
+        for (key, field) in &tree.fields {
+            let alone = Tree::from(session.columns().field(key).ok_or(key.as_str())?);
+            for row in (0..session.len()).filter(|&row| session.error(row).is_none()) {
+                let (alone, field) = (alone.row(row), field.row(row));
+                if alone.as_ref().map(|v| v.to_value()) != field.as_ref().map(|v| v.to_value()) {
+                    return Err(format!("row {row} of {key}: {alone:?}, not {field:?}"));
+                }
+            }
+        }
         for row in 0..session.len() {
             let Ok(result) = session.result(row) else {
                 continue;

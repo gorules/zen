@@ -99,9 +99,29 @@ impl<'s> Series<'s> {
         let part = |(key, cells)| (key, self.part(None, cells));
         found.into_iter().map(part).collect()
     }
+    /// One of fields(), without collecting the others.
     pub fn field(&self, key: &str) -> Option<Self> {
-        let mut fields = self.fields().into_iter();
-        fields.find_map(|(k, field)| (k.as_str() == key).then_some(field))
+        if self.omit.is_some_and(|keys| keys.contains(&key)) {
+            return None;
+        }
+        let direct = self.borrowed.and_then(|column| match column {
+            Column::Computed(..) => column.field(key),
+            _ => None,
+        });
+        let mut field = match self.borrowed.and_then(Column::fields) {
+            Some(fields) => {
+                let (_, column) = fields.into_iter().find(|(k, _)| k.as_str() == key)?;
+                self.part(Some(column), vec![])
+            }
+            None => {
+                let cells = |row| self.at(row).field(key);
+                let cells = || (0..self.column().len()).map(cells).collect();
+                let field = self.part(direct, direct.map_or_else(cells, |_| vec![]));
+                Some(field).filter(|field| field.kinds() != Kinds::MISSING)?
+            }
+        };
+        field.nullless = self.merged;
+        Some(field)
     }
     /// Row i holds the items from offset i to offset i + 1.
     pub fn items(&self) -> (Cow<'s, [usize]>, Self) {

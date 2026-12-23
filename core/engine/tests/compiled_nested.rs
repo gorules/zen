@@ -208,9 +208,50 @@ async fn untouched_records_keep_their_nested_nulls() {
     let docs = [main, ("inner", "i>o", vec![])];
     agree(&docs, &rows, &expected).await;
 
-    let holes = Column::Nullable(&Column::I64(&[1, 2]), &[true, false]);
-    let plain = Columns::new(2).with("x", holes);
-    assert!(!Column::Struct(&plain).nested_nulls());
-    let deep = Columns::new(2).with("r", Column::Struct(&plain));
-    assert!(Column::Struct(&deep).nested_nulls());
+    let loose = [json!({"r": {"x": null}}), json!({"r": {"x": 1}})];
+    assert!(Column::Json(&loose).loose_nulls());
+    assert!(!Column::Json(&loose[1..]).loose_nulls());
+    let mixed = Columns::new(2).with("p", Column::Json(&loose));
+    assert!(Column::Struct(&mixed).loose_nulls());
+}
+
+#[tokio::test]
+async fn one_nested_null_leaves_the_other_rows_alone() {
+    let docs = [
+        (
+            "main",
+            "i>n n>m m>o",
+            vec![call("n", "inner", pass()), call("m", "inner", pass())],
+        ),
+        ("inner", "i>o", vec![]),
+    ];
+    let loader = Arc::new(MemoryLoader::default());
+    for (key, edges, nodes) in &docs {
+        loader.add(*key, graph(edges, nodes))
+    }
+    let engine = DecisionEngine::default().with_loader(loader);
+    let plan = engine.prepare("main", &[]).await.unwrap();
+    let valid = [true, true, false, true];
+    let numbers = Column::I64(&[1, 2, 3, 4]);
+    let deep = Columns::new(4).with("y", Column::Nullable(&numbers, &valid));
+    let nested = Columns::new(4)
+        .with("x", numbers)
+        .with("deep", Column::Struct(&deep));
+    let input = Columns::new(4).with("p", Column::Struct(&nested));
+    let rows: Vec<_> = (0..4)
+        .map(|i| json!({"p": {"x": i + 1, "deep": {"y": valid[i].then_some(i + 1)}}}))
+        .collect();
+    let mut run = plan.session();
+    run.enable_diagnostics(true);
+    for _ in 0..2 {
+        run.run(&input, Default::default()).await;
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(&json!(run.result(i).unwrap()), row)
+        }
+        run.run(&rows, Default::default()).await;
+        assert_eq!(run.diagnostics().unwrap().records, 1);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(&json!(run.result(i).unwrap()), row)
+        }
+    }
 }

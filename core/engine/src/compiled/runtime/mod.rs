@@ -115,15 +115,17 @@ impl<'a> Session<'a> {
         f.reset(n, options.trace);
         f.instrument(&mut cx);
         let rows = input.column();
-        if self.plan.isolate && !rows.flat_record() || self.plan.merges && rows.nested_nulls() {
+        let private = self.plan.isolate && !rows.flat_record();
+        if private || self.plan.merges && rows.loose_nulls() {
             let mut out = f.data.buffer();
-            out.values().extend((0..n).map(|i| {
-                Cell::from(match input.at(i) {
-                    Cell::Json(v) => Variable::from(v),
-                    v => v.materialize().deep_clone(),
-                })
+            let values = out.values();
+            values.extend((0..n).map(|i| match input.at(i) {
+                v if !private && !v.nested_nulls(0) => v,
+                Cell::Json(v) => Variable::from(v).into(),
+                v => v.materialize().deep_clone().into(),
             }));
-            cx.observe(|d| d.records += n);
+            let built = |v: &&Cell| matches!(v, Cell::Owned(_));
+            cx.observe(|d| d.records += values.iter().filter(built).count());
             f.publish(Slot::ROOT, out);
         } else {
             f.data.bind_view(Slot::ROOT, input)

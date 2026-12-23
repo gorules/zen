@@ -16,6 +16,7 @@ use crate::variable::{Variable, VariableMap};
 use rust_decimal::Decimal;
 use serde_json::Value;
 use smallvec::SmallVec;
+use std::cell::OnceCell;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -291,7 +292,25 @@ impl<'a> ValueRef<'a> {
             _ => false,
         }
     }
-    pub(super) fn nullable(&self) -> bool {
+    /// Merging a record over itself keeps its nulls, which only values
+    /// built once can tell apart from a merge with an equal record.
+    pub fn nested_nulls(&self, depth: usize) -> bool {
+        match self {
+            Self::Null => depth > 1,
+            Self::Json(v) => Self::json_nulls(v, depth),
+            Self::Owned(_) => false,
+            v => v.any_field(|_, v| v.nested_nulls(depth + 1)),
+        }
+    }
+    fn json_nulls(v: &Value, depth: usize) -> bool {
+        match v {
+            Value::Null => depth > 1,
+            Value::Object(o) => o.values().any(|v| Self::json_nulls(v, depth + 1)),
+            Value::Array(a) => a.iter().any(|v| Self::json_nulls(v, depth)),
+            _ => false,
+        }
+    }
+    fn nullable(&self) -> bool {
         let fields = self.fields();
         fields.iter().any(|(_, v)| v.is_null() || v.nullable())
     }
@@ -329,10 +348,8 @@ impl<'a> ValueRef<'a> {
                 omit,
             ),
             Self::Owned(v) if omit.is_none() || !v.is_array() => v.clone(),
-            Self::Record(c, row) => Self::record(
-                c.fields.iter().map(|(k, col)| (k.clone(), col.at(*row))),
-                omit,
-            ),
+            Self::Record(c, row) if omit.is_none() && c.nullable() => c.kept(*row),
+            Self::Record(c, row) => c.record(*row, omit),
             list => Variable::from_array(
                 (0..list.list_len().unwrap_or(0))
                     .map(|i| list.element(i).build(omit))
@@ -436,32 +453,32 @@ impl<'a> Column<'a> {
         }
         matches!(self,Self::Struct(c) if c.fields.iter().all(|(_,v)| scalar(*v)))
     }
-    /// Merging a record over itself keeps its nulls, which only values
-    /// built once can tell apart from a merge with an equal record.
-    pub fn nested_nulls(self) -> bool {
-        fn json(v: &Value, depth: usize) -> bool {
-            match v {
-                Value::Null => depth > 1,
-                Value::Object(o) => o.values().any(|v| json(v, depth + 1)),
-                Value::Array(a) => a.iter().any(|v| json(v, depth)),
-                _ => false,
-            }
+    /// Does a row hold nulls in a record that is not built once for all
+    /// readers? Columns keep theirs.
+    pub fn loose_nulls(self) -> bool {
+        self.loose(0)
+    }
+    fn loose(self, depth: usize) -> bool {
+        match self {
+            Self::Struct(c) => c.fields.iter().any(|(_, v)| v.loose(depth + 1)),
+            Self::List(_, v)
+            | Self::Dictionary(_, v)
+            | Self::Nullable(v, _)
+            | Self::Present(v, _) => v.loose(depth),
+            Self::Json(v) => v.iter().any(|v| ValueRef::json_nulls(v, depth)),
+            Self::Refs(v) => v.iter().any(|v| v.nested_nulls(depth)),
+            _ => false,
         }
-        fn nulls(c: Column<'_>, depth: usize) -> bool {
-            match c {
-                Column::Struct(c) => c.fields.iter().any(|(_, v)| nulls(*v, depth + 1)),
-                Column::Nullable(v, valid) => {
-                    depth > 1 && valid.contains(&false) || nulls(*v, depth)
-                }
-                Column::Present(v, _) | Column::Dictionary(_, v) | Column::List(_, v) => {
-                    nulls(*v, depth)
-                }
-                Column::Json(v) => v.iter().any(|v| json(v, depth)),
-                Column::Refs(v) => v.iter().any(|v| v.any_field(|_, v| v.nullable())),
-                _ => false,
-            }
+    }
+    fn nullable(self) -> bool {
+        match self {
+            Self::Struct(c) => c.nullable(),
+            Self::Nullable(v, valid) => valid.contains(&false) || v.nullable(),
+            Self::Dictionary(_, v) | Self::Present(v, _) => v.nullable(),
+            Self::Native(_) => true,
+            Self::List(..) | Self::Groups(..) | Self::Utf8(..) => false,
+            _ => !self.primitive(),
         }
-        nulls(self, 0)
     }
     pub fn plain(self) -> bool {
         match self {
@@ -552,13 +569,34 @@ impl<'a> Column<'a> {
 pub struct Columns<'a> {
     len: usize,
     fields: Vec<(Symbol, Column<'a>)>,
+    nullable: OnceCell<bool>,
+    kept: OnceCell<Box<[OnceCell<Variable>]>>,
 }
 impl<'a> Columns<'a> {
     pub fn new(len: usize) -> Self {
         Self {
             len,
             fields: Vec::new(),
+            nullable: OnceCell::new(),
+            kept: OnceCell::new(),
         }
+    }
+    fn nullable(&self) -> bool {
+        let null = |(_, v): &(_, Column)| v.nullable();
+        *self.nullable.get_or_init(|| self.fields.iter().any(null))
+    }
+    fn record(&self, row: usize, omit: Omit) -> Variable {
+        let fields = self.fields.iter();
+        ValueRef::record(fields.map(|(k, v)| (k.clone(), v.at(row))), omit)
+    }
+    /// The same object for every reader, if the row holds a null.
+    fn kept(&self, row: usize) -> Variable {
+        if !ValueRef::Record(self, row).nullable() {
+            return self.record(row, None);
+        }
+        let rows = || (0..self.len).map(|_| OnceCell::new()).collect();
+        let cell = &self.kept.get_or_init(rows)[row];
+        cell.get_or_init(|| self.record(row, None)).clone()
     }
     pub fn len(&self) -> usize {
         self.len
@@ -567,6 +605,8 @@ impl<'a> Columns<'a> {
         self.len == 0
     }
     pub fn with(mut self, key: &str, column: Column<'a>) -> Self {
+        self.nullable.take();
+        self.kept.take();
         if let Some((_, c)) = self.fields.iter_mut().find(|(k, _)| k.as_str() == key) {
             *c = column;
         } else {

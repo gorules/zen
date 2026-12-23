@@ -5,7 +5,7 @@ use crate::variable::{Variable, VariableMap};
 use rust_decimal::Decimal;
 use smallvec::SmallVec;
 use std::borrow::Cow;
-use std::cell::OnceCell;
+use std::cell::{LazyCell, OnceCell};
 use std::rc::Rc;
 
 #[derive(Default, Debug)]
@@ -1084,14 +1084,18 @@ impl<'a> Storage<'a> {
         let whole = rows.len() == self.rows && rows.iter().copied().eq(0..self.rows);
         if (whole || !self.stored(target)) && value.index() < target.index() {
             let next = self.reader(value);
-            let kinds = next.kinds(rows);
-            let nested = || {
-                let prior = prior.map(|p| self.reader(p)).unwrap_or_default();
-                let both = |&r: &usize| next.observe(r).is_record() && prior.observe(r).is_record();
-                prior.kinds(rows).has(Kinds::RECORD) && rows.iter().any(both)
+            let prior = LazyCell::new(|| prior.map(|p| self.reader(p)).unwrap_or_default());
+            let clash = |&r: &usize| {
+                let v = next.observe(r);
+                v.is_null() || v.is_record() && prior.observe(r).is_record()
             };
-            if !kinds.has(Kinds::ABSENT) && !(kinds.has(Kinds::RECORD) && nested()) {
-                drop(next);
+            let settled = || {
+                let kinds = next.kinds(rows);
+                let nested = || prior.kinds(rows).has(Kinds::RECORD) && rows.iter().any(clash);
+                !kinds.has(Kinds::ABSENT) && !(kinds.has(Kinds::RECORD) && nested())
+            };
+            if !rows.first().is_some_and(clash) && (rows.len() == 1 || settled()) {
+                drop((prior, next));
                 return self.forward(target, value);
             }
         }

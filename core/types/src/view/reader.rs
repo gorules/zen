@@ -95,6 +95,7 @@ impl<'s, 'a> Reader<'s, 'a> {
             _ => self.direct().and_then(|c| match c {
                 _ if rows.iter().any(|&r| r >= c.len()) => None,
                 Column::Struct(_) => Some(Kinds::RECORD),
+                Column::Refs(v) => Some(rows.iter().map(|&r| v[r].kind()).collect()),
                 _ => c.primitive().then_some(Kinds::SCALAR),
             }),
         };

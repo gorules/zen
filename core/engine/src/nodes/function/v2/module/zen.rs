@@ -18,6 +18,7 @@ pub(crate) struct ZenListener {
     pub loader: DynamicLoader,
     pub custom_node: DynamicCustomNode,
     pub http_handler: DynamicHttpHandler,
+    pub limited: bool,
 }
 
 impl RuntimeListener for ZenListener {
@@ -29,6 +30,7 @@ impl RuntimeListener for ZenListener {
         let loader = self.loader.clone();
         let custom_node = self.custom_node.clone();
         let http_handler = self.http_handler.clone();
+        let limited = self.limited;
 
         Box::pin(async move {
             if event != RuntimeEvent::Startup {
@@ -75,6 +77,7 @@ impl RuntimeListener for ZenListener {
                                         loader: loader.clone(),
                                         custom_node: custom_node.clone(),
                                         http_handler: http_handler.clone(),
+                                        limited,
                                         ..Default::default()
                                     },
                                 })

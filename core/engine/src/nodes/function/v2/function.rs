@@ -3,18 +3,27 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use crate::nodes::function::v2::error::{FunctionError, FunctionResult, ResultExt};
+use crate::nodes::function::v2::limits::Limits;
 use crate::nodes::function::v2::listener::{RuntimeEvent, RuntimeListener};
 use crate::nodes::function::v2::module::console::{Console, Log};
 use crate::nodes::function::v2::module::ModuleLoader;
 use crate::nodes::function::v2::serde::{JsValue, JsValueWithNodes};
-use rquickjs::promise::MaybePromise;
-use rquickjs::{async_with, AsyncContext, AsyncRuntime, CatchResultExt, Ctx, Module, Object};
+use rquickjs::prelude::This;
+use rquickjs::promise::{MaybePromise, PromiseState};
+use rquickjs::{
+    async_with, AsyncContext, AsyncRuntime, CatchResultExt, Ctx, Error, Module, Object, Persistent,
+    Value,
+};
 use serde::{Deserialize, Serialize};
+use std::future::poll_fn;
+use std::rc::Rc;
+use std::task::Poll;
 use zen_expression::variable::{ToVariable, Variable};
 
 pub(crate) use zen_engine_bytecode::Bytecode;
 pub struct FunctionConfig {
     pub(crate) listeners: Option<Vec<Box<dyn RuntimeListener>>>,
+    pub(crate) limited: bool,
 }
 
 pub struct Function {
@@ -22,7 +31,10 @@ pub struct Function {
     ctx: AsyncContext,
     listeners: Vec<Box<dyn RuntimeListener>>,
     module_loader: ModuleLoader,
+    limits: Option<Rc<Limits>>,
 }
+
+type Kept = Persistent<Value<'static>>;
 
 impl Debug for Function {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
@@ -30,19 +42,34 @@ impl Debug for Function {
     }
 }
 
+impl Drop for Function {
+    fn drop(&mut self) {
+        self.limits.iter().for_each(|limits| limits.close());
+    }
+}
+
 impl Function {
     pub async fn create<'js>(config: FunctionConfig) -> FunctionResult<Self> {
         let module_loader = ModuleLoader::new();
-        let rt = Arc::new(AsyncRuntime::new()?);
+        let limits = config.limited.then(Limits::new);
+        let rt = Arc::new(match &limits {
+            Some(limits) => AsyncRuntime::new_with_alloc(limits.heap())?,
+            None => AsyncRuntime::new()?,
+        });
 
         rt.set_loader(module_loader.clone(), module_loader.clone())
             .await;
 
         let ctx = AsyncContext::full(&rt).await?;
+        if let Some(limits) = &limits {
+            rt.set_interrupt_handler(Some(limits.interrupt())).await;
+            ctx.with(|ctx| limits.attach(&ctx)).await;
+        }
         let this = Self {
             rt,
             ctx,
             module_loader,
+            limits,
             listeners: config.listeners.unwrap_or_default(),
         };
 
@@ -73,6 +100,10 @@ impl Function {
 
     pub fn runtime(&self) -> &AsyncRuntime {
         &self.rt
+    }
+
+    pub(crate) fn limits(&self) -> Option<&Rc<Limits>> {
+        self.limits.as_ref()
     }
 
     pub fn suggest_module_name<'a>(&self, name: &str, source: &str) -> String {
@@ -115,26 +146,85 @@ impl Function {
         Ok(code.is_some())
     }
 
-    pub(super) async fn reset(&self, ctx: &Ctx<'_>) -> FunctionResult {
-        self.dispatch_event_inner(ctx, RuntimeEvent::SoftReset)
-            .await
+    pub(super) async fn reset(&self) -> FunctionResult {
+        self.dispatch_event(RuntimeEvent::SoftReset).await
     }
 
-    pub(super) async fn invoke<'js>(
-        ctx: &Ctx<'js>,
-        handler: rquickjs::Function<'js>,
+    async fn settle(&self, limits: &Limits, value: &Kept) -> FunctionResult {
+        let step = |ctx: Ctx| {
+            let promise = MaybePromise::from_value(value.clone().restore(&ctx)?);
+            if promise.state() == PromiseState::Pending {
+                while limits.exceeded().is_none() && ctx.execute_pending_job() {}
+            }
+            rquickjs::Result::Ok(promise.state() != PromiseState::Pending)
+        };
+        loop {
+            let settled = self.ctx.with(step).await?;
+            limits.check()?;
+            if settled {
+                return Ok(());
+            }
+            if let Ok(true) = self.rt.execute_pending_job().await {
+                continue;
+            }
+            if !self.rt.is_job_pending().await {
+                return Err(FunctionError::Caught("promise never settles".into()));
+            }
+            limits.pause();
+            let mut woken = false;
+            poll_fn(|_| match std::mem::replace(&mut woken, true) {
+                true => Poll::Ready(()),
+                false => Poll::Pending,
+            })
+            .await;
+            limits.resume();
+        }
+    }
+
+    pub(super) async fn import(&self, limits: &Limits, name: &str) -> FunctionResult<Kept> {
+        self.reset().await?;
+        let import = |ctx: Ctx| -> FunctionResult<Kept> {
+            let module = Module::import(&ctx, name).catch(&ctx)?;
+            Ok(Persistent::save(&ctx, module.into_value()))
+        };
+        limits.import_started();
+        let module = self.ctx.with(import).await?;
+        self.settle(limits, &module).await?;
+        limits.import_settled();
+        Ok(module)
+    }
+
+    pub(super) async fn invoke(
+        &self,
+        limits: &Limits,
         data: JsValueWithNodes,
+        handler: impl for<'js> FnOnce(&Ctx<'js>) -> rquickjs::Result<rquickjs::Function<'js>>,
     ) -> FunctionResult<HandlerResponse> {
-        let handler_promise: MaybePromise = handler.call((data, 5)).catch(ctx)?;
-        let handler_result = handler_promise.into_future::<JsValue>().await.catch(ctx)?;
-
-        let console = Console::from_context(ctx).or_throw(ctx)?;
-        let logs = console.logs.into_inner();
-
-        Ok(HandlerResponse {
-            data: handler_result.0,
-            logs,
-        })
+        let call = |ctx: Ctx| -> FunctionResult<Kept> {
+            let value: Value = handler(&ctx).catch(&ctx)?.call((data, 5)).catch(&ctx)?;
+            if let Some(promise) = value
+                .as_promise()
+                .filter(|p| p.state() == PromiseState::Pending)
+            {
+                let settled = rquickjs::Function::new(ctx.clone(), || {}).catch(&ctx)?;
+                let then = promise.then().catch(&ctx)?;
+                then.call::<_, ()>((This(promise.clone()), settled.clone(), settled))
+                    .catch(&ctx)?;
+            }
+            Ok(Persistent::save(&ctx, value))
+        };
+        let value = self.ctx.with(call).await?;
+        self.settle(limits, &value).await?;
+        let convert = |ctx: Ctx| -> FunctionResult<HandlerResponse> {
+            let value = MaybePromise::from_value(value.restore(&ctx)?);
+            let data: JsValue = value.finish().catch(&ctx)?;
+            let logs = Console::from_context(&ctx)
+                .or_throw(&ctx)?
+                .logs
+                .into_inner();
+            Ok(HandlerResponse { data: data.0, logs })
+        };
+        self.ctx.with(convert).await
     }
 
     pub(crate) async fn call_handler(
@@ -142,11 +232,34 @@ impl Function {
         name: &str,
         data: JsValueWithNodes,
     ) -> FunctionResult<HandlerResponse> {
+        if let Some(limits) = &self.limits {
+            let module = self.import(limits, name).await?;
+            return self
+                .invoke(limits, data, |ctx| {
+                    let module = module.restore(ctx)?.into_promise();
+                    module
+                        .ok_or(Error::Unknown)?
+                        .finish::<Object>()?
+                        .get("handler")
+                })
+                .await;
+        }
+
         let k: FunctionResult<HandlerResponse> = async_with!(&self.ctx => |ctx| {
-            self.reset(&ctx).await?;
+            self.dispatch_event_inner(&ctx, RuntimeEvent::SoftReset).await?;
 
             let m: Object = Module::import(&ctx, name).catch(&ctx)?.into_future().await.catch(&ctx)?;
-            Self::invoke(&ctx, m.get("handler").catch(&ctx)?, data).await
+            let handler: rquickjs::Function = m.get("handler").catch(&ctx)?;
+            let handler_promise: MaybePromise = handler.call((data, 5)).catch(&ctx)?;
+            let handler_result = handler_promise.into_future::<JsValue>().await.catch(&ctx)?;
+
+            let console = Console::from_context(&ctx).or_throw(&ctx)?;
+            let logs = console.logs.into_inner();
+
+            Ok(HandlerResponse {
+                data: handler_result.0,
+                logs,
+            })
         })
         .await;
 

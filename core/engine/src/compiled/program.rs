@@ -44,6 +44,7 @@ impl Host {
             custom_node: self.custom_node.clone(),
             http_handler: self.http_handler.clone(),
             stripped_functions: self.stripped_functions.clone(),
+            limited: true,
             ..Default::default()
         }
     }

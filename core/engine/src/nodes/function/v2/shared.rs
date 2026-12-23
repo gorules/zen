@@ -16,7 +16,7 @@ use std::pin::pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Poll;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use zen_types::decision::FunctionContent;
 
 type Context = NodeContext<FunctionContent, FunctionV2Trace>;
@@ -119,6 +119,7 @@ impl SharedRealm {
     async fn seal(&self, ctx: &Context) -> FunctionResult<Function> {
         let function = Function::create(FunctionConfig {
             listeners: Some(vec![Box::new(ConsoleListener)]),
+            limited: true,
         })
         .await?;
         function
@@ -156,32 +157,29 @@ impl SharedRealm {
         stateless: Option<u32>,
     ) -> Option<HandlerResponse> {
         let function = self.function.as_ref()?;
-        let limit = Self::BUDGET.min(Duration::from_millis(ctx.config.function_timeout_millis));
-        let start = Instant::now();
-        function
-            .runtime()
-            .set_interrupt_handler(Some(Box::new(move || start.elapsed() > limit)))
-            .await;
+        let limits = function.limits()?;
+        limits.start(Self::BUDGET.min(Duration::from_millis(ctx.config.function_timeout_millis)));
         FunctionV2NodeHandler
             .attach_globals(function, ctx)
             .await
             .ok()?;
         let this = &self;
         let response: Poll<FunctionResult<_>> = {
-            let mut call = pin!(async_with!(function.context() => |js| {
-                function.reset(&js).await?;
+            let mut call = pin!(async {
+                function.reset().await?;
                 this.watch.running.set(true);
-                let handler = this.handler(&js, code, stateless)?;
                 let data = JsValueWithNodes(JsValue(ctx.input.clone()));
-                Function::invoke(&js, handler, data).await
-            }));
+                function
+                    .invoke(limits, data, |js| this.handler(js, code, stateless))
+                    .await
+            });
             poll_fn(|cx| Poll::Ready(call.as_mut().poll(cx))).await
         };
         let Poll::Ready(response) = response else {
             return None;
         };
         self.watch.running.set(false);
-        let refused = self.watch.refused.take() || start.elapsed() > limit;
+        let refused = self.watch.refused.take() || limits.exceeded().is_some();
         if function.runtime().is_job_pending().await {
             return None;
         }
@@ -205,10 +203,14 @@ impl SharedRealm {
         let module = code.load(js.clone())?;
         let freeze: JsFunction = js.globals().get::<_, Object>("Object")?.get("freeze")?;
         freeze.call::<_, ()>((module.meta()?,))?;
+        let function = self.function.as_ref();
+        let limits = function.and_then(Function::limits).ok_or(Error::Unknown)?;
+        limits.import_started();
         let (module, ready) = module.eval()?;
         if ready.state() != PromiseState::Resolved || js.execute_pending_job() {
             return Err(Error::WouldBlock);
         }
+        limits.import_settled();
         let handler = module.namespace()?.get("handler")?;
         match stateless {
             Some(id) => handlers.call((id, handler)),

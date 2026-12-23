@@ -20,6 +20,7 @@ pub struct NodeHandlerExtensions {
     pub(crate) loader: DynamicLoader,
     pub(crate) custom_node: DynamicCustomNode,
     pub(crate) http_handler: DynamicHttpHandler,
+    pub(crate) limited: bool,
     pub(crate) compiled_cache: Option<Arc<OpcodeCache>>,
     pub(crate) stripped_functions: Option<Arc<ahash::HashMap<Arc<str>, Arc<str>>>>,
     pub(crate) dt_indexes: Option<Arc<ahash::HashMap<Arc<str>, TableIndex>>>,
@@ -37,6 +38,7 @@ impl Default for NodeHandlerExtensions {
             stripped_functions: None,
             dt_indexes: None,
             http_handler: None,
+            limited: false,
         }
     }
 }
@@ -46,6 +48,7 @@ impl NodeHandlerExtensions {
         self.function_runtime
             .get_or_try_init(|| {
                 Function::create(FunctionConfig {
+                    limited: self.limited,
                     listeners: Some(vec![
                         Box::new(ConsoleListener),
                         Box::new(HttpListener {
@@ -55,6 +58,7 @@ impl NodeHandlerExtensions {
                             loader: self.loader.clone(),
                             custom_node: self.custom_node.clone(),
                             http_handler: self.http_handler.clone(),
+                            limited: self.limited,
                         }),
                     ]),
                 })

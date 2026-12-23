@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use crate::nodes::definition::NodeHandler;
 use crate::nodes::function::v1::runtime::create_runtime;
 use crate::nodes::function::v1::script::Script;
+use crate::nodes::function::v2::limits::Limits;
 use crate::nodes::result::NodeResult;
 use crate::nodes::{NodeContext, NodeContextExt};
 use serde_json::Value;
@@ -24,10 +25,15 @@ impl NodeHandler for FunctionV1NodeHandler {
 
     async fn handle(&self, ctx: NodeContext<Self::NodeData, Self::TraceData>) -> NodeResult {
         let start = Instant::now();
-        let runtime = create_runtime().node_context_message(&ctx, "Failed to create JS Runtime")?;
-        let interrupt_handler = Box::new(move || start.elapsed() > MAX_DURATION);
-
-        runtime.set_interrupt_handler(Some(interrupt_handler));
+        let limits = ctx.extensions.limited.then(Limits::new);
+        let runtime = create_runtime(limits.as_ref())
+            .node_context_message(&ctx, "Failed to create JS Runtime")?;
+        if let Some(limits) = &limits {
+            limits.start(MAX_DURATION);
+        } else {
+            let interrupt_handler = Box::new(move || start.elapsed() > MAX_DURATION);
+            runtime.set_interrupt_handler(Some(interrupt_handler));
+        }
 
         let mut script = Script::new(runtime.clone());
         let result_response = script.call(ctx.node.deref(), &ctx.input_with_nodes()).await;

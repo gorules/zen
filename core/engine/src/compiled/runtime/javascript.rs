@@ -1,9 +1,10 @@
 use super::*;
-use crate::nodes::function::v2::{module::console::Log, serde::JsValue, FunctionV2Trace};
-use rquickjs::{
-    prelude::Func, Array, CatchResultExt, Context as JsContext, Function, Object, Promise, Runtime,
+use crate::nodes::function::v2::{
+    limits::Limits, module::console::Log, serde::JsValue, FunctionV2Trace,
 };
-use std::cell::Cell as Local;
+use rquickjs::{
+    prelude::Func, Array, CatchResultExt, Context as JsContext, Function, Object, Promise,
+};
 use std::rc::Rc;
 use std::time::Duration;
 use zen_expression::variable::ToVariable;
@@ -12,38 +13,27 @@ use zen_expression::variable::ToVariable;
 // live in the realm itself, never past the lifetime of its runtime.
 pub(super) struct Realm {
     ctx: JsContext,
-    _rt: Runtime,
-    deadline: Rc<Local<Option<Instant>>>,
+    limits: Rc<Limits>,
 }
 const WRAPPER: &str = r#"(async (fn, inputs, timer) => {
     const results = [];
     for (let i = 0; i < inputs.length; ++i) {
-        timer(true);
+        timer();
         try { results.push([true, await fn(inputs[i], 5)]); }
         catch (e) { results.push([false, String(e)]); }
-        finally { timer(false); }
     }
     return results;
 })"#;
 
 impl Realm {
     fn new() -> rquickjs::Result<Self> {
-        let rt = Runtime::new()?;
-        let deadline = Rc::new(Local::new(None::<Instant>));
-        let clock = deadline.clone();
-        rt.set_interrupt_handler(Some(Box::new(move || {
-            clock.get().is_some_and(|d| Instant::now() > d)
-        })));
-        let ctx = JsContext::full(&rt)?;
+        let limits = Limits::new();
+        let ctx = JsContext::full(&limits.runtime()?)?;
         ctx.with(|ctx| {
             let wrapper: Function = ctx.eval(WRAPPER)?;
             ctx.globals().set("batch", wrapper)
         })?;
-        Ok(Self {
-            ctx,
-            _rt: rt,
-            deadline,
-        })
+        Ok(Self { ctx, limits })
     }
     fn run(
         &self,
@@ -80,14 +70,8 @@ impl Realm {
                     }
                     args.set(i, arg)?;
                 }
-                let deadline = self.deadline.clone();
-                let timer = Func::from(move |running: bool| {
-                    deadline.set(running.then(|| {
-                        Instant::now()
-                            .checked_add(timeout)
-                            .unwrap_or_else(Instant::now)
-                    }))
-                });
+                let limits = self.limits.clone();
+                let timer = Func::from(move || limits.start(timeout));
                 if let Some(d) = metrics {
                     d.wrappers += 1
                 }
@@ -95,6 +79,7 @@ impl Realm {
                 let results: Array = promise.finish()?;
                 let mut output = Vec::with_capacity(count);
                 for i in 0..count {
+                    self.limits.start(timeout);
                     let item: Array = results.get(i)?;
                     let value = if item.get::<bool>(0)? {
                         item.get::<JsValue>(1)
@@ -108,9 +93,7 @@ impl Realm {
                 }
                 Ok(output)
             };
-            let result = execute().ok();
-            self.deadline.set(None);
-            result
+            execute().ok()
         })
     }
 }

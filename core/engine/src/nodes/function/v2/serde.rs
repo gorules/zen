@@ -1,5 +1,6 @@
 use crate::decision_graph::cleaner::ZEN_RESERVED_PROPERTIES;
 use crate::nodes::function::v2::error::ResultExt;
+use crate::nodes::function::v2::limits::Limits;
 use nohash_hasher::BuildNoHashHasher;
 use rquickjs::{Ctx, FromJs, Function, IntoJs, JsLifetime, Type, Value as QValue};
 use rust_decimal::prelude::ToPrimitive;
@@ -35,26 +36,30 @@ impl<'js> FromJs<'js> for JsValue {
                 )
                 .or_throw_msg(ctx, "failed to convert to number")?,
             ),
-            Type::String => Variable::String(
-                v.into_string()
+            Type::String => {
+                let text = v
+                    .into_string()
                     .map(|s| s.to_string().ok())
                     .flatten()
-                    .map(|s| zen_types::symbol::Symbol::from(s.as_str()))
-                    .or_throw_msg(ctx, "failed to convert to string")?,
-            ),
-            Type::Array => {
+                    .or_throw_msg(ctx, "failed to convert to string")?;
+                Limits::charge(ctx, text.len())?;
+
+                Variable::String(zen_types::symbol::Symbol::from(text.as_str()))
+            }
+            Type::Array => Limits::nested(ctx, || {
                 let arr = v
                     .into_array()
                     .or_throw_msg(ctx, "failed to convert to array")?;
+                Limits::charge_array(ctx, &arr, size_of::<Variable>())?;
 
                 let mut js_arr = Vec::with_capacity(arr.len());
                 for x in arr.into_iter() {
                     js_arr.push(JsValue::from_js(ctx, x?)?.0)
                 }
 
-                Variable::from_array(js_arr)
-            }
-            Type::Object => {
+                Ok(Variable::from_array(js_arr))
+            })?,
+            Type::Object => Limits::nested(ctx, || {
                 let object = v
                     .into_object()
                     .or_throw_msg(ctx, "failed to convert to object")?;
@@ -72,8 +77,10 @@ impl<'js> FromJs<'js> for JsValue {
                     );
                 }
 
-                Variable::from_object(js_object)
-            }
+                Limits::charge(ctx, js_object.len() * size_of::<(usize, Variable)>())?;
+
+                Ok(Variable::from_object(js_object))
+            })?,
             Type::Exception => {
                 let exception = v
                     .into_exception()
@@ -91,7 +98,7 @@ impl<'js> FromJs<'js> for JsValue {
             Type::Unknown => json!("[Unknown]").into(),
             Type::Promise => {
                 let promise = v.into_promise().or_throw(ctx)?;
-                let val: JsValue = promise.finish()?;
+                let val: JsValue = Limits::nested(ctx, || Limits::finish(ctx, &promise))?;
                 val.0
             }
         };
@@ -224,6 +231,7 @@ impl<'r, 'js> JsConverter<'r, 'js> {
 
 pub(crate) mod rquickjs_conv {
     use crate::nodes::function::v2::error::ResultExt;
+    use crate::nodes::function::v2::limits::Limits;
     use crate::nodes::function::v2::serde::QValue;
     use rquickjs::{Ctx, FromJs, IntoJs, Type};
 
@@ -267,20 +275,22 @@ pub(crate) mod rquickjs_conv {
                         .or_throw_msg(ctx, "failed to convert to string")?
                         .to_string()
                         .or_throw_msg(ctx, "failed to get string value")?;
+                    Limits::charge(ctx, str_val.len())?;
                     serde_json::Value::String(str_val)
                 }
-                Type::Array => {
+                Type::Array => Limits::nested(ctx, || {
                     let arr = value
                         .into_array()
                         .or_throw_msg(ctx, "failed to convert to array")?;
+                    Limits::charge_array(ctx, &arr, size_of::<serde_json::Value>())?;
                     let mut json_arr = Vec::with_capacity(arr.len());
                     for item in arr.into_iter() {
                         let item_val = item.or_throw(ctx)?;
                         json_arr.push(JsonValue::from_js(ctx, item_val).or_throw(ctx)?.0);
                     }
-                    serde_json::Value::Array(json_arr)
-                }
-                Type::Object => {
+                    Ok(serde_json::Value::Array(json_arr))
+                })?,
+                Type::Object => Limits::nested(ctx, || {
                     let obj = value
                         .into_object()
                         .or_throw_msg(ctx, "failed to convert to object")?;
@@ -289,11 +299,12 @@ pub(crate) mod rquickjs_conv {
                         let (key, val) = prop.or_throw(ctx)?;
                         json_obj.insert(key, JsonValue::from_js(ctx, val).or_throw(ctx)?.0);
                     }
-                    serde_json::Value::Object(json_obj)
-                }
+                    Limits::charge(ctx, json_obj.len() * size_of::<serde_json::Value>())?;
+                    Ok(serde_json::Value::Object(json_obj))
+                })?,
                 Type::Promise => {
                     let promise = value.into_promise().or_throw(ctx)?;
-                    let val: JsonValue = promise.finish()?;
+                    let val: JsonValue = Limits::nested(ctx, || Limits::finish(ctx, &promise))?;
                     val.0
                 }
                 _ => serde_json::Value::Null,

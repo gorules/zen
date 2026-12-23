@@ -1,5 +1,9 @@
 //! Compile-only QuickJS modules. No deserializer or external bytecode input.
+use rquickjs::allocator::{Allocator, RustAllocator};
 use rquickjs::{CatchResultExt, Ctx, Module};
+use std::cell::Cell;
+use std::ptr::null_mut;
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// The bytes never cross the public API. Only this build of QuickJS
@@ -30,5 +34,77 @@ impl Bytecode {
         // SAFETY: private, unchanged Module::write output, same process,
         // same engine and endianness. No user-supplied byte buffers.
         unsafe { Module::load(ctx, &self.bytes) }
+    }
+}
+
+pub struct Heap {
+    usage: Rc<Usage>,
+    limit: usize,
+    kept: Vec<*mut u8>,
+}
+#[derive(Default)]
+pub struct Usage {
+    pub bytes: Cell<usize>,
+    pub keep_freed: Cell<bool>,
+}
+impl Heap {
+    const SMALL: usize = 4096;
+
+    pub fn new(usage: Rc<Usage>, limit: usize) -> Self {
+        let kept = Vec::new();
+        Self { usage, limit, kept }
+    }
+
+    fn admits(&self, size: usize) -> bool {
+        size <= Self::SMALL || self.usage.bytes.get().saturating_add(size) <= self.limit
+    }
+
+    fn track(&self, ptr: *mut u8, held: usize) -> *mut u8 {
+        if !ptr.is_null() {
+            let size = unsafe { RustAllocator::usable_size(ptr) };
+            let bytes = &self.usage.bytes;
+            bytes.set(bytes.get() + size - held);
+        }
+        ptr
+    }
+}
+
+impl Drop for Heap {
+    fn drop(&mut self) {
+        for ptr in self.kept.drain(..) {
+            unsafe { RustAllocator.dealloc(ptr) }
+        }
+    }
+}
+unsafe impl Allocator for Heap {
+    fn alloc(&mut self, size: usize) -> *mut u8 {
+        match self.admits(size) {
+            true => self.track(RustAllocator.alloc(size), 0),
+            false => null_mut(),
+        }
+    }
+    fn calloc(&mut self, count: usize, size: usize) -> *mut u8 {
+        match self.admits(count.saturating_mul(size)) {
+            true => self.track(RustAllocator.calloc(count, size), 0),
+            false => null_mut(),
+        }
+    }
+    unsafe fn dealloc(&mut self, ptr: *mut u8) {
+        if self.usage.keep_freed.get() {
+            return self.kept.push(ptr);
+        }
+        let bytes = &self.usage.bytes;
+        bytes.set(bytes.get() - RustAllocator::usable_size(ptr));
+        RustAllocator.dealloc(ptr)
+    }
+    unsafe fn realloc(&mut self, ptr: *mut u8, size: usize) -> *mut u8 {
+        let held = RustAllocator::usable_size(ptr);
+        match size <= held || self.admits(size) {
+            true => self.track(RustAllocator.realloc(ptr, size), held),
+            false => null_mut(),
+        }
+    }
+    unsafe fn usable_size(ptr: *mut u8) -> usize {
+        RustAllocator::usable_size(ptr)
     }
 }

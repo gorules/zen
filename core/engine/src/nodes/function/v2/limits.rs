@@ -1,0 +1,160 @@
+use crate::nodes::function::v2::error::{FunctionError, FunctionResult};
+use crate::ZEN_CONFIG;
+use rquickjs::promise::PromiseState;
+use rquickjs::runtime::InterruptHandler;
+use rquickjs::{Array, Context, Ctx, Exception, FromJs, JsLifetime, Promise, Runtime};
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+use zen_engine_bytecode::{Heap, Usage};
+
+pub(crate) struct Limits {
+    time: Cell<Duration>,
+    running: Cell<Option<Instant>>,
+    memory: usize,
+    heap: Rc<Usage>,
+    imports: Cell<usize>,
+    converted: Cell<usize>,
+    depth: Cell<usize>,
+    exceeded: Cell<Option<&'static str>>,
+}
+
+#[derive(JsLifetime)]
+struct Attached(Rc<Limits>);
+
+impl Limits {
+    const DEPTH: usize = 128;
+    const CONTAINER: usize = 64;
+
+    pub fn new() -> Rc<Self> {
+        Rc::new(Self {
+            time: Cell::default(),
+            running: Cell::default(),
+            memory: ZEN_CONFIG.function_memory_bytes.load(Ordering::Relaxed),
+            heap: Rc::default(),
+            imports: Cell::default(),
+            converted: Cell::default(),
+            depth: Cell::default(),
+            exceeded: Cell::default(),
+        })
+    }
+
+    pub fn runtime(self: &Rc<Self>) -> rquickjs::Result<Runtime> {
+        let runtime = Runtime::new_with_alloc(self.heap())?;
+        runtime.set_interrupt_handler(Some(self.interrupt()));
+        Context::base(&runtime)?.with(|ctx| self.attach(&ctx));
+        Ok(runtime)
+    }
+
+    pub fn heap(&self) -> Heap {
+        Heap::new(self.heap.clone(), self.memory)
+    }
+
+    pub fn import_started(&self) {
+        self.imports.set(self.imports.get() + 1);
+    }
+
+    pub fn import_settled(&self) {
+        self.imports.set(self.imports.get() - 1);
+    }
+
+    pub fn close(&self) {
+        self.heap.keep_freed.set(self.imports.get() > 0);
+    }
+
+    pub fn interrupt(self: &Rc<Self>) -> InterruptHandler {
+        let limits = self.clone();
+        Box::new(move || limits.exceeded().is_some())
+    }
+
+    pub fn attach(self: &Rc<Self>, ctx: &Ctx) {
+        let _ = ctx.store_userdata(Attached(self.clone()));
+    }
+
+    pub fn start(&self, time: Duration) {
+        self.time.set(time);
+        self.converted.set(0);
+        self.exceeded.set(None);
+        self.resume();
+    }
+
+    pub fn pause(&self) {
+        let spent = self.running.take().map(|since| since.elapsed());
+        let left = self.time.get().saturating_sub(spent.unwrap_or_default());
+        self.time.set(left);
+    }
+
+    pub fn resume(&self) {
+        self.running.set(Some(Instant::now()));
+    }
+
+    pub fn exceeded(&self) -> Option<&'static str> {
+        let since = self.running.get();
+        if since.is_some_and(|since| since.elapsed() > self.time.get()) {
+            self.exceeded.set(Some("interrupted: time limit exceeded"));
+        }
+        self.spend(0)
+    }
+
+    fn spend(&self, size: usize) -> Option<&'static str> {
+        let converted = self.converted.get().saturating_add(size);
+        self.converted.set(converted);
+        if self.heap.bytes.get().saturating_add(converted) > self.memory {
+            let reason = "interrupted: memory limit exceeded";
+            self.exceeded.set(self.exceeded.get().or(Some(reason)));
+        }
+        self.exceeded.get()
+    }
+
+    pub fn check(&self) -> FunctionResult {
+        let caught = |reason: &str| Err(FunctionError::Caught(reason.into()));
+        self.exceeded().map_or(Ok(()), caught)
+    }
+
+    fn attached(ctx: &Ctx) -> Option<Rc<Self>> {
+        ctx.userdata::<Attached>().map(|limits| limits.0.clone())
+    }
+
+    fn refuse(ctx: &Ctx, reason: Option<&str>) -> rquickjs::Result<()> {
+        reason.map_or(Ok(()), |reason| Err(Exception::throw_message(ctx, reason)))
+    }
+
+    pub fn charge(ctx: &Ctx, size: usize) -> rquickjs::Result<()> {
+        Self::refuse(ctx, Self::attached(ctx).and_then(|l| l.spend(size)))
+    }
+
+    pub fn charge_array(ctx: &Ctx, array: &Array, size: usize) -> rquickjs::Result<()> {
+        let length: f64 = array.as_object().get("length")?;
+        Self::charge(ctx, (length as usize).saturating_mul(size))
+    }
+
+    pub fn finish<'js, T: FromJs<'js>>(
+        ctx: &Ctx<'js>,
+        promise: &Promise<'js>,
+    ) -> rquickjs::Result<T> {
+        while promise.state() == PromiseState::Pending && ctx.execute_pending_job() {
+            Self::refuse(ctx, Self::attached(ctx).and_then(|l| l.exceeded()))?;
+        }
+        promise.result().unwrap_or(Err(rquickjs::Error::WouldBlock))
+    }
+
+    pub fn nested<T>(
+        ctx: &Ctx,
+        convert: impl FnOnce() -> rquickjs::Result<T>,
+    ) -> rquickjs::Result<T> {
+        let Some(limits) = Self::attached(ctx) else {
+            return convert();
+        };
+        let depth = limits.depth.get();
+        if depth == Self::DEPTH {
+            let message = "value is nested too deeply or contains itself";
+            return Err(Exception::throw_message(ctx, message));
+        }
+        Self::refuse(ctx, limits.spend(Self::CONTAINER))?;
+        limits.depth.set(depth + 1);
+        let value = convert();
+        limits.depth.set(depth);
+        value
+    }
+}

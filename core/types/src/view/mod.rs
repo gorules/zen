@@ -1,8 +1,10 @@
 //! Borrowed records and columns. Missing is distinct from a present null until
 //! the consuming language requests a materialized value.
+mod native;
 mod output;
 mod reader;
 mod slots;
+pub use native::{Buffer, Native, TimeUnit, Zone};
 pub use output::{Output, Storage};
 pub use reader::Reader;
 pub use slots::{Key, Mapping, Path, Slot, Slots, Step};
@@ -355,6 +357,7 @@ pub enum Column<'a> {
     /// Indices into a shared column. Invalid indices represent missing cells.
     Dictionary(&'a [usize], &'a Column<'a>),
     Decimal(&'a [Decimal]),
+    Native(&'a Native<'a>),
     Bool(&'a [bool]),
     Text(&'a [&'a str]),
     Utf8(&'a [usize], &'a str),
@@ -408,7 +411,7 @@ impl<'a> Column<'a> {
     pub fn flat_record(self) -> bool {
         fn scalar(c: Column<'_>) -> bool {
             match c {
-                Column::Utf8(..) => true,
+                Column::Utf8(..) | Column::Native(_) => true,
                 Column::Dictionary(_, v) | Column::Nullable(v, _) | Column::Present(v, _) => {
                     scalar(*v)
                 }
@@ -425,7 +428,7 @@ impl<'a> Column<'a> {
             | Self::Nullable(v, _)
             | Self::Present(v, _) => v.plain(),
             Self::Any(values) => values.iter().all(Self::settled),
-            Self::Utf8(..) | Self::Json(_) => true,
+            Self::Utf8(..) | Self::Json(_) | Self::Native(_) => true,
             _ => self.primitive(),
         }
     }
@@ -443,6 +446,7 @@ impl<'a> Column<'a> {
             Self::I64(v) => v.len(),
             Self::Dictionary(ids, _) => ids.len(),
             Self::Decimal(v) => v.len(),
+            Self::Native(v) => v.len(),
             Self::Bool(v) => v.len(),
             Self::Text(v) => v.len(),
             Self::Any(v) => v.len(),
@@ -466,6 +470,7 @@ impl<'a> Column<'a> {
             Self::I64(v) => ValueRef::Number(v[i].into()),
             Self::Dictionary(ids, entries) => entries.at(ids[i]),
             Self::Decimal(v) => ValueRef::Number(v[i]),
+            Self::Native(v) => v.column().at(i),
             Self::Bool(v) => ValueRef::Bool(v[i]),
             Self::Text(v) => ValueRef::Text(v[i]),
             Self::Any(v) => v[i].clone().into(),
@@ -530,7 +535,10 @@ impl<'a> Columns<'a> {
         self.fields
             .iter()
             .find(|(k, _)| k.as_str() == key)
-            .map(|(_, c)| *c)
+            .map(|(_, c)| match c {
+                Column::Native(native) => native.column(),
+                column => *column,
+            })
     }
 }
 

@@ -6102,6 +6102,8 @@ name = "zen-types"
 version = "2.1.8"
 dependencies = [
  "ahash",
+ "chrono",
+ "chrono-tz",
  "hipstr",
  "nohash-hasher",
  "rust_decimal",

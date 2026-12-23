@@ -10,6 +10,8 @@ homepage = "https://gorules.io"
 [dependencies]
 ahash = { workspace = true }
 serde = { workspace = true, features = ["rc", "derive"] }
+chrono = { workspace = true }
+chrono-tz = "0.10"
 serde_json = { workspace = true, features = [] }
 smallvec = { version = "1", features = ["union"] }
 hipstr = { version = "0.8", features = ["serde"] }

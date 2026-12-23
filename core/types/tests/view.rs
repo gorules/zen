@@ -257,3 +257,193 @@ fn a_column_answers_for_its_rows_what_each_row_answers() {
     let every = data.reader(first).kinds(&[0, 1, 2]);
     assert!(every == Kinds::RECORD && data.record_scope(first));
 }
+
+#[test]
+fn native_columns_read_as_the_same_json() {
+    let check = |buffer: Buffer, expected: serde_json::Value| {
+        let native = Native::from(buffer);
+        let column = Column::Native(&native);
+        let read = (0..column.len()).map(|i| column.at(i).materialize().to_value());
+        assert_eq!(json!(read.collect::<Vec<_>>()), expected, "{column:?}");
+    };
+    let floats = [
+        0.0,
+        -0.0,
+        0.1,
+        -2.5,
+        1e-7,
+        123456789.125,
+        9007199254740993.0,
+        1e28,
+        1e-28,
+        5e-324,
+        0.1 + 0.2,
+        f64::MAX,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    let same: Vec<_> = floats
+        .iter()
+        .map(|f| Variable::from(&json!(f)).to_value())
+        .collect();
+    check(Buffer::Float64(&floats), json!(same));
+
+    let decimals = [0, 1, -12345, i128::MAX, i128::MIN];
+    for scale in [-38, -2, 0, 2, 10, 28, 38, 127] {
+        let reads = decimals.map(|n| {
+            let digits = format!("{:0>1$}", n.unsigned_abs(), scale.max(0) as usize + 1);
+            let (whole, rest) = digits.split_at(digits.len() - scale.max(0) as usize);
+            let zeros = if n == 0 {
+                0
+            } else {
+                usize::from((-scale).max(0) as u8)
+            };
+            let sign = if n < 0 { "-" } else { "" };
+            let text = format!("{sign}{whole}{}.{rest}", "0".repeat(zeros));
+            text.parse().map(Variable::Number).unwrap_or(Variable::Null)
+        });
+        for (i, expected) in reads.iter().enumerate() {
+            let read = Column::Native(&Buffer::Decimal128(&decimals, scale).into())
+                .at(i)
+                .materialize();
+            assert_eq!(&read, expected, "{} at {scale}", decimals[i]);
+        }
+    }
+
+    let days = [
+        0,
+        19783,
+        -1,
+        -719528,
+        2932896,
+        -719529,
+        2932897,
+        i32::MIN,
+        i32::MAX,
+    ];
+    check(
+        Buffer::Date32(&days),
+        json!([
+            "1970-01-01",
+            "2024-03-01",
+            "1969-12-31",
+            "0000-01-01",
+            "9999-12-31",
+            null,
+            null,
+            null,
+            null
+        ]),
+    );
+    let millis = [
+        1711846799999,
+        1711846800000,
+        -1,
+        -2524521600000,
+        i64::MIN,
+        i64::MAX,
+    ];
+    let stamps = |zone: Option<&str>| {
+        let zone = zone.map(|name| name.parse().unwrap());
+        Buffer::Timestamp(&millis, TimeUnit::Millisecond, zone)
+    };
+    check(
+        stamps(None),
+        json!([
+            "2024-03-31T00:59:59.999",
+            "2024-03-31T01:00:00",
+            "1969-12-31T23:59:59.999",
+            "1890-01-01T00:00:00",
+            null,
+            null
+        ]),
+    );
+    check(
+        stamps(Some("UTC")),
+        json!([
+            "2024-03-31T00:59:59.999Z",
+            "2024-03-31T01:00:00Z",
+            "1969-12-31T23:59:59.999Z",
+            "1890-01-01T00:00:00Z",
+            null,
+            null
+        ]),
+    );
+    check(
+        stamps(Some("Europe/Berlin")),
+        json!([
+            "2024-03-31T01:59:59.999+01:00",
+            "2024-03-31T03:00:00+02:00",
+            "1970-01-01T00:59:59.999+01:00",
+            "1890-01-01T00:00:00Z",
+            null,
+            null
+        ]),
+    );
+    check(
+        stamps(Some("-05:30")),
+        json!([
+            "2024-03-30T19:29:59.999-05:30",
+            "2024-03-30T19:30:00-05:30",
+            "1969-12-31T18:29:59.999-05:30",
+            "1889-12-31T18:30:00-05:30",
+            null,
+            null
+        ]),
+    );
+    assert!("Mars/Base".parse::<Zone>().is_err());
+}
+
+#[test]
+fn cells_convert_back_to_the_native_value() {
+    let floats = [0.1, -2.5, 1e-7, 123456789.125, 1e28, 4.35];
+    for (i, f) in floats.iter().enumerate() {
+        assert_eq!(
+            Column::Native(&Buffer::Float64(&floats).into())
+                .at(i)
+                .float(),
+            Some(*f)
+        );
+    }
+    let days = [0, 19783, -1, -719528, 2932896];
+    for (i, day) in days.iter().enumerate() {
+        assert_eq!(
+            Column::Native(&Buffer::Date32(&days).into()).at(i).date(),
+            Some(*day)
+        );
+    }
+    let counts = [0, 1711846799999, 1711846800001, -1, -2524521600000];
+    let zones = [None, Some("UTC"), Some("Europe/Berlin"), Some("+05:45")];
+    for unit in [
+        TimeUnit::Second,
+        TimeUnit::Millisecond,
+        TimeUnit::Microsecond,
+        TimeUnit::Nanosecond,
+    ] {
+        for zone in zones.map(|name| name.map(|name| name.parse().unwrap())) {
+            let counts = counts.map(|n| {
+                if unit == TimeUnit::Second {
+                    n / 1000
+                } else {
+                    n
+                }
+            });
+            for (i, count) in counts.iter().enumerate() {
+                let native = Buffer::Timestamp(&counts, unit, zone).into();
+                let cell = Column::Native(&native).at(i);
+                assert_eq!(cell.timestamp(unit), Some(*count), "{cell:?}");
+            }
+        }
+    }
+    assert_eq!(
+        ValueRef::Text("2024-07-01T00:00:00+02:00").date(),
+        Some(19905)
+    );
+    assert_eq!(
+        ValueRef::Text("2024-07-01").timestamp(TimeUnit::Second),
+        Some(1719792000)
+    );
+    assert_eq!(ValueRef::Text("no date").date(), None);
+    assert_eq!(ValueRef::Number(1.into()).timestamp(TimeUnit::Second), None);
+}

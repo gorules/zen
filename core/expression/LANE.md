@@ -195,3 +195,19 @@ runner.run(&expr.bind(&rows).with_context(&evaluation), &mut out);
 The engine takes the same three values as `now`, `timezone` and `seed` in `EvaluationOptions`. They reach child decisions, loop items, policies and declared input dates. Draws in a child belong to the row that called it. In function nodes `now` also fixes `Date` and dayjs, and `seed` fixes `Math.random`.
 
 Omitting an option preserves the usual source. V1 ignores all three. Local-time functions of JavaScript use the zone of the host, `zen.evaluate` inside a function runs without these options, and custom nodes, HTTP and measured trace durations remain independent.
+
+## Native columns
+
+`Column::Native` borrows a `Float64`, `Decimal128`, `Date32` or `Timestamp` buffer in Arrow's layout. The buffer is converted once, when a program first reads the column, and later runs over the same `Native` reuse it. Create it for each batch rather than for a whole file, because a selection of one row still converts the full buffer.
+
+```rust
+use zen_expression::lane::{Buffer, Column, Columns, Native};
+
+let price = Native::from(Buffer::Float64(&[12.5, 0.1]));
+let due = Native::from(Buffer::Date32(&[19783, 19784]));
+let columns = Columns::new(2)
+    .with("price", Column::Native(&price))
+    .with("due", Column::Native(&due));
+```
+
+Floats read as the same number in JSON, with NaN and infinity as null. Scaled integers are rounded to the digits a decimal holds. Dates and timestamps read as ISO text, and years outside 0 to 9999 as null. `ValueRef::float`, `date` and `timestamp` convert result cells back.

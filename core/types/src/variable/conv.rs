@@ -14,7 +14,7 @@ pub enum VariableConversionError {
 }
 
 impl Variable {
-    fn decimal_from_number(n: &Number) -> Option<Decimal> {
+    pub(crate) fn decimal_from_number(n: &Number) -> Option<Decimal> {
         #[cfg(feature = "arbitrary_precision")]
         {
             Decimal::from_str_exact(n.as_str())

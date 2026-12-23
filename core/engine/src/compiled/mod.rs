@@ -12,7 +12,7 @@ pub(crate) use cache::Cache;
 pub use program::{ExprId, Program};
 pub use runtime::{Diagnostics, Session, Submission};
 pub use trace::Trace;
-pub use zen_expression::lane::{Column, Columns, ValueRef, View};
+pub use zen_expression::lane::{Buffer, Column, Columns, Native, TimeUnit, ValueRef, View, Zone};
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Version {

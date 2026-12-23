@@ -9,19 +9,14 @@ pub(super) struct Pick {
 }
 impl Pick {
     pub(super) fn accept(&mut self, s: &Switch, i: usize) {
-        let p = self;
-        let case = &s.cases[i];
-        p.hits.push(i);
-        if s.mode == Mode::Match {
-            p.cells.push((i, 0))
+        self.hits.push(i);
+        if !matches!(s.mode, Mode::Fields | Mode::Match) {
+            return;
         }
-        if s.mode == Mode::Fields {
-            for (j, field) in s.outputs.iter().enumerate() {
-                if case.values[j].is_some()
-                    && (field.collect || !p.cells.iter().any(|&(_, col)| col == j))
-                {
-                    p.cells.push((i, j))
-                }
+        for (j, field) in s.outputs.iter().enumerate() {
+            let taken = !field.collect && self.cells.iter().any(|&(_, col)| col == j);
+            if s.cases[i].values[j].is_some() && !taken {
+                self.cells.push((i, j))
             }
         }
     }
@@ -46,70 +41,15 @@ impl Switch {
         }
     }
 }
-#[derive(Default)]
-struct Groups<'a> {
-    parents: Vec<usize>,
-    columns: Vec<Vec<Cell<'a>>>,
-}
-impl<'a> Groups<'a> {
-    fn append(&mut self, rows: &[usize], j: usize, out: &Output<'a>, start: usize) {
-        if self.columns.len() <= j {
-            self.columns.resize_with(j + 1, Vec::new)
-        }
-        let v = &mut self.columns[j];
-        v.resize(start, Cell::Missing);
-        v.extend((0..rows.len()).map(|i| out.at(i)));
-    }
-    fn collect(&mut self, rows: &[usize], out: &Output<'a>) {
-        self.append(rows, 0, out, self.parents.len());
-        self.parents.extend_from_slice(rows)
-    }
-    fn publish(self, frame: &mut Frame<'a>, slot: Slot, rows: &[usize], records: bool) {
-        frame.changed(slot);
-        frame
-            .data
-            .group(slot, rows, &self.parents, |data, order, fields| {
-                if records {
-                    let mut root = data.buffer();
-                    root.values().resize(order.len(), Cell::EmptyRecord);
-                    data.set(Slot::ROOT, root)
-                }
-                for (j, col) in self.columns.into_iter().enumerate() {
-                    if col.is_empty() {
-                        continue;
-                    }
-                    let target = if records { fields[j] } else { Slot::ROOT };
-                    let mut out = data.buffer();
-                    if col.len() == order.len() && !col.iter().any(|v| matches!(v, Cell::Missing)) {
-                        out.collect_typed(order.len(), |i| col[order[i]].clone());
-                        data.set(target, out);
-                    } else {
-                        let mut active = Vec::new();
-                        let values = out.values();
-                        for (i, &j) in order.iter().enumerate() {
-                            if let Some(v) = col.get(j).filter(|v| !matches!(v, Cell::Missing)) {
-                                active.push(i);
-                                values.push(v.clone())
-                            }
-                        }
-                        data.commit(target, &active, out);
-                    }
-                }
-            });
-    }
-}
-#[derive(Default)]
-pub(super) struct Collections<'a> {
-    records: Groups<'a>,
-    fields: Vec<Groups<'a>>,
-}
-impl<'a> Collections<'a> {
-    fn field(&mut self, j: usize) -> &mut Groups<'a> {
-        if self.fields.len() <= j {
-            self.fields.resize_with(j + 1, Groups::default)
-        }
-        &mut self.fields[j]
-    }
+/// What the cells of one output gave: the case, the rows it was evaluated
+/// on, and their values.
+pub(super) type Cells<'a> = Vec<(usize, Vec<usize>, Output<'a>)>;
+type Hits<'h> = (usize, &'h [usize]);
+
+#[derive(Clone)]
+enum Won<'a> {
+    Literal(Cell<'a>),
+    Computed(usize, usize),
 }
 impl<'a> Frame<'a> {
     pub(super) fn select(
@@ -123,47 +63,176 @@ impl<'a> Frame<'a> {
         if let Some((dollar, given)) = s.reference {
             self.write(dollar, rows, |data, r| data.at(given, r))
         }
-        let mut lists = Collections::default();
-        let hits = self.dispatch(s, rows, picks, site, cx, &mut lists);
+        let mut cells: Vec<_> = s.outputs.iter().map(|_| Cells::new()).collect();
+        let found = self.dispatch(s, rows, picks, site, cx, &mut cells);
+        let hits = || {
+            rows.iter().enumerate().map(|(k, &r)| match picks.get(r) {
+                Some(pick) => (r, &pick.hits[..]),
+                None => (r, found[k].as_slice()),
+            })
+        };
         if let Some(journal) = cx.journal.as_deref_mut() {
-            for (k, &r) in rows.iter().enumerate() {
-                match picks.get(r) {
-                    Some(pick) => journal.matched(self.origin(r), pick.hits.iter().copied()),
-                    None => journal.matched(self.origin(r), hits[k].case()),
-                }
+            for (r, hits) in hits() {
+                journal.matched(self.origin(r), hits.iter().copied())
             }
         }
-        if let Site::Node(node) = site {
-            match s.mode {
-                Mode::Collect => lists.records.publish(self, node.value, rows, true),
-                Mode::First => {
-                    let missing: Vec<_> = rows
-                        .iter()
-                        .copied()
-                        .filter(|&r| picks.get(r).is_some_and(|p: &Pick| p.hits.is_empty()))
-                        .collect();
-                    if !missing.is_empty() {
-                        self.write(node.value, &missing, |_, _| Cell::Null)
-                    }
-                    for (j, field) in s.outputs.iter().enumerate().filter(|(_, f)| f.collect) {
-                        let live: Vec<_> = rows
-                            .iter()
-                            .copied()
-                            .filter(|&r| picks.get(r).is_some_and(|p| !p.hits.is_empty()))
-                            .collect();
-                        std::mem::take(lists.field(j)).publish(
-                            self,
-                            field.target.slot,
-                            &live,
-                            false,
-                        )
-                    }
-                }
-                _ => return,
-            }
+        if let (Site::Node(node), Mode::First | Mode::Collect) = (site, s.mode) {
+            self.conclude(s, node, hits().collect(), cells, cx);
             if !cx.options.trace {
                 picks.clear()
             }
+        }
+    }
+    /// Publish a table once, every output in the same order for all rows.
+    fn conclude(
+        &mut self,
+        s: &Switch,
+        node: &Node,
+        mut rows: Vec<Hits>,
+        mut cells: Vec<Cells<'a>>,
+        cx: &Context,
+    ) {
+        let list = s.mode == Mode::Collect;
+        let active: Vec<_> = rows.iter().filter(|_| list).map(|(r, _)| *r).collect();
+        let records: Vec<_> = if list {
+            let each = rows
+                .iter()
+                .flat_map(|&(r, hits)| hits.chunks(1).map(move |hit| (r, hit)));
+            each.collect()
+        } else {
+            let bare = |&(r, hits): &Hits| match hits.first() {
+                None => Some((r, Cell::Null)),
+                Some(&i) if s.cases[i].values.iter().all(Option::is_none) => {
+                    Some((r, Cell::EmptyRecord))
+                }
+                _ => None,
+            };
+            let (bare, mut values): (Vec<_>, Vec<_>) = rows.iter().filter_map(bare).unzip();
+            if !bare.is_empty() {
+                let mut out = self.data.buffer();
+                out.values().append(&mut values);
+                self.scatter(node.value, &bare, out)
+            }
+            rows.retain(|(_, hits)| !hits.is_empty());
+            rows
+        };
+        let mut column = |j| {
+            (
+                j,
+                self.column(s, j, &records, &mut cells[j], Cell::Missing, cx),
+            )
+        };
+        let columns: Vec<_> = s.columns().map(&mut column).collect();
+        let parents: Vec<_> = records.iter().map(|(r, _)| *r).collect();
+        let whole = s.clash.then(|| {
+            let mut out = self.data.buffer();
+            let record = |k| {
+                let record = Variable::empty_object();
+                for (j, column) in &columns {
+                    let value = column.at(k);
+                    if !matches!(value, Cell::Missing) {
+                        let value = value.materialize().deep_clone();
+                        record.dot_insert(&s.outputs[*j].target.path, value);
+                    }
+                }
+                record.into()
+            };
+            out.values().extend((0..parents.len()).map(record));
+            out
+        });
+        if list {
+            self.changed(node.value);
+            let build = |data: &mut Storage<'a>, _: &[usize], fields: &[Slot]| {
+                if let Some(whole) = whole {
+                    return data.set(Slot::ROOT, whole);
+                }
+                let mut bare = data.buffer();
+                bare.values().resize(parents.len(), Cell::EmptyRecord);
+                data.set(Slot::ROOT, bare);
+                for (j, column) in columns {
+                    data.set(fields[j], column)
+                }
+            };
+            return self.data.group(node.value, &active, &parents, build);
+        }
+        if let Some(whole) = whole {
+            return self.scatter(node.value, &parents, whole);
+        }
+        for (j, column) in columns {
+            self.scatter(s.outputs[j].target.slot, &parents, column)
+        }
+    }
+    /// One buffer for an output, with the cell or the list each row won.
+    fn column(
+        &mut self,
+        s: &Switch,
+        j: usize,
+        rows: &[Hits],
+        cells: &mut Cells<'a>,
+        absent: Cell<'a>,
+        cx: &Context,
+    ) -> Output<'a> {
+        let mut out = self.data.buffer();
+        let mut wins = Vec::with_capacity(rows.len());
+        if s.outputs[j].collect {
+            let mut ends = vec![0];
+            for &(r, hits) in rows {
+                wins.extend(s.winners(hits, j).map(|i| (r, Some(i))));
+                ends.push(wins.len())
+            }
+            self.gather(s, j, &wins, cells, absent, cx, out.lists(&ends))
+        } else {
+            wins.extend(rows.iter().map(|&(r, hits)| (r, s.winners(hits, j).next())));
+            self.gather(s, j, &wins, cells, absent, cx, &mut out)
+        }
+        out
+    }
+    fn gather(
+        &mut self,
+        s: &Switch,
+        j: usize,
+        wins: &[(usize, Option<usize>)],
+        cells: &mut Cells<'a>,
+        absent: Cell<'a>,
+        cx: &Context,
+        out: &mut Output<'a>,
+    ) {
+        match &mut cells[..] {
+            [(case, rows, all)]
+                if rows.len() == wins.len()
+                    && wins
+                        .iter()
+                        .all(|w| w.1.map(|i| s.first(i, j)) == Some(*case)) =>
+            {
+                std::mem::swap(out, all)
+            }
+            _ => {
+                let mut won = vec![None; s.cases.len()];
+                for (k, (case, ..)) in cells.iter().enumerate() {
+                    won[*case] = Some(Won::Computed(k, 0))
+                }
+                out.collect_typed(wins.len(), |k| {
+                    let (r, Some(i)) = wins[k] else {
+                        return absent.clone();
+                    };
+                    let literal = || {
+                        let cell = s.cases[i].values[j].as_ref();
+                        let literal = cell.and_then(|e| e.literal(cx.code));
+                        Won::Literal(literal.expect("literal").cell())
+                    };
+                    match won[s.first(i, j)].get_or_insert_with(literal) {
+                        Won::Computed(k, at) => {
+                            let (_, rows, out) = &cells[*k];
+                            *at += rows[*at..].iter().position(|&row| row == r).expect("row");
+                            out.at(*at)
+                        }
+                        Won::Literal(value) => value.clone(),
+                    }
+                })
+            }
+        }
+        for (.., out) in cells.drain(..) {
+            self.data.recycle(out)
         }
     }
     pub(super) fn evaluate_cases(
@@ -173,7 +242,7 @@ impl<'a> Frame<'a> {
         picks: &mut [Pick],
         site: Site,
         cx: &mut Context,
-        lists: &mut Collections<'a>,
+        cells: &mut [Cells<'a>],
         groups: Option<Vec<dispatch::Candidates>>,
         ready: &mut [Vec<bool>],
     ) {
@@ -183,8 +252,6 @@ impl<'a> Frame<'a> {
             _ => Site::Quiet,
         };
         let graph_table = matches!(s.mode, Mode::First | Mode::Collect);
-        let mut pending = Vec::new();
-        let mut subsets: Vec<Vec<usize>> = Vec::new();
         let extras = groups.is_none() && cx.options.trace && matches!(site, Site::Policy(_));
         let mut test_rows = Vec::new();
         let mut matched = vec![false; n];
@@ -212,11 +279,11 @@ impl<'a> Frame<'a> {
                 let Some(test) = test else { continue };
                 test_rows.clear();
                 let observe = extras
-                    && !test.ordered()
+                    && !test.draws
                     && s.inputs
                         .get(j)
                         .and_then(|f| f.source.as_ref())
-                        .is_none_or(|e| !e.ordered());
+                        .is_none_or(|e| !e.draws);
                 test_rows.extend(
                     tested
                         .iter()
@@ -313,7 +380,7 @@ impl<'a> Frame<'a> {
             }
             if extras && s.mode == Mode::Match {
                 // Random conditions after the match are not drawn.
-                let drawn = case.tests.iter().flatten().any(Expr::ordered);
+                let drawn = case.tests.iter().flatten().any(|e| e.draws);
                 for &r in rows {
                     let failed = picks[r].failed.iter().any(|&(a, _)| a == i);
                     let passed = !failed && (matched[r] || !drawn);
@@ -321,93 +388,29 @@ impl<'a> Frame<'a> {
                 }
             }
             if graph_table {
-                // A bad output invalidates the entire candidate, so defer its
-                // publication until every used cell has succeeded.
-                if !rows.iter().any(|&r| matched[r]) {
-                    continue;
-                }
-                subsets.clear();
+                // A bad output rejects the whole case, so nothing is published
+                // before every table row has its hits.
                 for (j, cell) in case.values.iter().enumerate() {
-                    let Some(cell) = cell else { continue };
-                    test_rows.clear();
-                    test_rows.extend(rows.iter().copied().filter(|&r| {
-                        matched[r]
-                            && (s.mode == Mode::Collect
-                                || s.outputs[j].collect
-                                || picks[r].hits.is_empty())
-                    }));
-                    if test_rows.is_empty() {
+                    let Some(cell) = cell.as_ref().filter(|e| e.literal(cx.code).is_none()) else {
+                        continue;
+                    };
+                    let all = s.mode == Mode::Collect || s.outputs[j].collect;
+                    let wins = |&r: &usize| matched[r] && (all || picks[r].hits.is_empty());
+                    let active: Vec<_> = rows.iter().copied().filter(wins).collect();
+                    if active.is_empty() {
                         continue;
                     }
-                    let mut out = self.eval(cell, &test_rows, Site::Quiet, cx);
+                    let mut out = self.eval(cell, &active, Site::Quiet, cx);
                     out.resolve_missing();
+                    out.detach(cx.mutable);
                     if cell.linked.is_err() {
-                        for &r in &test_rows {
-                            matched[r] = false
-                        }
+                        active.iter().for_each(|&r| matched[r] = false)
                     } else {
                         for &k in self.vm.failed_rows() {
-                            matched[test_rows[k]] = false
+                            matched[active[k]] = false
                         }
                     }
-                    out.detach(cx.mutable);
-                    // Several fields normally share one active selection.
-                    // Only a rejection or a first/collect transition changes it.
-                    let subset = (test_rows.len() != rows.len()).then(|| {
-                        if subsets.last() != Some(&test_rows) {
-                            subsets.push(test_rows.clone())
-                        }
-                        subsets.len() - 1
-                    });
-                    pending.push((j, out, subset));
-                }
-                let start = lists.records.parents.len();
-                if s.mode == Mode::Collect {
-                    lists
-                        .records
-                        .parents
-                        .extend(rows.iter().copied().filter(|&r| matched[r]))
-                } else if pending.is_empty() {
-                    let Site::Node(node) = site else {
-                        unreachable!()
-                    };
-                    test_rows.clear();
-                    test_rows.extend(
-                        rows.iter()
-                            .copied()
-                            .filter(|&r| matched[r] && picks[r].hits.is_empty()),
-                    );
-                    if !test_rows.is_empty() {
-                        self.write(node.value, &test_rows, |_, _| Cell::EmptyRecord)
-                    }
-                }
-                for (j, mut out, subset) in pending.drain(..) {
-                    let submitted = subset.map_or(rows, |id| subsets[id].as_slice());
-                    let mut valid = submitted;
-                    if submitted.iter().any(|&r| !matched[r]) {
-                        test_rows.clear();
-                        let mut filtered = self.data.buffer();
-                        let dst = filtered.values();
-                        for (i, &r) in submitted.iter().enumerate() {
-                            if matched[r] {
-                                test_rows.push(r);
-                                dst.push(out.at(i))
-                            }
-                        }
-                        self.data.recycle(out);
-                        out = filtered;
-                        valid = &test_rows
-                    }
-                    let field = &s.outputs[j];
-                    if s.mode == Mode::Collect {
-                        lists.records.append(valid, j, &out, start)
-                    } else if field.collect {
-                        lists.field(j).collect(valid, &out)
-                    } else if !valid.is_empty() {
-                        self.scatter(field.target.slot, valid, out);
-                        continue;
-                    }
-                    self.data.recycle(out)
+                    cells[j].push((i, active, out))
                 }
             }
             for &r in rows.iter().filter(|&&r| matched[r]) {
@@ -425,65 +428,56 @@ impl<'a> Frame<'a> {
         cx: &mut Context,
     ) {
         let noted = cx.options.trace && s.clash;
-        let constant = |i: usize, j: usize| {
-            let value = s.cases[i].values[j].as_ref();
-            s.outputs[j].exclusive && value.is_some_and(|e| e.literal(cx.code).is_some())
-        };
-        let written = |r: usize, j: usize| {
-            let mut cells = picks[r].cells.iter().copied();
-            cells.find(|&(i, c)| c == j && s.cases[i].values[c].is_some())
-        };
-        let mut collected = Collections::default();
+        let cell = |i: usize, j: usize| s.cases[i].values[j].as_ref().expect("cell");
+        let mut cells: Vec<_> = s.outputs.iter().map(|_| Cells::new()).collect();
         let mut groups = std::collections::BTreeMap::<(usize, usize), Vec<usize>>::new();
         for &r in rows {
-            for &(i, j) in picks[r].cells.iter().filter(|&&(i, j)| !constant(i, j)) {
-                groups
-                    .entry((s.cases[i].shares.unwrap_or(i), j))
-                    .or_default()
-                    .push(r)
+            for j in 0..s.outputs.len() {
+                for i in s.winners(&picks[r].hits, j) {
+                    if s.chained || cell(i, j).literal(cx.code).is_none() {
+                        groups.entry((s.first(i, j), j)).or_default().push(r)
+                    }
+                }
             }
         }
+        if s.chained {
+            (s.columns()).for_each(|j| self.data.declare(s.outputs[j].target.slot))
+        }
         for ((i, j), mut active) in groups {
-            let field = &s.outputs[j];
-            let Some(value) = &s.cases[i].values[j] else {
-                continue;
-            };
             active.retain(|&r| self.live(r));
             if active.is_empty() {
                 continue;
             }
-            let mut out = self.eval(value, &active, site, cx);
+            let mut out = self.eval(cell(i, j), &active, site, cx);
             out.resolve_missing();
-            if field.collect {
-                collected.field(j).collect(&active, &out);
-                self.data.recycle(out)
-            } else {
-                if noted {
-                    for (k, &r) in active.iter().enumerate() {
-                        self.notes.push(r, Note::Value(j, out.at(k).materialize()))
-                    }
-                }
-                self.scatter(field.target.slot, &active, out)
-            }
-        }
-        let mut active = vec![];
-        for (j, field) in s.outputs.iter().enumerate() {
-            active.clear();
-            active.extend(rows.iter().copied().filter(|&r| {
-                self.live(r) && (field.collect || written(r, j).is_none_or(|(i, j)| constant(i, j)))
-            }));
-            if active.is_empty() {
+            if !s.chained || s.outputs[j].collect {
+                cells[j].push((i, active, out));
                 continue;
             }
-            if field.collect {
-                std::mem::take(collected.field(j)).publish(self, field.target.slot, &active, false)
-            } else {
-                let case = |k: usize| written(active[k], j).map(|(i, _)| i);
-                self.constants(s, j, &active, case, Some(Cell::Null), cx)
+            if noted {
+                for (k, &r) in active.iter().enumerate() {
+                    self.notes.push(r, Note::Value(j, out.at(k).materialize()))
+                }
             }
+            self.scatter(s.outputs[j].target.slot, &active, out)
+        }
+        for j in s.columns() {
+            let slot = s.outputs[j].target.slot;
+            let written = |hits| s.winners(hits, j).next().is_some();
+            let written = |hits| s.chained && !s.outputs[j].collect && written(hits);
+            let open: Vec<_> = (rows.iter())
+                .map(|&r| (r, &picks[r].hits[..]))
+                .filter(|&(r, hits)| self.live(r) && !written(hits))
+                .collect();
+            if open.is_empty() {
+                continue;
+            }
+            let active: Vec<_> = open.iter().map(|(r, _)| *r).collect();
+            let out = self.column(s, j, &open, &mut cells[j], Cell::Null, cx);
+            self.scatter(slot, &active, out);
             if noted {
                 for &r in &active {
-                    let value = self.data.at(field.target.slot, r).materialize();
+                    let value = self.data.at(slot, r).materialize();
                     self.notes.push(r, Note::Value(j, value))
                 }
             }

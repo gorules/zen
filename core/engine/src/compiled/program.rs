@@ -88,7 +88,7 @@ pub(super) struct Expr {
     pub id: ExprId,
     pub predicate: Option<usize>,
     pub projection: Option<Slot>,
-    pub ordered: bool,
+    pub draws: bool,
     pub linked: Result<Mapping, IsolateError>,
 }
 /// Only unresolved record reads need a callback. Ordinary input, local
@@ -101,9 +101,6 @@ pub(super) struct Bindings {
 impl Expr {
     pub fn projection(&self) -> Option<Slot> {
         self.projection
-    }
-    pub fn ordered(&self) -> bool {
-        self.ordered
     }
     /// The slots which the expression reads at known addresses.
     pub fn reads<'e>(
@@ -209,6 +206,20 @@ impl Op {
             _ => None,
         }
     }
+    /// The items of a request share its draws and its host. Whether each one
+    /// has to finish before the next one starts.
+    pub fn in_turn(&self) -> bool {
+        match self {
+            Self::Switch(s) if s.inputs.iter().flat_map(|f| &f.source).any(|e| e.draws) => true,
+            Self::Switch(_) | Self::Assert(..) => {
+                self.expressions().filter(|e| e.draws).nth(1).is_some()
+            }
+            Self::Call(Child::Linked(g)) => g.nodes.iter().any(Node::in_turn),
+            Self::Call(Child::Dynamic(_)) | Self::Custom | Self::Legacy => true,
+            Self::Function(script) => script.sharing == Sharing::Nothing || script.draws,
+            _ => false,
+        }
+    }
     pub fn expressions(&self) -> impl Iterator<Item = &Expr> {
         let (list, conditions, switch) = match self {
             Self::Assign(a) => (&a.list[..], &[][..], None),
@@ -250,7 +261,10 @@ pub(super) struct Switch {
     pub reference: Option<(Slot, Slot)>,
     pub inputs: Vec<Input>,
     pub outputs: Vec<Field>,
+    /// Outputs lie inside each other, or their keys depend on the row.
     pub clash: bool,
+    /// A cell can read what another cell of its row writes.
+    pub chained: bool,
     pub cases: Vec<Case>,
     pub dispatch: Option<Box<compiler::Dispatch>>,
     pub connected: Vec<bool>,
@@ -267,6 +281,53 @@ impl Switch {
     pub fn values(&self) -> impl Iterator<Item = &Expr> {
         self.cases.iter().flat_map(|c| c.values.iter().flatten())
     }
+    /// The order in which outputs are written: lists come last.
+    pub fn columns(&self) -> impl Iterator<Item = usize> + '_ {
+        let written =
+            |last| (0..self.outputs.len()).filter(move |&j| self.outputs[j].collect == last);
+        written(false).chain(written(true))
+    }
+    /// The cases whose cell in one column counts for a row that hit these.
+    pub fn winners<'s>(&'s self, hits: &'s [usize], j: usize) -> impl Iterator<Item = usize> + 's {
+        let all = self.mode == Mode::Collect || self.outputs[j].collect;
+        let hits = match self.mode {
+            Mode::First if !all => &hits[..hits.len().min(1)],
+            _ => hits,
+        };
+        let filled = move |&i: &usize| self.cases[i].values[j].is_some();
+        let count = if all { usize::MAX } else { 1 };
+        hits.iter().copied().filter(filled).take(count)
+    }
+    /// The case which stands for all those with the same cell.
+    pub fn first(&self, i: usize, j: usize) -> usize {
+        self.cases[i].shares.get(j).copied().unwrap_or(i)
+    }
+    /// Whether a blank cell can move a key: with `r.p`, `s` and `r.q` the
+    /// record `r` comes before or after `s`.
+    pub fn scattered(&self) -> bool {
+        let paths: Vec<_> = self
+            .columns()
+            .map(|j| &*self.outputs[j].target.path)
+            .collect();
+        let shared = |a: &str, b: &str| {
+            let steps = a.split('.').zip(b.split('.'));
+            steps.take_while(|(a, b)| a == b).count()
+        };
+        let apart = |(i, a): (usize, &&str)| {
+            let mut least = usize::MAX;
+            paths[i + 1..].iter().any(|b| {
+                let next = shared(a, b);
+                let apart = next > least;
+                least = least.min(next);
+                apart
+            })
+        };
+        let blank = self
+            .cases
+            .iter()
+            .any(|c| c.values.iter().any(Option::is_none));
+        blank && paths.iter().enumerate().any(apart)
+    }
 }
 pub(super) struct Input {
     pub id: Name,
@@ -282,11 +343,11 @@ pub(super) struct Field {
     pub id: Name,
     pub target: Target,
     pub collect: bool,
-    pub exclusive: bool,
 }
 #[derive(Default)]
 pub(super) struct Case {
-    pub shares: Option<usize>,
+    /// For each output the first case with the same cell.
+    pub shares: Vec<usize>,
     pub tests: Vec<Option<Expr>>,
     pub values: Vec<Option<Expr>>,
     pub needs: Vec<Vec<Read>>,
@@ -374,13 +435,14 @@ impl Graph {
     }
 }
 impl Node {
+    pub fn in_turn(&self) -> bool {
+        self.effects > 0 && self.op.in_turn()
+    }
     pub fn patched(&self) -> bool {
         matches!(self.publish, Publish::Fields(_))
     }
     pub fn carries(&self) -> bool {
-        self.attrs.pass_through
-            || matches!(&self.op, Op::Output(None))
-            || self.routes()
+        self.attrs.pass_through || matches!(&self.op, Op::Output(None)) || self.routes()
     }
     pub fn routes(&self) -> bool {
         matches!(&self.op, Op::Switch(s) if matches!(s.mode, Mode::Route | Mode::Routes))
@@ -395,7 +457,6 @@ impl Node {
 }
 pub(super) struct Node {
     pub effects: usize,
-    pub ordered_items: bool,
     pub model: Arc<trace::Model>,
     pub edges: Vec<Edge>,
     pub incoming: Option<Slot>,
@@ -488,7 +549,7 @@ impl Span {
             }
             first.get_or_insert(i);
             last = i;
-            split |= atomic && count > 1;
+            split |= atomic;
         }
         match first {
             Some(start) if split || start != last => Self {

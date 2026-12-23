@@ -198,7 +198,6 @@ impl Program {
                             id: m.key.clone(),
                             target: compiler.target(scope.input, &m.key),
                             collect: false,
-                            exclusive: false,
                         }],
                         mode: Mode::Match,
                         cases,
@@ -214,7 +213,6 @@ impl Program {
                             id: c.id.clone(),
                             target: compiler.target(scope.input, &c.field),
                             collect: c.collect,
-                            exclusive: false,
                         })
                         .collect();
                     let mut switch =
@@ -237,8 +235,9 @@ impl Program {
             let member = list.map(|id| compiler.member(id, &lists[id], &mut op));
             compiler.optimize(&mut op);
             if let Op::Switch(s) = &mut op {
-                s.share();
-                s.clash = Target::clash(s.outputs.iter().map(|o| &o.target))
+                s.clash = Target::clash(s.outputs.iter().map(|o| &o.target));
+                s.chained = s.clash || compiler.chained(s);
+                s.share()
             }
             blocks.push(Block {
                 effects: compiler.effects - before,
@@ -290,7 +289,7 @@ impl Program {
                         );
                     }
                 }
-                (count, true)
+                (count, count > 1)
             }))
         };
         let body = Body::Policy(Policy {
@@ -359,20 +358,19 @@ impl Demand<'_> {
 
 impl Switch {
     fn share(&mut self) {
-        let [field] = self.outputs.as_slice() else {
-            return;
-        };
-        if field.collect || self.values().any(Expr::ordered) {
+        if self.chained || self.values().any(|e| e.draws) {
             return;
         }
         let mut seen = HashMap::default();
         for (i, case) in self.cases.iter_mut().enumerate() {
-            case.shares = case
-                .values
-                .iter()
-                .flatten()
-                .find(|v| v.records.is_none())
-                .map(|v| *seen.entry(v.id).or_insert(i));
+            let cells = case.values.iter().zip(&self.outputs).enumerate();
+            let first = |(j, (cell, field)): (usize, (&Option<Expr>, &Field))| match cell {
+                Some(e) if e.records.is_none() && !field.collect => {
+                    *seen.entry((j, e.id)).or_insert(i)
+                }
+                _ => i,
+            };
+            case.shares = cells.map(first).collect()
         }
     }
 }
@@ -402,7 +400,6 @@ impl Compiler {
     fn member(&mut self, id: usize, list: &EntityList, op: &mut Op) -> Member {
         for target in op.targets() {
             target.slot = self.rebase(list.item, list.entity, target.slot);
-            self.slots.collection(target.slot, std::iter::empty());
         }
         let reads: Vec<_> = (op.expressions())
             .flat_map(|e| e.reads(&self.code))

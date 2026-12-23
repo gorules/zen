@@ -286,8 +286,7 @@ impl Address {
 impl Compiler {
     pub(super) fn optimize(&self, op: &mut Op) {
         let Op::Switch(s) = op else { return };
-        self.isolate_outputs(s);
-        if s.reference.is_some() || s.expressions().any(Expr::ordered) {
+        if s.reference.is_some() || s.expressions().any(|e| e.draws) {
             return;
         }
         let strict = matches!(s.mode, Mode::Fields | Mode::Match);
@@ -329,10 +328,9 @@ impl Compiler {
         }
         addresses.sort_by_key(|(_, column, _)| *column);
         let constant = |e: &Expr| e.literal(&self.code).is_some();
-        let gathers = s.mode == Mode::Collect || s.outputs.iter().any(|f| f.collect);
         let settled = |c: &Case| {
             !matches!(s.mode, Mode::First | Mode::Collect)
-                || !gathers && c.values.iter().flatten().all(constant)
+                || c.values.iter().flatten().all(constant)
         };
         let reached = |j: usize| {
             let tests = s.cases.first().map(|c| &c.tests[..=j]);
@@ -348,34 +346,27 @@ impl Compiler {
                 })
                 .collect(),
             residual,
-            single: matches!(s.mode, Mode::First | Mode::Route | Mode::Match),
+            single: matches!(s.mode, Mode::First | Mode::Route | Mode::Match)
+                && !s.outputs.iter().any(|f| f.collect),
             grid: None,
         };
         dispatch.tabulate();
         s.dispatch = Some(Box::new(dispatch));
     }
-    fn isolate_outputs(&self, s: &mut Switch) {
-        let computed = |e: &&Expr| e.literal(&self.code).is_none();
-        let mut touched: Vec<_> = s.outputs.iter().map(|f| f.target.slot).collect();
-        for e in s.values().filter(computed) {
-            if e.records.is_some() || e.reads_context {
-                return;
-            }
-            touched.extend(e.reads(&self.code))
-        }
-        let mut seen = HashMap::default();
-        for slot in touched {
-            *seen.entry(slot).or_insert(0) += 1
-        }
+    pub(super) fn chained(&self, s: &Switch) -> bool {
         let within = |a: Slot, b: Slot| self.slots.ancestors(a).any(|s| s == b);
-        for field in &mut s.outputs {
-            let own = field.target.slot;
-            field.exclusive = !field.collect
-                && seen.iter().all(|(&slot, &count)| match slot == own {
-                    true => count == 1,
-                    false => !within(slot, own) && !within(own, slot),
-                })
-        }
+        let sees = |e: &Expr, own: usize| {
+            let mut others = s.outputs.iter().enumerate().filter(|(j, _)| *j != own);
+            others.any(|(_, field)| {
+                let slot = field.target.slot;
+                e.records.is_some()
+                    || e.reads_context
+                    || (e.reads(&self.code))
+                        .any(|r| r == slot || within(r, slot) || within(slot, r))
+            })
+        };
+        let mut cells = s.cases.iter().flat_map(|c| c.values.iter().enumerate());
+        cells.any(|(j, e)| e.as_ref().is_some_and(|e| sees(e, j)))
     }
     fn addressed<'v>(
         &'v self,

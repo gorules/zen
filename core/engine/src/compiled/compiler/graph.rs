@@ -186,18 +186,18 @@ impl Compiler {
             Step::Field(k) => Some((k.as_str().into(), src)),
             _ => None,
         };
+        let head = |target: &Target| {
+            let key: Name = target.path.split('.').next()?.into();
+            let slot = self.slots.get(value, Step::Field((*key).into()))?;
+            Some((key, slot))
+        };
         let fields: Vec<_> = match (path, op) {
             (Some(key), _) if key.is_empty() || key.contains('.') => vec![],
             (Some(key), _) => vec![(key.clone(), value)],
-            (_, Op::Assign(_))
-            | (
-                _,
-                Op::Switch(Switch {
-                    mode: Mode::First, ..
-                }),
-            ) => {
-                let children = self.slots.children(value).iter();
-                children.filter_map(named).collect()
+            (_, Op::Assign(list)) => list.iter().filter_map(|a| head(&a.target)).collect(),
+            (_, Op::Switch(s)) if s.mode == Mode::First && !s.clash => {
+                let written = s.columns().map(|j| &s.outputs[j].target);
+                written.filter_map(head).collect()
             }
             (_, Op::Call(Child::Linked(g))) => {
                 let exports = g.exports.iter().map(|p| &p.target);
@@ -367,7 +367,6 @@ impl Compiler {
         }
         for &i in &order {
             let prior_effects = self.effects;
-            let prior_local = self.local_effects;
             let mut node = model.nodes[i].clone();
             let mut salt = 0;
             let mut error = None;
@@ -584,10 +583,7 @@ impl Compiler {
                         list.push(self.assignment(scope, value, &e.key, &e.value));
                         scope.dollar = Some(value);
                     }
-                    let draws = |a: &Assignment| {
-                        let code = self.code[a.source.id.0].as_ref();
-                        (usize::from(code.is_ok_and(lane::Program::draws)), false)
-                    };
+                    let draws = |a: &Assignment| (usize::from(a.source.draws), false);
                     let span = if self.effects - prior_effects > 1 {
                         Span::plan(list.iter().map(draws))
                     } else {
@@ -615,11 +611,14 @@ impl Compiler {
                                 id: field.id.clone(),
                                 target: self.target(value, &path.into()),
                                 collect: collect && mode == Mode::First,
-                                exclusive: false,
                             })
                         })
                         .collect();
-                    Op::Switch(self.table(scope, mode, &content.inputs, outputs, &content.rules))
+                    let mut table =
+                        self.table(scope, mode, &content.inputs, outputs, &content.rules);
+                    table.clash =
+                        Target::clash(table.outputs.iter().map(|o| &o.target)) || table.scattered();
+                    Op::Switch(table)
                 }
                 DecisionNode { content } => {
                     let aliased =
@@ -713,7 +712,6 @@ impl Compiler {
             let effects = self.effects - prior_effects;
             nodes.push(Node {
                 effects,
-                ordered_items: effects != 0 || self.local_effects != prior_local || overlapping,
                 retain,
                 merges,
                 model: Arc::new(node.into()),
@@ -811,14 +809,10 @@ impl Compiler {
                     *slot = self.slots.field(n.arg, name)
                 }
                 if script.sharing != Sharing::Nothing && !script.draws {
-                    n.effects -= 1;
-                    n.ordered_items = false
+                    n.effects -= 1
                 }
             } else if let Op::Call(Child::Linked(child)) = &mut n.op {
-                n.effects -= self.specialize(child);
-                if n.effects == 0 && effects > 0 && !child.nodes.iter().any(|v| v.ordered_items) {
-                    n.ordered_items = false
-                }
+                n.effects -= self.specialize(child)
             }
             let scoped = |e: &Expr| e.records.is_some();
             n.needs_history &= n.select.as_ref().is_some_and(scoped)
@@ -852,11 +846,8 @@ impl Compiler {
             let node = &g.nodes[id.0];
             // A selector and a body are separate observable sites. Child
             // graphs and assignments otherwise delimit their own intervals.
-            let atomic = matches!(node.op, Op::Switch(_))
-                || node
-                    .select
-                    .as_ref()
-                    .is_some_and(|e| self.code[e.id.0].as_ref().is_ok_and(lane::Program::draws));
+            let atomic = matches!(node.op, Op::Switch(_)) && node.in_turn()
+                || node.effects > 1 && node.select.as_ref().is_some_and(|e| e.draws);
             (node.effects, atomic)
         }));
 

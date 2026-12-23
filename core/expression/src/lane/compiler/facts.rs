@@ -4,7 +4,7 @@ use crate::lexer::{
     ArithmeticOperator as A, Bracket, ComparisonOperator as C, LogicalOperator as L, Operator,
 };
 use crate::parser::Node;
-use rust_decimal::{prelude::ToPrimitive, Decimal};
+use rust_decimal::Decimal;
 use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::ops::RangeBounds;
 use zen_types::variable::Variable;
@@ -15,8 +15,6 @@ pub struct Facts {
     pub literal: Option<Literal>,
     pub projection: Option<Slot>,
     pub tests: Option<Vec<(Slot, Test)>>,
-    pub integer: Option<Slot>,
-    pub unconditional: bool,
     pub fresh: bool,
 }
 
@@ -75,35 +73,12 @@ impl<'a> Compiler<'a> {
     pub(super) fn facts(&mut self, root: &'a Node<'a>, unary: bool) -> Facts {
         let root = Self::inner(root);
         let literal = Self::literal(root).filter(|_| !unary);
-        let mut facts = Facts {
-            unconditional: literal.is_some() || Self::bounded_draw(root),
+        Facts {
             literal,
             projection: self.field(root).filter(|_| !unary),
             tests: self.tests(root, unary),
             fresh: Self::fresh(root),
-            ..Default::default()
-        };
-        if let Node::Binary {
-            left,
-            operator,
-            right,
-        } = root
-        {
-            let pair = match (self.field(left), self.field(right)) {
-                (Some(s), None) => Some(s).zip(Self::literal(right)),
-                (None, Some(s)) => Some(s).zip(Self::literal(left)),
-                _ => None,
-            };
-            if let (Operator::Arithmetic(op), Some((s, Literal::Number(n)))) = (operator, pair) {
-                let fits = match op {
-                    A::Add | A::Subtract => n.to_i64().is_some(),
-                    A::Multiply => n.to_i32().is_some(),
-                    _ => false,
-                };
-                facts.integer = (n.is_integer() && fits).then_some(s)
-            }
         }
-        facts
     }
     fn inner(mut n: &'a Node<'a>) -> &'a Node<'a> {
         while let Node::Closure { body: next, .. }
@@ -144,16 +119,6 @@ impl<'a> Compiler<'a> {
     }
     fn constant(n: &'a Node<'a>) -> Option<Literal> {
         Self::literal(n).or_else(|| Self::number(n).map(Literal::Number))
-    }
-    fn bounded_draw(root: &'a Node<'a>) -> bool {
-        let Node::FunctionCall {
-            kind: FunctionKind::Internal(F::Rand),
-            arguments: [max],
-        } = root
-        else {
-            return false;
-        };
-        matches!(Self::literal(max), Some(Literal::Number(n)) if n.round().to_i64().is_some_and(|max| max >= 0))
     }
     fn tests(&mut self, n: &'a Node<'a>, unary: bool) -> Option<Vec<(Slot, Test)>> {
         let n = Self::inner(n);

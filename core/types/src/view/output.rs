@@ -52,6 +52,30 @@ impl<'a> Output<'a> {
         lists.offsets.extend_from_slice(offsets);
         Rc::get_mut(&mut lists.items).unwrap()
     }
+    /// Put the items of nested lists in place of those lists.
+    pub fn flatten(&mut self) {
+        let Lists { offsets, items } = self.lists.as_deref_mut().expect("lists");
+        if let Some((ends, inner)) = items.grouped() {
+            offsets.iter_mut().for_each(|end| *end = ends[*end]);
+            *items = inner.clone();
+            return;
+        }
+        let mut cells = Vec::with_capacity(items.len());
+        let mut start = offsets[0];
+        for end in offsets {
+            for list in (start..*end).map(|i| items.at(i)) {
+                match list.list_len() {
+                    Some(n) => cells.extend((0..n).map(|i| list.element(i))),
+                    None => cells.push(list),
+                }
+            }
+            start = std::mem::replace(end, cells.len())
+        }
+        let mut flat = Self::new();
+        flat.collect_typed(cells.len(), |i| std::mem::take(&mut cells[i]));
+        flat.resolve_missing();
+        *items = Rc::new(flat)
+    }
     pub fn grouped(&self) -> Option<(&[usize], &Rc<Self>)> {
         if !matches!(self.kind, Kind::Lists) || !self.exceptions.is_empty() {
             return None;
@@ -59,29 +83,24 @@ impl<'a> Output<'a> {
         let Lists { offsets, items } = self.lists.as_deref()?;
         Column::contiguous(offsets, items.len()).then_some((offsets, items))
     }
-    /// Keep a numeric buffer as long as any numbers are present. In a
-    /// completely nonnumeric projection the values vector is already dense.
+    /// The integer a number stands for, unless that would change how it prints.
+    #[inline]
+    pub fn exact(n: Decimal) -> Option<i64> {
+        if n.scale() != 0 || n.is_zero() && n.is_sign_negative() {
+            return None;
+        }
+        n.mantissa().try_into().ok()
+    }
+    /// Keep a numeric buffer as long as any numbers are present: integers up
+    /// to the first other number. In a completely nonnumeric projection the
+    /// values vector is already dense.
     pub fn collect_numeric(&mut self, n: usize, mut get: impl FnMut(usize) -> ValueRef<'a>) {
         self.values();
         for i in 0..n {
             match get(i) {
                 ValueRef::Number(value) => {
-                    self.kind = Kind::Decimal;
                     self.exceptions.extend(1..=i);
-                    self.decimals.resize(n, Decimal::ZERO);
-                    self.decimals[..i].fill(Decimal::ZERO);
-                    self.decimals[i] = value;
-                    Self::fill(
-                        &mut self.decimals[i + 1..],
-                        &mut self.values,
-                        &mut self.exceptions,
-                        i + 1,
-                        |j| match get(j) {
-                            ValueRef::Number(x) => Ok(x),
-                            other => Err(other),
-                        },
-                    );
-                    return;
+                    return self.collect_numbers(i, value, n, get);
                 }
                 other => {
                     if i == 0 {
@@ -91,6 +110,53 @@ impl<'a> Output<'a> {
                 }
             }
         }
+    }
+    fn collect_numbers(
+        &mut self,
+        start: usize,
+        first: Decimal,
+        n: usize,
+        mut get: impl FnMut(usize) -> ValueRef<'a>,
+    ) {
+        let (mut i, mut wide) = (start, Some(first));
+        self.kind = Kind::I64;
+        self.ints.resize(n, 0);
+        self.ints[..start].fill(0);
+        while let Some(v) = wide.and_then(Self::exact) {
+            self.ints[i] = v;
+            i += 1;
+            wide = loop {
+                if i == n {
+                    return;
+                }
+                match get(i) {
+                    ValueRef::Number(v) => break Some(v),
+                    other => {
+                        Self::override_cell(&mut self.values, &mut self.exceptions, i, other);
+                        self.ints[i] = 0;
+                        i += 1
+                    }
+                }
+            }
+        }
+        self.kind = Kind::Decimal;
+        self.decimals.clear();
+        self.decimals
+            .extend(self.ints[..i].iter().map(|&v| Decimal::from(v)));
+        self.decimals.extend(wide);
+        self.decimals.resize(n, Decimal::ZERO);
+        let (dst, values, exceptions) =
+            (&mut self.decimals, &mut self.values, &mut self.exceptions);
+        Self::fill(
+            &mut dst[i + 1..],
+            values,
+            exceptions,
+            i + 1,
+            |j| match get(j) {
+                ValueRef::Number(x) => Ok(x),
+                other => Err(other),
+            },
+        )
     }
 
     /// Recover a typed lane after selecting among heterogeneous sources.
@@ -207,6 +273,9 @@ impl<'a> Output<'a> {
         if self.exception(row).is_some() {
             Self::override_cell(&mut self.values, &mut self.exceptions, row, v);
             return;
+        }
+        if let (Kind::I64, Some(n)) = (&self.kind, v.number().and_then(Self::exact)) {
+            return self.ints[row] = n;
         }
         match (&self.kind, v) {
             (Kind::Values, v) => self.values[row] = v,
@@ -1241,6 +1310,11 @@ impl<'a> Storage<'a> {
         self.children[slot.index()].clear();
         self.patch(slot);
         std::mem::replace(&mut self.bindings[slot.index()], next)
+    }
+    /// Give a field its place among the keys of its record before a write.
+    pub fn declare(&mut self, slot: Slot) {
+        self.touch(slot);
+        self.patch(slot)
     }
     // Retain insertion order independently of when the linker first read a key.
     fn patch(&mut self, mut child: Slot) {

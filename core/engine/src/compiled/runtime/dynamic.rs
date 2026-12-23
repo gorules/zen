@@ -44,7 +44,7 @@ impl Resolved {
             )
         };
         let mut nodes = g.nodes.iter();
-        let pure = nodes.all(|n| !n.ordered_items && direct(&n.op));
+        let pure = nodes.all(|n| n.effects == 0 && direct(&n.op));
         // An item failure prevents loading later items of that parent.
         // Only simple direct reads on a record can continue without a barrier.
         let projections = pure

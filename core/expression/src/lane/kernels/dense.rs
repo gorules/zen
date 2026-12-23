@@ -31,16 +31,9 @@ impl<'a> Numbers<'a> {
         }
     }
     pub fn literal(n: Decimal) -> Self {
-        Self::exact(n)
+        Output::exact(n)
             .map(Self::Integer)
             .unwrap_or(Self::Decimal(n))
-    }
-    #[inline]
-    fn exact(n: Decimal) -> Option<i64> {
-        if n.scale() != 0 || n.is_zero() && n.is_sign_negative() {
-            return None;
-        }
-        n.mantissa().try_into().ok()
     }
     #[inline(always)]
     fn number(self, i: usize) -> Decimal {
@@ -95,7 +88,7 @@ impl<'a> Numbers<'a> {
         if self.is_integer() {
             return Some(self.integer(i));
         }
-        self.decimal(i).and_then(Self::exact)
+        self.decimal(i).and_then(Output::exact)
     }
     // Only initialized integer buffers can ignore the masks during pure
     // arithmetic. Repair exceptional cells before their result is consumed.

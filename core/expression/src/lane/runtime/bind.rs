@@ -249,12 +249,17 @@ impl<'p, 'a> Bound<'p, 'a> {
     }
     pub(super) fn gather(&self, s: Slot, domain: Domain, out: &mut Output<'a>) -> bool {
         if let Some(outer) = self.outer(s) {
+            // Items in a row share the value of their parent.
+            let mut last = (usize::MAX, Cell::Missing);
             out.collect_typed(domain.len, |i| {
-                if domain.active(i) {
-                    outer.rows.direct(s, outer.parent(i))
-                } else {
-                    Cell::Missing
+                if !domain.active(i) {
+                    return Cell::Missing;
                 }
+                let parent = outer.parent(i);
+                if last.0 != parent {
+                    last = (parent, outer.rows.direct(s, parent))
+                }
+                last.1.clone()
             });
             return true;
         }

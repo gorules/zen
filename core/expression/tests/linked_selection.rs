@@ -566,3 +566,45 @@ fn grouped_items_must_fill_their_offsets() {
         }
     }
 }
+
+#[test]
+fn computed_keys_and_flat_maps_run_per_column() {
+    let rows = [
+        json!({"items": [{"k": "a", "l": [1, 2]}, {"k": "b", "l": []}, {"k": "z", "l": 3}], "rates": {"a": 1, "b": 2}}),
+        json!({"items": [], "rates": {"a": 4}}),
+        json!({"items": [{"k": 1, "l": [[5], null]}, {"k": "a", "l": null}], "rates": {"a": 6}}),
+        json!({"items": [{"k": "a", "l": [[7]]}, {"l": [8]}], "rates": null}),
+        json!({"items": 5, "rates": {}}),
+    ];
+    for (src, columns) in [
+        ("map(items, rates[#.k])", true),
+        ("map(items, rates[#.k] ?? rates['a'])", true),
+        ("flatMap(items, #.l)", true),
+        ("flatMap(items, [#.k, rates[#.k]])", true),
+        ("flatMap(items, map(items, #.k))", true),
+        ("flatMap(items, filter(#.l, # > 1))", true),
+        ("len(flatMap(items, #.l + 1))", true),
+        ("rates = {a: 9}; map(items, rates[#.k])", false),
+        ("rates.a = 9; map(items, rates[#.k])", false),
+        ("map(items, (k = 'a'; rates[k]))", false),
+    ] {
+        let Ok(p) = Program::standard(src) else {
+            assert!(compile_expression(src).is_err(), "{src}");
+            continue;
+        };
+        let v1 = compile_expression(src).unwrap();
+        let mut vm = Runner::new();
+        vm.enable_diagnostics(true);
+        let mut out = Output::new();
+        vm.run(&p.bind(&rows[..]), &mut out);
+        let path = vm.diagnostics().unwrap().path;
+        assert_eq!(path == ExecutionPath::Columns, columns, "{src}");
+        for (i, row) in rows.iter().enumerate() {
+            let got = vm
+                .error(i)
+                .map_or_else(|| Ok(json!(out.at(i).materialize())), |_| Err(()));
+            let expected = v1.evaluate(row.into()).map(|v| json!(v)).map_err(|_| ());
+            assert_eq!(got, expected, "{src} at {i}");
+        }
+    }
+}

@@ -250,11 +250,14 @@ impl<'a> Runner<'a> {
         std::mem::swap(&mut faults, &mut self.faults);
         let base = self.faults.errors.len();
         self.faults.errors.append(&mut faults.errors);
-        if it.kind == Loop::Map && !it.sum {
+        if matches!(it.kind, Loop::Map | Loop::FlatMap) && !it.sum {
             let mut output = std::mem::take(&mut self.vectors[dst].output);
             let child = output.lists(offsets);
             self.export(&items, it.body.result, child);
             child.resolve_missing();
+            if it.kind == Loop::FlatMap {
+                output.flatten()
+            }
             if !faults.is_empty() {
                 for (row, range) in offsets.windows(2).enumerate() {
                     if let Some(i) = (range[0]..range[1]).find(|&i| faults.failed(i)) {

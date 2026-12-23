@@ -141,11 +141,10 @@ impl Compiler {
         let mut reads_context = false;
         let mut records = None;
         let mut projection = None;
-        let mut ordered = false;
+        let mut draws = false;
         let linked = self.code[id.0].as_ref().map_err(Clone::clone).map(|p| {
-            ordered = p.ordered();
-            self.effects += usize::from(p.draws());
-            self.local_effects += usize::from(ordered);
+            draws = p.draws();
+            self.effects += usize::from(draws);
             let links = scope.link(p, &mut self.slots);
             uses_dollar = links.dollar;
             reads_context = links.context;
@@ -160,7 +159,7 @@ impl Compiler {
             id,
             predicate: None,
             projection,
-            ordered,
+            draws,
             uses_dollar,
             reads_context,
             records,
@@ -177,11 +176,6 @@ impl Compiler {
         outputs: Vec<Field>,
         rules: &[HashMap<Name, Name>],
     ) -> Switch {
-        let before = self.local_effects;
-
-        for field in outputs.iter().filter(|f| f.collect) {
-            self.slots.collection(field.target.slot, std::iter::empty());
-        }
         let reference = matches!(mode, Mode::First | Mode::Collect).then(|| self.slots.scope());
         let scope = Scope {
             dollar: reference,
@@ -245,10 +239,10 @@ impl Compiler {
                 })
         });
         let reference = reference.map(|dollar| (dollar, self.slots.field(scope.input, "$")));
-        // Tests in the same input column share a stable binding for one
-        // selection phase. Exclude mutable tables and the changing local $.
+        // Equal tests in the same input column have one answer, unless they
+        // draw or read the changing local $.
         let mut predicates = 0;
-        if self.local_effects == before && reference.is_none() {
+        if reference.is_none() {
             let mut seen: HashMap<(usize, ExprId), usize> = HashMap::default();
             for case in &cases {
                 for (j, test) in case.tests.iter().enumerate() {
@@ -261,7 +255,7 @@ impl Compiler {
             for case in &mut cases {
                 for (j, test) in case.tests.iter_mut().enumerate() {
                     if let Some(e) = test {
-                        if seen[&(j, e.id)] > 1 && e.linked.is_ok() && !e.ordered {
+                        if seen[&(j, e.id)] > 1 && e.linked.is_ok() && !e.draws {
                             e.predicate = Some(*groups.entry((j, e.id)).or_insert_with(|| {
                                 predicates += 1;
                                 predicates - 1

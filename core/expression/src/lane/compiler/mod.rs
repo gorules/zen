@@ -269,7 +269,7 @@ struct Compiler<'a> {
     steps: Vec<StepSource>,
     slots: Slots,
     /// The slot of each read and the number of stores before it. A store
-    /// or a computed key has no known slot.
+    /// has no slot.
     accesses: Vec<(Option<Slot>, usize)>,
     scopes: Vec<(Slot, Option<&'a str>)>,
     stores: usize,
@@ -417,9 +417,7 @@ impl<'a> Compiler<'a> {
                     Op::Read(s, mode)
                 } else if let Node::Member { node, property } = n {
                     let a = self.node(node, code)?;
-                    let b = self.node(property, code)?;
-                    self.note(None);
-                    Op::Fetch(a, b)
+                    Op::Fetch(a, self.node(property, code)?)
                 } else {
                     unreachable!()
                 }

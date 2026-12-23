@@ -1,33 +1,6 @@
 use super::*;
 
 impl<'a> Frame<'a> {
-    pub(super) fn total(&self, e: &Expr, rows: &[usize], cx: &Context) -> bool {
-        let (Ok(map), Ok(code)) = (&e.linked, &cx.code[e.id.0]) else {
-            return false;
-        };
-        if code.facts.unconditional {
-            return true;
-        }
-        if e.records.is_some() {
-            return false;
-        }
-        if let Some(s) = code.facts.projection {
-            if matches!(code.slots()[s].step, Step::Field(_))
-                && code.slots()[s].parent == Slot::ROOT
-            {
-                let root = map[Slot::ROOT];
-                return map[s] != root
-                    && self.data.layout()[map[s]].parent == root
-                    && (matches!(self.data.input(root), Some(Column::Struct(_)))
-                        || rows.iter().all(|&r| self.data.at(root, r).is_record()));
-            }
-        }
-        code.facts.integer.is_some_and(|s| {
-            let slot = map[s];
-            matches!(self.data.column(slot),Some(Column::I64(v)) if v.len()>=self.data.len())
-        })
-    }
-
     // All expression execution, including unary predicates, passes here.
     pub(super) fn eval(
         &mut self,

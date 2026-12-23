@@ -27,7 +27,6 @@ struct Compiler {
     steps: bool,
     effects: usize,
     slots: Slots,
-    local_effects: usize,
     scripts: HashMap<(Name, Name), Script>,
     js_compiler: Option<rquickjs::Context>,
     shared_state: bool,

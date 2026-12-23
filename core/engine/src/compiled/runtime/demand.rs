@@ -320,9 +320,9 @@ impl<'a> Frame<'a> {
             return;
         }
         // Items share the draws of their row, so each one finishes in turn.
-        let step = match b.effects {
-            0 | 1 => selected.len(),
-            _ => 1,
+        let step = match b.effects > 0 && b.op.in_turn() {
+            true => 1,
+            false => selected.len(),
         };
         let mut picks = vec![];
         let mut rows = Cow::Borrowed(rows);

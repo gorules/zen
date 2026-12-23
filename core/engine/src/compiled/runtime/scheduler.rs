@@ -762,33 +762,6 @@ impl<'a> Frame<'a> {
         vec![]
     }
 
-    // Only waive the item barrier if a previous item cannot fail or
-    // mutate the next one. Draws remain in the ordinary request interval.
-    fn total_items(&self, node: &Node, domain: &[usize], cx: &Context) -> bool {
-        if node.effects == 0 {
-            return false;
-        }
-        let check = |n: &Node| {
-            n.op.assignments().is_some_and(|list| {
-                !list.overlapping
-                    && list.iter().all(|a| {
-                        (!a.source.ordered
-                            || cx.code[a.source.id.0]
-                                .as_ref()
-                                .is_ok_and(|p| p.facts.unconditional))
-                            && self.total(&a.source, domain, cx)
-                    })
-            })
-        };
-        let bound = |n: &Node| matches!(n.op, Op::Input(None) | Op::Output(None));
-        match &node.op {
-            Op::Call(Child::Linked(g)) if g.straight => g
-                .nodes
-                .iter()
-                .all(|n| n.each.is_none() && n.select.is_none() && (bound(n) || check(n))),
-            _ => check(node),
-        }
-    }
     async fn each(
         &mut self,
         node: &Node,
@@ -844,9 +817,9 @@ impl<'a> Frame<'a> {
                 frame
                     .dynamic(node, key, &domain, Some(&offsets), depth, cx)
                     .await;
-            } else if node.ordered_items && !frame.total_items(node, &domain, cx) {
+            } else if node.in_turn() {
                 for range in offsets.windows(2) {
-                    let opened = cx.enter(node.effects > 0);
+                    let opened = cx.enter(true);
                     for row in domain[range[0]..range[1]].chunks(1) {
                         let mut own = Box::pin(frame.execute(node, row, depth, cx)).await;
                         if picks.is_empty() {

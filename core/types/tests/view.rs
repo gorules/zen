@@ -1,4 +1,5 @@
-use serde_json::json;
+use rust_decimal::Decimal;
+use serde_json::{json, Value};
 use zen_types::variable::Variable;
 use zen_types::view::*;
 
@@ -51,7 +52,7 @@ fn exceptions_are_logical_cells_and_reset_on_reuse() {
         3 => ValueRef::Text("other"),
         _ => ValueRef::Number(i.into()),
     });
-    assert!(matches!(out.base(), Column::Decimal(_)));
+    assert!(matches!(out.base(), Column::I64(_)));
     let selected = View::from(&out).select(&[3, 1, 3, 4, 0]);
     assert_eq!(selected.at(0).text(), Some("other"));
     assert!(matches!(selected.at(1), ValueRef::Null));
@@ -60,6 +61,14 @@ fn exceptions_are_logical_cells_and_reset_on_reuse() {
     assert!(matches!(selected.at(4), ValueRef::Missing));
     out.replace(3, ValueRef::Missing);
     assert!(matches!(out.at(3), ValueRef::Missing));
+    out.collect_numeric(4, |i| match i {
+        0 => ValueRef::Null,
+        1 => ValueRef::Number(i.into()),
+        _ => ValueRef::Number(Decimal::new(25, 1)),
+    });
+    assert!(matches!(out.base(), Column::Decimal(_)));
+    let cells = (0..4).map(|i| out.at(i).materialize().to_value());
+    assert_eq!(cells.collect::<Value>(), json!([null, 1, 2.5, 2.5]));
     out.collect_integers(2, |i| Ok(i as i64));
     assert!(matches!(out.column(), Column::I64([0, 1])));
     assert!(matches!(out.at(3), ValueRef::Missing));

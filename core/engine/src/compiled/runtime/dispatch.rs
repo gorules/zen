@@ -93,8 +93,8 @@ impl<'a> Frame<'a> {
         picks: &mut Vec<Pick>,
         site: Site,
         cx: &mut Context,
-        lists: &mut matching::Collections<'a>,
-    ) -> Vec<Hit> {
+        cells: &mut [matching::Cells<'a>],
+    ) -> Vec<Option<usize>> {
         let policy = matches!(site, Site::Policy(_));
         let traced = cx.options.trace && policy;
         let mut ready = vec![vec![false; self.data.len()]; s.inputs.len()];
@@ -104,7 +104,7 @@ impl<'a> Frame<'a> {
         });
         let Some(plan) = plan else {
             picks.resize_with(self.data.len(), Pick::default);
-            self.evaluate_cases(s, rows, picks, site, cx, lists, None, &mut ready);
+            self.evaluate_cases(s, rows, picks, site, cx, cells, None, &mut ready);
             return vec![];
         };
         if cx.options.trace {
@@ -120,16 +120,16 @@ impl<'a> Frame<'a> {
         let found: Vec<_> = (plan.addresses.iter())
             .map(|address| self.classes(s, address, rows, &mut ready, cx))
             .collect();
-        let (verdicts, cells) = plan.resolve(&found);
-        cx.observe(|d| d.lookups += cells.iter().filter(|&&i| verdicts.exact(i)).count());
-        let hits: Vec<_> = cells.iter().map(|&i| verdicts.hits[i]).collect();
+        let (verdicts, places) = plan.resolve(&found);
+        cx.observe(|d| d.lookups += places.iter().filter(|&&i| verdicts.exact(i)).count());
+        let hits: Vec<_> = places.iter().map(|&i| verdicts.hits[i]).collect();
         let picked = s.mode != Mode::First || cx.options.trace || hits.contains(&Hit::Undecided);
         if picked {
             picks.resize_with(self.data.len(), Pick::default)
         }
         let mut groups: Vec<Candidates> = vec![];
         let mut fallback = vec![];
-        for (k, (&r, &i)) in rows.iter().zip(&cells).enumerate().filter(|_| picked) {
+        for (k, (&r, &i)) in rows.iter().zip(&places).enumerate().filter(|_| picked) {
             if traced {
                 if !verdicts.exact(i) {
                     fallback.push(r);
@@ -185,68 +185,12 @@ impl<'a> Frame<'a> {
             }
         }
         if !groups.is_empty() {
-            self.evaluate_cases(s, rows, picks, site, cx, lists, Some(groups), &mut ready)
+            self.evaluate_cases(s, rows, picks, site, cx, cells, Some(groups), &mut ready)
         }
         if !fallback.is_empty() {
-            self.evaluate_cases(s, &fallback, picks, site, cx, lists, None, &mut ready)
+            self.evaluate_cases(s, &fallback, picks, site, cx, cells, None, &mut ready)
         }
-        let (Site::Node(node), Mode::First) = (site, s.mode) else {
-            return hits;
-        };
-        for j in 0..s.outputs.len() {
-            self.constants(s, j, rows, |k| hits[k].case(), None, cx)
-        }
-        let bare = |hit: Hit| match hit {
-            Hit::Miss if !picked => Some(Cell::Null),
-            Hit::Case(i) if s.cases[i].values.iter().all(Option::is_none) => {
-                Some(Cell::EmptyRecord)
-            }
-            _ => None,
-        };
-        let chosen = rows.iter().zip(&hits);
-        let (chosen, mut values): (Vec<_>, Vec<_>) = chosen
-            .filter_map(|(&r, &hit)| Some((r, bare(hit)?)))
-            .unzip();
-        if !chosen.is_empty() {
-            let mut out = self.data.buffer();
-            out.values().append(&mut values);
-            self.scatter(node.value, &chosen, out)
-        }
-        hits
-    }
-
-    pub(super) fn constants(
-        &mut self,
-        s: &Switch,
-        j: usize,
-        rows: &[usize],
-        case: impl Fn(usize) -> Option<usize>,
-        absent: Option<Cell<'a>>,
-        cx: &Context,
-    ) {
-        let mut known = vec![None; s.cases.len()];
-        let mut value = |k: usize| {
-            let i = case(k)?;
-            let e = s.cases[i].values[j].as_ref()?;
-            Some(Cell::clone(known[i].get_or_insert_with(|| {
-                e.literal(cx.code).expect("constant").cell()
-            })))
-        };
-        let slot = s.outputs[j].target.slot;
-        let mut out = self.data.buffer();
-        let covered = |k: &usize| case(*k).is_some_and(|i| s.cases[i].values[j].is_some());
-        if absent.is_some() || (0..rows.len()).all(|k| covered(&k)) {
-            out.collect_typed(rows.len(), |k| {
-                value(k).or_else(|| absent.clone()).unwrap_or_default()
-            });
-            return self.scatter(slot, rows, out);
-        }
-        let active: Vec<_> = (0..rows.len()).filter(covered).collect();
-        if !active.is_empty() {
-            out.collect_typed(active.len(), |k| value(active[k]).unwrap_or_default());
-            let rows: Vec<_> = active.iter().map(|&k| rows[k]).collect();
-            self.scatter(slot, &rows, out)
-        }
+        hits.into_iter().map(Hit::case).collect()
     }
 }
 

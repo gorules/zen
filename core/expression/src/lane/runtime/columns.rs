@@ -1,5 +1,4 @@
 use super::*;
-use crate::functions::ClosureFunction as Loop;
 use crate::lane::builtins::{Input, Lane};
 use crate::lane::kernels::Numbers;
 use crate::lane::{Lent, Reader};
@@ -424,7 +423,7 @@ impl<'a> Runner<'a> {
                     self.conditional(b, *r, branch, d, domain);
                     continue;
                 }
-                Op::Iterate(it) if it.independent && it.kind != Loop::FlatMap => {
+                Op::Iterate(it) if it.independent => {
                     if self.linked_items(b, it, d, domain) {
                         continue;
                     }
@@ -517,13 +516,21 @@ impl<'a> Runner<'a> {
                     }
                 }
                 if let Op::Fetch(list, key) = &inst.op {
-                    let list = self.vectors[list.index()].location;
-                    let key = self.vectors[key.index()].at(b, i).number();
-                    if let (Location::Input(s), Some(at)) = (list, key.and_then(|n| n.to_usize())) {
+                    let list = &self.vectors[list.index()];
+                    let key = self.vectors[key.index()].at(b, i);
+                    let at = key.number().and_then(|n| n.to_usize());
+                    if let (Location::Input(s), Some(at)) = (list.location, at) {
                         if let Some(v) = b.element(s, i, at) {
                             return v;
                         }
                     }
+                    if let Some(stats) = &mut self.stats {
+                        stats.scalar_cells += 1
+                    }
+                    return Kernel::fetch(&list.at(b, i), &key).unwrap_or_else(|e| {
+                        self.faults.set(i, e);
+                        Cell::Missing
+                    });
                 }
                 if matches!(
                     inst.op,

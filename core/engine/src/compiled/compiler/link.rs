@@ -10,6 +10,18 @@ struct Links {
 type Aliases = smallvec::SmallVec<[(Slot, Slot); 4]>;
 
 impl Published<'_> {
+    /// The output a name stands for, if every row has it. A name that others
+    /// share counts where all of them run one after the other.
+    fn output(&self, name: &str) -> Option<Slot> {
+        let line: Vec<_> = Edge::line(self.edges, self.nodes).collect();
+        let entry = self.nodes.first().filter(|n| {
+            matches!(n.op, Op::Input(_)) && !line.iter().any(|known| std::ptr::eq(*known, *n))
+        });
+        let line = line.into_iter().chain(entry);
+        let mut named = line.filter(|n| *n.model.name == *name).map(|n| n.output);
+        let nearest = named.next()?;
+        (named.count() + 1 == self.occurrences[name]).then_some(nearest)
+    }
     fn bind(self, history: Slot, local: &Slots, slots: &mut Slots, aliases: &mut Aliases) {
         aliases.push((history, self.slot));
         if self.items {
@@ -19,7 +31,7 @@ impl Published<'_> {
             let Step::Field(k) = &local[name].step else {
                 continue;
             };
-            let Some(&target) = self.names.get(k.as_str()) else {
+            let Some(target) = self.output(k) else {
                 continue;
             };
             if self.nested_input != Some(target) {
@@ -99,6 +111,18 @@ impl Scope<'_> {
 }
 
 impl Compiler {
+    pub(super) fn assignment(
+        &mut self,
+        scope: Scope,
+        root: Slot,
+        key: &Name,
+        value: &Name,
+    ) -> Assignment {
+        Assignment {
+            target: self.target(root, key),
+            source: self.expression(scope, value),
+        }
+    }
     pub fn path(&mut self, root: Slot, path: &str) -> Slot {
         path.split('.').fold(root, |p, k| self.slots.field(p, k))
     }

@@ -48,7 +48,6 @@ impl Resolved {
         // An item failure prevents loading later items of that parent.
         // Only simple direct reads on a record can continue without a barrier.
         let projections = pure
-            && g.straight
             && g.nodes.iter().all(|n| {
                 n.each.is_none()
                     && n.select.is_none()

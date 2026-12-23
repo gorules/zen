@@ -57,11 +57,6 @@ impl Notes {
     }
 }
 
-pub(super) struct Trail<'g> {
-    graph: &'g Graph,
-    visited: Vec<SmallVec<[usize; 14]>>,
-}
-
 /// How many items of a row ran, up to the first failure.
 pub(super) type Items = usize;
 
@@ -146,20 +141,6 @@ impl<'s> Results<'s> {
     }
 }
 
-impl<'g> Trail<'g> {
-    pub fn new(graph: &'g Graph) -> Self {
-        Self {
-            graph,
-            visited: vec![],
-        }
-    }
-    fn nodes(&self, index: usize, row: usize) -> impl DoubleEndedIterator<Item = usize> + '_ {
-        let own = self.visited.get(row).map(|v| v.as_slice());
-        let straight = if own.is_none() { index } else { 0 };
-        (0..straight).chain(own.unwrap_or(&[]).iter().copied())
-    }
-}
-
 impl Node {
     fn key(step: &Step) -> Option<&str> {
         match step {
@@ -175,17 +156,6 @@ impl Node {
             (Kind::DecisionTableNode { content }, Op::Switch(s)) => Some((content, s)),
             _ => None,
         }
-    }
-    fn arrivals<'n>(
-        &'n self,
-        g: &'n Graph,
-        routes: &'n [Route],
-        row: usize,
-    ) -> impl Iterator<Item = usize> + 'n {
-        let edges = self.edges.iter();
-        edges
-            .filter(move |e| g.straight || routes[e.from.0].passes(e, row))
-            .map(|e| e.from.0)
     }
     /// What the node worked on. Only a loop has items.
     fn scope(&self, data: &Storage, row: usize, out: &mut Json) {
@@ -296,22 +266,20 @@ impl<'a> Frame<'a> {
     /// is merged over itself: that changes nothing, not even its nulls.
     pub(super) fn begin(
         &mut self,
+        g: &Graph,
         index: usize,
         routes: &[Route],
-        trail: &mut Trail,
+        trail: &mut [Option<usize>],
         live: &[usize],
     ) {
-        let g = trail.graph;
         let node = &g.nodes[index];
-        if !g.straight && trail.visited.is_empty() {
-            trail.visited.resize_with(self.data.len(), Default::default)
-        }
         for &r in live {
             let trace = &mut self.traces[r];
             trace.text.item().push_str(&node.model.labels().head);
             trace.mark(Mark::Perf(0));
-            let last = trail.nodes(index, r).next_back();
-            let mut from: SmallVec<[usize; 4]> = node.arrivals(g, routes, r).collect();
+            let last = trail[r].replace(index);
+            let from = (node.edges.iter()).filter(|e| routes[e.from.0].passes(e, r));
+            let mut from: SmallVec<[usize; 4]> = from.map(|e| e.from.0).collect();
             let sent = |i: usize| self.data.observe(g.nodes[i].output, r);
             while from.len() > 1 && sent(from[0]).same_source(&sent(from[1])) {
                 from.remove(0);
@@ -324,9 +292,6 @@ impl<'a> Frame<'a> {
                 out.key("input").push('{');
                 out.key("$merge").list(from, id);
                 out.push('}')
-            }
-            if let Some(row) = trail.visited.get_mut(r) {
-                row.push(index)
             }
         }
     }

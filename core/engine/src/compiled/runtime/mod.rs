@@ -15,7 +15,7 @@ use crate::model::DecisionNodeKind as Kind;
 use crate::nodes::NodeHandlerExtensions;
 use crate::policy::EvaluationError as PolicyError;
 use matching::Pick;
-use record::{Executions, Items, Note, Notes, Trail};
+use record::{Executions, Items, Note, Notes};
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::Instant;
@@ -45,7 +45,7 @@ struct Context<'s> {
 pub(super) struct Frame<'a> {
     pub(super) data: Storage<'a>,
     vm: lane::Runner<'a>,
-    routing: Vec<scheduler::Routing>,
+    routing: Vec<Vec<scheduler::Route>>,
     members: Vec<demand::Members<'a>>,
     pub(super) errors: Vec<Option<Failure>>,
     pub(super) traces: Vec<Trace>,

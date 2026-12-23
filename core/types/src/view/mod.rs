@@ -71,6 +71,9 @@ impl Kinds {
     pub fn has(self, any: Self) -> bool {
         self.0 & any.0 != 0
     }
+    pub fn within(self, all: Self) -> bool {
+        self.0 & !all.0 == 0
+    }
 }
 impl FromIterator<Kinds> for Kinds {
     fn from_iter<T: IntoIterator<Item = Self>>(kinds: T) -> Self {

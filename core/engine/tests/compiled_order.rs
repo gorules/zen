@@ -70,6 +70,22 @@ impl Case {
         let program = Self::prepare(document.clone()).await;
         Self::matches_v1(&v1, &program, &document, rows).await
     }
+    /// As above, and every record lists its keys in the same order.
+    async fn keys_agree(document: Value, rows: &[Value]) {
+        Self::agrees(document.clone(), rows).await;
+        let v1 = DecisionEngine::default().with_loader(Self::loader(document.clone()));
+        let program = Self::prepare(document.clone()).await;
+        let mut session = program.session();
+        session.run(rows, Default::default()).await;
+        for (i, row) in rows.iter().enumerate() {
+            let Ok(expected) = v1.evaluate("main", row.into()).await else {
+                continue;
+            };
+            let text = |v: &Variable| serde_json::to_string(v).unwrap();
+            let result = text(&session.result(i).unwrap());
+            assert_eq!(result, text(&expected.result), "{row} {document}")
+        }
+    }
     /// The decisions a graph calls are linked, or loaded while it runs.
     async fn calls_agree(document: Value, children: &Value, rows: &[Value]) {
         let mut known = HashMap::new();
@@ -149,13 +165,23 @@ impl Random {
         self.0 ^= self.0 << 17;
         (self.0 >> 11) as usize % n
     }
-    fn graph(&mut self) -> Value {
+    fn seeds(count: u64) -> std::ops::Range<u64> {
+        let own = std::env::var("GRAPH_SEEDS");
+        1..own.map_or(count, |n| n.parse().unwrap())
+    }
+    /// V1 ends in place, so no key may hold different records in one graph.
+    fn graph(&mut self, calls: &[&str]) -> Value {
         let size = 3 + self.below(8);
         let id = |i: usize| format!("n{i}");
         let mut nodes = vec![Case::node("n0", "inputNode", json!({}))];
         let mut edges = vec![];
         for i in 1..size {
             let node = match self.below(11) {
+                _ if !calls.is_empty() && self.below(4) == 0 => {
+                    let content = json!({"key": self.pick(calls), "passThrough": self.below(3) > 0,
+                        "outputPath": (self.below(4) == 0).then(|| format!("r{i}"))});
+                    Case::node(&id(i), "decisionNode", content)
+                }
                 0..=2 => {
                     let tests = ["true", "false", "a > 1", "a <= 1", ""];
                     let tests = [0; 3].map(|_| tests[self.below(5)]);
@@ -163,7 +189,17 @@ impl Random {
                     Case::switch(&id(i), hit, &tests[..2 + self.below(2)])
                 }
                 3..=5 => Case::node(&id(i), "outputNode", json!({})),
-                6 => Case::expression(&id(i), "flag + 1"),
+                6 => {
+                    let mut keys = ["x", "y", "a"];
+                    keys.swap(0, self.below(3));
+                    let fields = keys[..2].iter().enumerate().map(|(j, key)| {
+                        let value = self.pick(&["flag + 1", "a", "null", "5"]);
+                        json!({"id": j.to_string(), "key": key, "value": value})
+                    });
+                    let fields: Value = fields.collect();
+                    let content = json!({"expressions": fields, "passThrough": self.below(2) == 0});
+                    Case::node(&id(i), "expressionNode", content)
+                }
                 7 => Case::expression(&id(i), "len(keys($nodes))"),
                 9 => Case::expression(&id(i), "[type($root), len(keys($root))]"),
                 8 => {
@@ -334,6 +370,80 @@ impl Random {
         }
         json!({"nodes": nodes, "edges": edges})
     }
+    /// A value which mostly fits a schema.
+    fn fitting(&mut self, schema: &Value) -> Value {
+        if self.below(40) == 0 {
+            return self.value(1);
+        }
+        match schema["type"].as_str() {
+            Some("object") => {
+                let mut value = json!({});
+                for (key, field) in schema["properties"].as_object().unwrap() {
+                    let required = schema["required"].as_array().unwrap().contains(&json!(key));
+                    if required || self.below(4) > 0 {
+                        value[key] = self.fitting(field)
+                    }
+                }
+                value
+            }
+            Some("array") => {
+                let least = schema["minItems"].as_u64().unwrap() as usize;
+                let len = least + self.below(3);
+                (0..len).map(|_| self.fitting(&schema["items"])).collect()
+            }
+            Some("integer") => json!(1 + self.below(5)),
+            Some("number") => json!([2.5, 3.0][self.below(2)]),
+            Some("boolean") => json!(true),
+            _ if schema.to_string().contains("date") => {
+                json!(self.pick(&["2024-01-15", "2024/01/15", "2023-02-01"]))
+            }
+            _ => json!("x"),
+        }
+    }
+    /// A schema for most values of one kind.
+    fn schema(&mut self, depth: usize) -> Value {
+        match self.below(if depth < 3 { 12 } else { 8 }) {
+            0 => json!({"type": "integer"}),
+            1 => json!({"type": "number", "default": 1}),
+            2 => json!({"type": "string"}),
+            3 => json!({"type": "boolean", "title": "t"}),
+            4 => json!({"type": ["string", "null"], "maxLength": 1}),
+            5 => json!({"type": "integer", "minimum": 1}),
+            6 | 7 => {
+                let date = json!({"type": "string", "format": "date"});
+                match self.below(3) {
+                    0 => json!({"anyOf": [date, {"type": "null"}]}),
+                    1 => json!({"anyOf": [date, {"type": "integer"}]}),
+                    _ => date,
+                }
+            }
+            8..=9 => self.fields(depth + 1),
+            _ => {
+                let items = match self.below(12) {
+                    0 => json!({"$ref": "#"}),
+                    _ => self.schema(depth + 1),
+                };
+                json!({"type": "array", "items": items, "minItems": self.below(2)})
+            }
+        }
+    }
+    fn fields(&mut self, depth: usize) -> Value {
+        let mut properties = json!({});
+        let mut required = vec![];
+        for key in ["a", "b", "d"] {
+            if self.below(6) > 0 {
+                properties[key] = self.schema(depth);
+                if self.below(3) == 0 {
+                    required.push(key)
+                }
+            }
+        }
+        let mut schema = json!({"type": "object", "properties": properties, "required": required});
+        if self.below(6) == 0 {
+            schema["additionalProperties"] = json!(false)
+        }
+        schema
+    }
     /// A chain that reads, overwrites and hands on the dates its schema names.
     fn dated(&mut self, schema: Option<&Value>, calls: bool) -> Value {
         const VALUES: [&str; 12] = [
@@ -432,16 +542,16 @@ async fn random_entity_lists_read_like_v1() {
 
 #[tokio::test]
 async fn random_shapes_repeat_and_merge_like_v1() {
-    for seed in 1..4000u64 {
+    for seed in Random::seeds(4000) {
         let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let rows = [0; 3].map(|_| random.record(0));
-        Case::agrees(random.shapes(seed % 2 == 0, None), &rows).await
+        Case::keys_agree(random.shapes(seed % 2 == 0, None), &rows).await
     }
 }
 
 #[tokio::test]
 async fn random_nulls_cross_decisions_like_v1() {
-    for seed in 1..2000u64 {
+    for seed in Random::seeds(2000) {
         let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let rows = [0; 3].map(|_| random.record(0));
         let children =
@@ -549,6 +659,54 @@ async fn random_dates_cross_decisions_like_v1() {
 }
 
 #[tokio::test]
+async fn random_schemas_accept_and_convert_like_v1() {
+    const VALUES: [&str; 6] = [
+        "[type(a), type(b), type(d)]",
+        "d",
+        "a",
+        "b",
+        "type(a) == 'array' ? map(a, type(#)) : a",
+        "type(a) == 'object' ? [type(a.a), type(a.d)] : 1",
+    ];
+    for seed in Random::seeds(4000) {
+        let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let input = random.fields(0);
+        let child = match random.below(3) {
+            0 => random.fields(0),
+            _ => input.clone(),
+        };
+        let mut graph = |input: &Value, call: bool| {
+            let output = match random.below(4) {
+                0 => json!(random.fields(1).to_string()),
+                1 => json!(input.to_string()),
+                _ => Value::Null,
+            };
+            let content = json!({"passThrough": true, "expressions":
+                [{"id": "0", "key": random.pick(&["x", "y", "z"]), "value": random.pick(&VALUES)}]});
+            let content = Case::node("e", "expressionNode", content);
+            let mut nodes = vec![
+                Case::node("i", "inputNode", json!({"schema": input.to_string()})),
+                content,
+                Case::node("o", "outputNode", json!({"schema": output})),
+            ];
+            if call {
+                let content = json!({"key": "child", "passThrough": true, "outputPath": "c"});
+                nodes.insert(1, Case::node("call", "decisionNode", content))
+            }
+            let id = |node: &Value| node["id"].as_str().unwrap().to_string();
+            let edges = nodes.windows(2);
+            let edges: Value = edges
+                .map(|w| Case::edge(&id(&w[0]), &id(&w[1]), None))
+                .collect();
+            json!({"nodes": nodes, "edges": edges})
+        };
+        let (main, child) = (graph(&input, true), graph(&child, false));
+        let rows = [0; 6].map(|_| random.fitting(&input));
+        Case::calls_agree(main, &json!({"child": child}), &rows).await
+    }
+}
+
+#[tokio::test]
 async fn called_decisions_keep_dates_and_nulls_like_v1() {
     let input = |schema: Value| {
         let schema = (!schema.is_null()).then(|| schema.to_string());
@@ -617,6 +775,80 @@ async fn called_decisions_keep_dates_and_nulls_like_v1() {
         json!({"items": [{"w": 1}, {}]}),
     ];
     Case::calls_agree(loops, &children, &rows).await
+}
+
+#[tokio::test]
+async fn joins_list_keys_in_the_order_they_were_written() {
+    let write = |id: &str, pass: bool, fields: &[(&str, &str)]| {
+        let fields = fields.iter().enumerate();
+        let fields = fields.map(|(i, (k, v))| json!({"id": i.to_string(), "key": k, "value": v}));
+        let content = json!({"passThrough": pass, "expressions": fields.collect::<Value>()});
+        Case::node(id, "expressionNode", content)
+    };
+    let rows = [
+        json!({"a": 1, "x": 0}),
+        json!({"a": 2}),
+        json!({"x": 5, "a": 3}),
+    ];
+    for case in 0..8 {
+        let [pass, first, end] = [1, 2, 4].map(|bit| case & bit > 0);
+        let hit = if first { "first" } else { "collect" };
+        let mut nodes = vec![
+            Case::node("i", "inputNode", json!({})),
+            Case::switch("s", hit, &["a > 1", "a > 0", "a == 3"]),
+            write("n1", pass, &[("x", "1"), ("y", "2")]),
+            write("n2", pass, &[("y", "3"), ("z", "4"), ("x", "5")]),
+            write("n3", pass, &[("x", "null"), ("w", "a")]),
+        ];
+        let mut edges = vec![Case::edge("i", "s", None)];
+        edges.extend((1..4).map(|n| Case::edge("s", &format!("n{n}"), Some(n - 1))));
+        if end {
+            nodes.push(Case::node("o", "outputNode", json!({})));
+            edges.extend([3, 1, 2].map(|n| Case::edge(&format!("n{n}"), "o", None)))
+        }
+        Case::keys_agree(json!({"nodes": nodes, "edges": edges}), &rows).await
+    }
+}
+
+#[tokio::test]
+async fn random_writes_below_scalars_join_like_v1() {
+    // V1 writes and ends in place, so no value is a record and all join.
+    const KEYS: [&str; 8] = ["a", "a.x", "a.y", "a.b", "a.b.x", "b.a", "x", "y"];
+    const VALUES: [&str; 6] = ["x", "y", "a.y", "a.b.y", "null", "1"];
+    for seed in Random::seeds(4000) {
+        let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let records = [
+            json!({"a": {"b": 5}}),
+            json!({"a": {"b": {"x": null, "y": 1}}, "x": null}),
+            json!({"a": {"b": null, "y": 3}, "x": 1, "y": 4}),
+            json!({"a": 5, "b": {"a": null}, "y": 2}),
+            json!({"b": 1}),
+        ];
+        let rows = [0; 3].map(|_| records[random.below(5)].clone());
+        let size = 2 + random.below(3);
+        let id = |i: usize| format!("n{i}");
+        let mut nodes = vec![Case::node("n0", "inputNode", json!({}))];
+        let mut edges = vec![];
+        for i in 1..=size {
+            let fields = (0..1 + random.below(3)).map(|j| {
+                json!({"id": j.to_string(), "key": random.pick(&KEYS), "value": random.pick(&VALUES)})
+            });
+            let content = json!({"expressions": fields.collect::<Value>(), "passThrough": true});
+            nodes.push(Case::node(&id(i), "expressionNode", content));
+            let from = if random.below(4) == 0 {
+                random.below(i)
+            } else {
+                0
+            };
+            edges.push(Case::edge(&id(from), &id(i), None))
+        }
+        nodes.push(Case::node("end", "outputNode", json!({})));
+        edges.extend((1..=size).map(|i| Case::edge(&id(i), "end", None)));
+        for i in (1..edges.len()).rev() {
+            edges.swap(i, random.below(i + 1))
+        }
+        Case::agrees(json!({"nodes": nodes, "edges": edges}), &rows).await
+    }
 }
 
 #[tokio::test]
@@ -708,9 +940,26 @@ async fn a_null_is_not_an_environment_to_assign_in() {
 async fn random_graphs_end_where_v1_ends() {
     let rows = [(1, json!(false)), (2, json!(1)), (2, json!(false))]
         .map(|(a, b)| json!({"a": a, "flag": b}));
-    for seed in 1..4000u64 {
+    for seed in Random::seeds(4000) {
         let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        Case::agrees(random.graph(), &rows).await
+        Case::keys_agree(random.graph(&[]), &rows).await
+    }
+}
+
+#[tokio::test]
+async fn random_routes_through_decisions_end_where_v1_ends() {
+    let rows = [
+        (1, json!(false)),
+        (2, json!(1)),
+        (0, json!(null)),
+        (3, json!(2)),
+    ]
+    .map(|(a, b)| json!({"a": a, "flag": b, "n": null}));
+    for seed in Random::seeds(3000) {
+        let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let children = json!({"c0": random.graph(&[]), "c1": random.graph(&[])});
+        let main = random.graph(&["c0", "c1"]);
+        Case::calls_agree(main, &children, &rows).await
     }
 }
 

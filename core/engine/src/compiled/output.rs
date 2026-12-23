@@ -54,7 +54,7 @@ impl<'a> Session<'a> {
     pub fn columns(&self) -> Series<'_> {
         let (omit, merged) = match &self.plan.body {
             Body::Policy(_) => (None, false),
-            Body::Graph(g) => (Some(ZEN_RESERVED_PROPERTIES), !g.merged),
+            Body::Graph(g) => (Some(ZEN_RESERVED_PROPERTIES), !g.merged()),
         };
         Series::new(self.view().column(), omit, merged)
     }

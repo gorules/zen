@@ -125,12 +125,21 @@ pub(super) struct Target {
     pub slot: Slot,
 }
 impl Target {
+    /// Whether two of these write to the same place.
     pub fn clash<'t>(targets: impl Iterator<Item = &'t Self> + Clone) -> bool {
-        let clash = |(i, a): (usize, &Self)| {
-            let mut later = targets.clone().skip(i + 1);
-            later.any(|b| Self::overlap(&a.path, &b.path))
-        };
-        targets.clone().enumerate().any(clash)
+        Self::pair(targets, Self::overlap)
+    }
+    /// Whether a later one writes inside what an earlier one wrote.
+    pub fn reopen<'t>(targets: impl Iterator<Item = &'t Self> + Clone) -> bool {
+        Self::pair(targets, |a, b| a != b && Self::within(b, a))
+    }
+    fn pair<'t>(
+        targets: impl Iterator<Item = &'t Self> + Clone,
+        test: impl Fn(&str, &str) -> bool,
+    ) -> bool {
+        let earlier = targets.clone().enumerate();
+        let mut pairs = earlier.flat_map(|(i, a)| targets.clone().skip(i + 1).map(move |b| (a, b)));
+        pairs.any(|(a, b)| test(&a.path, &b.path))
     }
     /// The record with one more field. Every record on the way is copied, and
     /// a value which is no record keeps the field out.
@@ -152,11 +161,11 @@ impl Target {
     }
     /// Whether writing one path changes what is at the other.
     pub fn overlap(a: &str, b: &str) -> bool {
-        let within = |a: &str, b: &str| {
-            let rest = a.strip_prefix(b);
-            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
-        };
-        within(a, b) || within(b, a)
+        Self::within(a, b) || Self::within(b, a)
+    }
+    fn within(a: &str, b: &str) -> bool {
+        let rest = a.strip_prefix(b);
+        rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
     }
 }
 pub(super) struct Assignment {
@@ -178,8 +187,9 @@ pub(super) enum Op {
 pub(super) struct Assign {
     pub list: Vec<Assignment>,
     pub span: Span,
-    pub overlapping: bool,
     pub clash: bool,
+    /// A record is written whole and then a field of it.
+    pub reopens: bool,
 }
 impl std::ops::Deref for Assign {
     type Target = [Assignment];
@@ -285,7 +295,6 @@ pub(super) struct Switch {
     pub cases: Vec<Case>,
     pub dispatch: Option<Box<compiler::Dispatch>>,
     pub connected: Vec<bool>,
-    pub fanout: Vec<Vec<NodeId>>,
 }
 impl Switch {
     pub fn expressions(&self) -> impl Iterator<Item = &Expr> {
@@ -393,9 +402,64 @@ pub(super) struct Edge {
     pub from: NodeId,
     pub gate: Gate,
 }
+impl Edge {
+    /// The nodes that ran one after the other up to these edges, last first.
+    pub fn line<'n>(edges: &'n [Edge], nodes: &'n [Node]) -> impl Iterator<Item = &'n Node> {
+        let before = |edges: &'n [Edge]| match edges {
+            [edge] => Some(&nodes[edge.from.0]),
+            _ => None,
+        };
+        std::iter::successors(before(edges), move |n| before(&n.edges))
+    }
+}
 pub(super) struct Join {
+    /// Whether the versions are written over an empty record, as in a result
+    /// put together from several nodes. Otherwise the first one stays as it is.
+    pub fresh: bool,
     pub base: Option<Slot>,
     pub fields: Vec<JoinField>,
+    /// The fields every edge writes, in its own order.
+    pub orders: Vec<Vec<usize>>,
+    /// Whether the fields are in order for rows which came by one edge, and
+    /// for those which came by several, if all of them hold every field.
+    pub aligned: [bool; 2],
+}
+impl Join {
+    pub fn aligned(&self, many: usize) -> bool {
+        let prior = |s| self.fields.iter().any(|f| f.prior == Some(s));
+        let kind = |s| [Kinds::SCALAR, Kinds::MISSING][usize::from(prior(s))];
+        let edges = 0..self.orders.len();
+        let mut pairs =
+            (edges.clone()).flat_map(|a| edges.clone().skip(a).take(many).map(move |b| [a, b]));
+        pairs.all(|pair| self.ordered(pair.into_iter(), kind))
+    }
+    /// Whether a row lists its keys in the order of the fields. A key keeps
+    /// its place until a null drops it, and other keys go last.
+    pub fn ordered(&self, live: impl Iterator<Item = usize>, kind: impl Fn(Slot) -> Kinds) -> bool {
+        let known = |f: &JoinField| f.prior.is_some_and(|p| kind(p) != Kinds::MISSING);
+        let mut held: smallvec::SmallVec<[bool; 16]> = self.fields.iter().map(known).collect();
+        let mut last = 0;
+        for (n, edge) in live.enumerate() {
+            let own = &self.orders[edge];
+            let rest = (0..held.len()).filter(|i| !own.contains(i));
+            for i in own.iter().copied().chain(rest) {
+                let f = &self.fields[i];
+                let source = f.sources.iter().find(|s| s.0 == edge);
+                match source
+                    .map(|s| s.1)
+                    .or(f.prior)
+                    .map_or(Kinds::MISSING, &kind)
+                {
+                    Kinds::MISSING => held[i] &= n > 0,
+                    Kinds::NULL if n > 0 || self.fresh => held[i] = false,
+                    _ if held[i] => {}
+                    _ if i < last || known(f) => return false,
+                    _ => (held[i], last) = (true, i),
+                }
+            }
+        }
+        true
+    }
 }
 pub(super) struct JoinField {
     pub prior: Option<Slot>,
@@ -433,17 +497,21 @@ pub(super) struct Graph {
     pub links: Vec<Link>,
     pub walk: Option<Walk>,
     pub nodes: Vec<Node>,
-    pub terminals: Vec<NodeId>,
-    pub merged: bool,
     pub result: Slot,
     pub value: Slot,
     pub exports: Vec<Patch>,
-    pub straight: bool,
+    /// How the rows of the last nodes come together, unless all of them end
+    /// at the same one.
+    pub end: Option<(Vec<Edge>, Join)>,
     pub history: bool,
 }
 impl Graph {
+    /// Whether the result is a finished record, without null fields.
+    pub fn merged(&self) -> bool {
+        self.end.as_ref().is_some_and(|(_, join)| join.fresh)
+    }
     pub fn output(&self, data: &Storage, row: usize, omit: Option<&[&str]>) -> Variable {
-        match self.merged {
+        match self.merged() {
             true => data.read(self.result, row, omit).materialize(),
             false => data.merged(self.result, row, omit),
         }

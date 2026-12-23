@@ -3,7 +3,6 @@ mod graph;
 mod javascript;
 mod link;
 mod policy;
-mod schedule;
 mod schema;
 pub(super) use schema::Validation;
 
@@ -44,7 +43,9 @@ struct Scope<'g> {
 #[derive(Clone, Copy)]
 struct Published<'g> {
     slot: Slot,
-    names: &'g HashMap<Name, Slot>,
+    nodes: &'g [Node],
+    edges: &'g [Edge],
+    occurrences: &'g HashMap<Name, usize>,
     nested_input: Option<Slot>,
     items: bool,
 }

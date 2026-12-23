@@ -1156,7 +1156,7 @@ async fn validators_preserve_columns_and_fall_back_for_exceptions() {
     let mut run = plan.session();
     run.enable_diagnostics(true);
     run.run(&input, traced()).await;
-    assert_eq!(run.diagnostics().unwrap().validation_fallbacks, 4);
+    assert_eq!(run.diagnostics().unwrap().validation_fallbacks, 1);
     for i in 0..2 {
         assert_eq!(
             json!(run.result(i).unwrap()),
@@ -2622,6 +2622,41 @@ async fn calls_pass_their_results_on_by_field() {
             let d = engine.get_decision("main").await.unwrap().unwrap();
             agrees_with_v1(&d, &rows).await;
             agrees_with_v1(&d, &rows[..1]).await;
+        }
+    }
+}
+#[tokio::test]
+async fn only_uncertain_rows_leave_the_columns_for_a_validator() {
+    let lines = json!({"type":"array","minItems":1,"items":{"type":"object","required":["sku"],
+        "properties":{"sku":{"type":"string"},"n":{"type":"integer","minimum":0},
+            "tags":{"type":"array","items":{"type":["string","null"]}}}}});
+    let input = json!({"type":"object","required":["price"],"properties":{"price":{"type":"number"},
+        "note":{"type":"string"},"lines":lines,"day":{"type":"string","format":"date"}}});
+    let output =
+        json!({"type":"object","required":["cost"],"properties":{"cost":{"type":"number"}}});
+    let loader = Arc::new(MemoryLoader::default());
+    loader.add("child", schema_graph(input, output));
+    loader.add("main", graph("decisionNode", json!({"key":"child"})));
+    let engine = DecisionEngine::default().with_loader(loader);
+    let plan = engine.prepare("main", &[]).await.unwrap();
+    let line = json!({"sku":"a","n":1,"tags":["x",null]});
+    let good = json!({"price":1.5,"note":"x","lines":[line, line],"day":"2024-01-15"});
+    let mut rows = vec![good; 64];
+    rows[7]["note"] = json!(null);
+    rows[9]["lines"][1]["n"] = json!(-1);
+    rows[11]["lines"] = json!([]);
+    let mut run = plan.session();
+    run.enable_diagnostics(true);
+    for opts in [traced(), Default::default()] {
+        run.run(&rows, opts).await;
+        assert_eq!(run.diagnostics().unwrap().validation_fallbacks, 3);
+        for (i, row) in rows.iter().enumerate() {
+            let expected = engine.evaluate("main", row.into()).await;
+            let expected = expected.map(|r| json!(r.result));
+            assert_eq!(
+                expected.map_err(|e| e.to_string()),
+                run.result(i).map(|v| json!(v)).map_err(|e| e.to_string())
+            )
         }
     }
 }

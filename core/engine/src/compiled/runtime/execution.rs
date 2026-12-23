@@ -79,7 +79,7 @@ impl<'a> Frame<'a> {
     pub(super) fn assign(&mut self, op: &Assign, rows: &[usize], site: Site, cx: &mut Context) {
         let traced = cx.options.trace;
         let record = match site {
-            Site::Node(n) if op.overlapping => Some(n.value),
+            Site::Node(n) if op.reopens => Some(n.value),
             _ => None,
         };
         if let Some(slot) = record {

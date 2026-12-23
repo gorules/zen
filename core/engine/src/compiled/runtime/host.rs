@@ -5,7 +5,9 @@ use crate::nodes::{
     custom::CustomNodeHandler, function::FunctionNodeHandler, input::InputNodeHandler,
     output::OutputNodeHandler, NodeContextBase, NodeContextConfig,
 };
+use compiler::Validation;
 use std::cell::RefCell;
+use zen_expression::DateValue;
 
 impl<'a> Frame<'a> {
     pub(super) async fn host(
@@ -19,19 +21,18 @@ impl<'a> Frame<'a> {
             Op::Input(schema) | Op::Output(schema) => schema.as_ref(),
             _ => None,
         };
-        let exceptions = schema.and_then(|s| s.validation.as_ref()).map(|plan| {
-            let input = matches!(node.op, Op::Input(_));
-            let fallback = plan.exceptions(&self.data, node.input, input, rows);
-            if input && fallback.len() != rows.len() {
-                if let Some(c) = self.data.input(node.input) {
-                    self.data.bind(node.value, c)
-                } else {
-                    self.write(node.value, rows, |data, r| data.at(node.input, r))
-                }
+        let mut rows = std::borrow::Cow::Borrowed(rows);
+        if let Some(plan) = schema.and_then(|s| s.validation.as_ref()) {
+            let mut odd = plan.exceptions(&self.data, node.input, &rows);
+            if matches!(node.op, Op::Input(_)) {
+                odd.extend(self.data.dynamic(node.input, &rows));
+                odd.sort_unstable();
+                odd.dedup();
+                rows.to_mut().retain(|r| odd.binary_search(r).is_err());
+                self.date(node, plan, &rows, cx)
             }
-            fallback
-        });
-        let rows = exceptions.as_deref().unwrap_or(rows);
+            rows = odd.into()
+        }
         if rows.is_empty() {
             return;
         }
@@ -44,7 +45,7 @@ impl<'a> Frame<'a> {
         let mut out = self.data.buffer();
         let dst = out.values();
 
-        for &r in rows {
+        for &r in &*rows {
             cx.evaluation.enter(self.origin(r));
             let arg = node.each.map_or(node.arg, |e| e.item);
             let input = if foreign {
@@ -121,7 +122,24 @@ impl<'a> Frame<'a> {
         if node.input == node.value {
             self.data.recycle(out)
         } else {
-            self.scatter(node.value, rows, out)
+            self.scatter(node.value, &rows, out)
+        }
+    }
+    /// Hand on a valid input, with dates where its schema declares them.
+    fn date(&mut self, node: &Node, plan: &Validation, rows: &[usize], cx: &Context) {
+        if rows.is_empty() {
+            return;
+        }
+        self.hand(node.value, node.input, rows);
+        for &(from, to) in &plan.dates {
+            let text = |&r: &usize| self.data.observe(from, r).text().is_some();
+            let rows: Vec<_> = rows.iter().copied().filter(text).collect();
+            self.write(to, &rows, |data, r| {
+                let v = data.at(from, r);
+                let date = v.text();
+                let date = date.and_then(|v| DateValue::from_text(v, cx.evaluation.timezone));
+                date.map_or(v, Cell::from)
+            })
         }
     }
 }

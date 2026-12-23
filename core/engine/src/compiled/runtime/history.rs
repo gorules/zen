@@ -79,13 +79,9 @@ impl Published<'_> {
             .iter()
             .enumerate()
             .filter(move |(i, n)| {
-                if self.graph.straight {
-                    *i < self.current
-                } else {
-                    *i != self.current
-                        && self.routes[*i].published(n, row)
-                        && self.outcomes.before(row, *i, self.current)
-                }
+                *i != self.current
+                    && self.routes[*i].published(n, row)
+                    && self.outcomes.before(row, *i, self.current)
             })
             .map(|(_, n)| n)
     }

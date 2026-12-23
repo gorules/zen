@@ -101,7 +101,8 @@ impl<'a> Session<'a> {
         let f = &mut self.frame;
         f.reset(n, options.trace);
         f.instrument(&mut cx);
-        if self.plan.isolate && !input.column().flat_record() {
+        let rows = input.column();
+        if self.plan.isolate && !rows.flat_record() || self.plan.merges && rows.nested_nulls() {
             let mut out = f.data.buffer();
             out.values().extend((0..n).map(|i| {
                 Cell::from(match input.at(i) {

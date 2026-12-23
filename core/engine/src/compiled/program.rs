@@ -22,6 +22,7 @@ pub struct Program {
     pub(super) slots: Slots,
     pub(super) body: Body,
     pub(super) isolate: bool,
+    pub(super) merges: bool,
     pub(super) host: Option<Host>,
     pub(super) links: cache::Links,
 }

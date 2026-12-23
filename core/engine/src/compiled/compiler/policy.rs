@@ -317,6 +317,7 @@ impl Program {
             modules: 0,
             slots: compiler.slots,
             isolate: false,
+            merges: false,
             host: None,
             links: Default::default(),
         })

@@ -420,6 +420,33 @@ impl<'a> Column<'a> {
         }
         matches!(self,Self::Struct(c) if c.fields.iter().all(|(_,v)| scalar(*v)))
     }
+    /// Merging a record over itself keeps its nulls, which only values
+    /// built once can tell apart from a merge with an equal record.
+    pub fn nested_nulls(self) -> bool {
+        fn json(v: &Value, depth: usize) -> bool {
+            match v {
+                Value::Null => depth > 1,
+                Value::Object(o) => o.values().any(|v| json(v, depth + 1)),
+                Value::Array(a) => a.iter().any(|v| json(v, depth)),
+                _ => false,
+            }
+        }
+        fn nulls(c: Column<'_>, depth: usize) -> bool {
+            match c {
+                Column::Struct(c) => c.fields.iter().any(|(_, v)| nulls(*v, depth + 1)),
+                Column::Nullable(v, valid) => {
+                    depth > 1 && valid.contains(&false) || nulls(*v, depth)
+                }
+                Column::Present(v, _) | Column::Dictionary(_, v) | Column::List(_, v) => {
+                    nulls(*v, depth)
+                }
+                Column::Json(v) => v.iter().any(|v| json(v, depth)),
+                Column::Refs(v) => v.iter().any(|v| v.any_field(|_, v| v.nullable())),
+                _ => false,
+            }
+        }
+        nulls(self, 0)
+    }
     pub fn plain(self) -> bool {
         match self {
             Self::Struct(c) => c.fields.iter().all(|(_, v)| v.plain()),

@@ -1,7 +1,7 @@
 use serde_json::{json, Value};
 use std::sync::Arc;
 use zen_engine::{
-    compiled::Version,
+    compiled::{Column, Columns, Version},
     loader::{ClosureLoader, DecisionLoader, DynamicLoader, MemoryLoader},
     model::GraphContent,
     DecisionEngine, EvaluationOptions,
@@ -195,4 +195,22 @@ async fn merged_results_are_not_stripped_again() {
     let main = ("main", "i>n0 n0>n1 n0>n2", nodes);
     let expected = [json!({"b":null})];
     agree(&[main, ("empty", "", vec![])], &[json!({})], &expected).await;
+}
+
+#[tokio::test]
+async fn untouched_records_keep_their_nested_nulls() {
+    let rows = [
+        json!({"b":null,"p":{"c":{"b":1},"r":null}}),
+        json!({"p":{"a":{"b":null}}}),
+    ];
+    let expected = [json!({"p":{"c":{"b":1},"r":null}}), rows[1].clone()];
+    let main = ("main", "i>n n>o", vec![call("n", "inner", pass())]);
+    let docs = [main, ("inner", "i>o", vec![])];
+    agree(&docs, &rows, &expected).await;
+
+    let holes = Column::Nullable(&Column::I64(&[1, 2]), &[true, false]);
+    let plain = Columns::new(2).with("x", holes);
+    assert!(!Column::Struct(&plain).nested_nulls());
+    let deep = Columns::new(2).with("r", Column::Struct(&plain));
+    assert!(Column::Struct(&deep).nested_nulls());
 }

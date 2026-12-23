@@ -60,6 +60,7 @@ impl Program {
             slots: linker.slots,
             body: Body::Graph(graph),
             isolate: linker.isolate,
+            merges: linker.merges,
             host,
             links: recorder.links(),
         })
@@ -197,6 +198,7 @@ impl Compiler {
             self.effects += 1;
             self.isolate |= self.aliased;
             self.shared_state = true;
+            self.merges = true;
             return Child::Dynamic(key.clone());
         };
         let DecisionContent::Graph(child) = child.as_ref() else {
@@ -707,6 +709,7 @@ impl Compiler {
                 _ => Publish::Value,
             };
             let join = self.join(&nodes, &shapes, &edges, input);
+            self.merges |= attrs.pass_through || join.is_some();
             if enabled && straight {
                 names.insert(node.name.clone(), output);
             }

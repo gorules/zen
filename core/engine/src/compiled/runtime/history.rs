@@ -262,7 +262,6 @@ impl Context<'_> {
             evaluation: self.evaluation,
             history: view,
             code: self.code,
-            mutable: self.mutable,
             steps: self.steps,
             options: self.options,
             host: self.host,

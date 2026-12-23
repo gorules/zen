@@ -55,7 +55,7 @@ impl Kernel {
     }
     fn textual<'b>(v: &'b Cell<'_>) -> Option<&'b str> {
         match v {
-            Cell::Owned(v) => v.as_str(),
+            Cell::Dynamic(d) => d.as_text(),
             _ => v.text(),
         }
     }
@@ -88,7 +88,7 @@ impl Kernel {
     ) -> Result<Cell<'a>> {
         let (left, right) = match (a, b) {
             (Cell::Number(x), Cell::Number(y)) => (Endpoint::Number(*x), Endpoint::Number(*y)),
-            (Cell::Owned(V::Dynamic(x)), Cell::Owned(V::Dynamic(y))) => {
+            (Cell::Dynamic(x), Cell::Dynamic(y)) => {
                 let date = |v: &(dyn crate::variable::DynamicVariable + 'static)| {
                     v.as_date()
                         .cloned()
@@ -141,13 +141,13 @@ impl Kernel {
             Operator::Comparison(c) => {
                 let order = match (a, b) {
                     (Cell::Number(x), Cell::Number(y)) => x.cmp(y),
-                    (Cell::Owned(V::Dynamic(x)), Cell::Owned(V::Dynamic(y))) => {
+                    (Cell::Dynamic(x), Cell::Dynamic(y)) => {
                         let (Some(x), Some(y)) = (x.as_date(), y.as_date()) else {
                             return Err(Self::unsupported("Compare"));
                         };
                         x.cmp(y)
                     }
-                    (Cell::Owned(V::Dynamic(_)), _) | (_, Cell::Owned(V::Dynamic(_))) => {
+                    (Cell::Dynamic(_), _) | (_, Cell::Dynamic(_)) => {
                         let date = |v: &Cell| {
                             VmDate::coerce(&v.materialize(), zone)
                                 .filter(VmDate::is_valid)
@@ -195,10 +195,10 @@ impl Kernel {
         match (a, b) {
             (Cell::Number(x), Cell::Number(y)) => x == y,
             (Cell::Bool(x), Cell::Bool(y)) => x == y,
-            (Cell::Owned(V::Dynamic(x)), Cell::Owned(V::Dynamic(y))) => {
+            (Cell::Dynamic(x), Cell::Dynamic(y)) => {
                 x.as_date().is_some() && x.as_date() == y.as_date()
             }
-            (Cell::Owned(V::Dynamic(x)), v) | (v, Cell::Owned(V::Dynamic(x))) => {
+            (Cell::Dynamic(x), v) | (v, Cell::Dynamic(x)) => {
                 v.text().is_some()
                     && x.as_date()
                         .is_some_and(|d| d.matches(&v.materialize(), zone))
@@ -212,13 +212,11 @@ impl Kernel {
             let key = Self::textual(a).ok_or_else(err)?;
             return Ok(!matches!(b.field(key), Cell::Missing));
         }
-        if let Cell::Owned(v) = b {
-            if let Some(interval) = v.dynamic::<VmInterval>() {
+        if let Cell::Dynamic(d) = b {
+            if let Some(interval) = d.as_any().downcast_ref::<VmInterval>() {
                 let point = match a {
                     Cell::Number(n) => Endpoint::Number(*n),
-                    Cell::Owned(V::Dynamic(d)) => {
-                        Endpoint::Date(d.as_date().ok_or_else(err)?.clone())
-                    }
+                    Cell::Dynamic(d) => Endpoint::Date(d.as_date().ok_or_else(err)?.clone()),
                     _ => return Err(err()),
                 };
                 return interval
@@ -227,7 +225,7 @@ impl Kernel {
             }
         }
         let len = b.list_len().ok_or_else(err)?;
-        if let Cell::Owned(V::Dynamic(d)) = a {
+        if let Cell::Dynamic(d) = a {
             let date = d.as_date().ok_or_else(err)?;
             return Ok((0..len).any(|i| date.matches(&b.element(i).materialize(), zone)));
         }

@@ -114,9 +114,9 @@ impl<'js> IntoJs<'js> for JsValue {
     }
 }
 
-pub struct JsValueWithNodes(pub JsValue);
+pub struct JsValueWithNodes<T = JsValue>(pub T);
 
-impl<'js> IntoJs<'js> for JsValueWithNodes {
+impl<'js, T: IntoJs<'js>> IntoJs<'js> for JsValueWithNodes<T> {
     fn into_js(self, ctx: &Ctx<'js>) -> rquickjs::Result<QValue<'js>> {
         let base_js = self.0.into_js(ctx)?;
         if !base_js.is_object() {

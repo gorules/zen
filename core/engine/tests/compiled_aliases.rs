@@ -52,7 +52,7 @@ fn decision(nodes: Vec<Value>, edges: &[(&str, &str)]) -> Decision {
     Decision::from(graph).with_adapter(Arc::new(Mutating))
 }
 
-async fn check(decision: Decision, hazard: impl Fn(i64) -> Value, records: usize) {
+async fn check(decision: Decision, hazard: impl Fn(i64) -> Value) {
     let plan = decision.prepare().await.unwrap();
     let rows = [json!({"inp":{"x":1}}), json!({"inp":{"x":2}})];
     let variables = rows.clone().map(Variable::from);
@@ -77,11 +77,12 @@ async fn check(decision: Decision, hazard: impl Fn(i64) -> Value, records: usize
                         .iter()
                         .find(|n| n["id"] == "s")
                         .unwrap();
-                    assert!(!sibling.to_string().contains("99"), "{nodes}");
+                    let values = json!([sibling["input"], sibling["results"]]);
+                    assert!(!values.to_string().contains("99"), "{nodes}");
                 }
             }
             let d = run.diagnostics().unwrap();
-            assert_eq!(d.records, records, "{d:?}");
+            assert_eq!(d.records, 0, "{d:?}");
         }
     }
     assert_eq!(rows[0], json!({"inp":{"x":1}}));
@@ -99,7 +100,7 @@ async fn a_custom_node_changes_only_its_own_copy() {
         assign("t", false, &[("hazard", "seen")]),
         sibling(),
     ];
-    check(decision(nodes, &FORK), |_| json!(99), 0).await;
+    check(decision(nodes, &FORK), |_| json!(99)).await;
 }
 
 #[tokio::test]
@@ -109,7 +110,7 @@ async fn a_handler_changes_only_its_own_copy() {
         assign("t", false, &[("hazard", "seen")]),
         sibling(),
     ];
-    check(decision(nodes, &FORK), |_| json!(99), 0).await;
+    check(decision(nodes, &FORK), |_| json!(99)).await;
 }
 
 #[tokio::test]
@@ -119,7 +120,7 @@ async fn overlapping_writes_stay_in_their_branch() {
         assign("t", false, &[("hazard", "[copy.x, inp.x]")]),
         sibling(),
     ];
-    check(decision(nodes, &FORK), |x| json!([99, x]), 0).await;
+    check(decision(nodes, &FORK), |x| json!([99, x])).await;
 }
 
 #[tokio::test]
@@ -129,25 +130,22 @@ async fn copies_made_in_an_expression_stay_apart_from_the_request() {
     let custom =
         json!({"id":"t","name":"t","type":"customNode","content":{"kind":"k","config":{}}});
     let own = ("inp", "c = inp; c.y = 1; $root.inp");
-    for (h, t, hazard, records) in [
-        (assign("h", true, &copies), js("t", body), json!([99, 5]), 9),
-        (assign("h", false, &[own]), custom, json!(99), 0),
+    for (h, t, hazard) in [
+        (assign("h", true, &copies), js("t", body), json!([99, 5])),
+        (assign("h", false, &[own]), custom, json!(99)),
     ] {
         let mut edges = vec![("t", "u"), ("u", "o"), ("s", "o")];
         edges.extend([("i", "h"), ("h", "t"), ("i", "s")]);
         let nodes = vec![h, t, assign("u", false, &[("hazard", "seen")]), sibling()];
-        check(decision(nodes, &edges), |_| hazard.clone(), records).await;
+        check(decision(nodes, &edges), |_| hazard.clone()).await;
     }
 }
 
 #[tokio::test]
-async fn a_handler_sees_one_object_behind_two_names() {
+async fn a_handler_sees_equal_contents_behind_two_names() {
     let nodes = vec![
         assign("h", true, &[("left", "inp"), ("right", "inp")]),
-        js(
-            "t",
-            "return {hazard: input.left === input.right && input.left === input.inp}",
-        ),
+        js("t", "return {hazard: [input.left, input.right, input.inp]}"),
         sibling(),
     ];
     let d = decision(nodes, &FORK);
@@ -157,7 +155,8 @@ async fn a_handler_sees_one_object_behind_two_names() {
     run.run(&rows[..], Default::default()).await;
     for (i, x) in [1, 2].into_iter().enumerate() {
         let result = json!(run.result(i).unwrap());
-        assert_eq!(result, json!({"hazard":true,"sibling":x + 10}));
+        let hazard = vec![json!({"x": x}); 3];
+        assert_eq!(result, json!({"hazard": hazard, "sibling": x + 10}));
     }
 }
 

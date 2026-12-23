@@ -192,7 +192,7 @@ impl ValueRef<'_> {
         read: impl FnOnce(DateTime<FixedOffset>) -> NaiveDateTime,
     ) -> Option<NaiveDateTime> {
         let text = match self {
-            Self::Owned(Variable::Dynamic(value)) => value.as_text()?,
+            Self::Dynamic(value) => value.as_text()?,
             _ => self.text()?,
         };
         let zoned = DateTime::parse_from_rfc3339(text).map(read).ok();

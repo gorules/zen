@@ -33,7 +33,6 @@ struct Context<'s> {
     evaluation: &'s Rc<EvaluationContext>,
     history: Option<&'s dyn history::History>,
     code: &'s [Result<lane::Program, IsolateError>],
-    mutable: bool,
     steps: bool,
     options: EvaluationOptions,
     host: Option<&'s Host>,
@@ -96,7 +95,6 @@ impl<'a> Session<'a> {
             evaluation: &evaluation,
             history: None,
             code: &self.plan.code,
-            mutable: self.plan.isolate,
             steps: self.plan.steps,
             options,
             host: self.plan.host.as_ref(),
@@ -114,16 +112,14 @@ impl<'a> Session<'a> {
         f.reset(n, options.trace);
         f.instrument(&mut cx);
         let rows = input.column();
-        let private = self.plan.isolate && !rows.flat_record();
-        if private || self.plan.merges && rows.loose_nulls() {
+        if self.plan.merges && rows.loose_nulls() {
             let mut out = f.data.buffer();
             let values = out.values();
             values.extend((0..n).map(|i| match input.at(i) {
-                v if !private && !v.nested_nulls(0) => v,
-                Cell::Json(v) => Variable::from(v).into(),
-                v => v.materialize().deep_clone().into(),
+                v if !v.nested_nulls(0) => v,
+                v => v.materialize().into(),
             }));
-            let built = |v: &&Cell| matches!(v, Cell::Owned(_));
+            let built = |v: &&Cell| matches!(v, Cell::Object(_));
             cx.observe(|d| d.records += values.iter().filter(built).count());
             f.publish(Slot::ROOT, out);
         } else {

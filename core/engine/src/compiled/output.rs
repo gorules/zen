@@ -1,5 +1,5 @@
 use super::*;
-use crate::decision_graph::cleaner::{VariableCleaner, ZEN_RESERVED_PROPERTIES};
+use crate::decision_graph::cleaner::ZEN_RESERVED_PROPERTIES;
 use crate::{DecisionGraphResponse, EvaluationTrace};
 use std::time::Instant;
 
@@ -71,16 +71,12 @@ impl<'a> Session<'a> {
         }
         Ok(self.materialize(row))
     }
+    /// A copy, which the caller may change.
     fn materialize(&self, row: usize) -> Variable {
         let data = &self.frame.data;
-        let Body::Graph(g) = &self.plan.body else {
-            return data.at(self.plan.result_slot(), row).materialize();
-        };
-        if !self.plan.isolate {
-            return g.output(data, row, Some(ZEN_RESERVED_PROPERTIES));
+        match &self.plan.body {
+            Body::Graph(g) => g.output(data, row, Some(ZEN_RESERVED_PROPERTIES)),
+            Body::Policy(_) => data.detached(Slot::ROOT, row),
         }
-        let result = g.output(data, row, None);
-        VariableCleaner::new().clean(&result);
-        result
     }
 }

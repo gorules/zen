@@ -195,36 +195,26 @@ impl Frame<'_> {
         f.descend(self, rows.iter().copied());
         let from = node.each.map_or(node.arg, |e| e.item);
         // Resolved plans borrow the caller's live view until this invocation
-        // returns. Resolve mutable aliases before crossing a host boundary.
-        if child.pure && !cx.mutable {
-            let view = self.data.view(from);
-            let selected = if rows.len() == view.len() {
-                view
-            } else {
-                view.select(rows)
-            };
-            f.data.bind_view(Slot::ROOT, selected);
+        // returns.
+        let view = self.data.view(from);
+        let selected = if rows.len() == view.len() {
+            view
         } else {
-            let mut out = f.data.buffer();
-            out.collect_typed(rows.len(), |i| self.data.at(from, rows[i]));
-            f.publish(Slot::ROOT, out);
-        }
+            view.select(rows)
+        };
+        f.data.bind_view(Slot::ROOT, selected);
         let parent = cx.history.filter(|_| g.history).map(|view| history::Rows {
             last: Default::default(),
             view,
             data: &self.data,
             rows,
         });
-        if !child.pure || cx.mutable {
-            cx.observe(|d| d.records += rows.len())
-        }
         let domain: Vec<_> = (0..rows.len()).collect();
         let opened = cx.enter(!child.pure);
         let mut inner = Context {
             evaluation: cx.evaluation,
             history: parent.as_ref().map(|h| h as &dyn history::History),
             code: &plan.code,
-            mutable: plan.isolate,
             steps: cx.steps,
             host: plan.host.as_ref(),
             children: cx.children,

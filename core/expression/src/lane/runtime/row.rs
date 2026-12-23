@@ -59,7 +59,7 @@ impl<'a> Layer<'a> {
                 map.insert(k.as_str().into(), field.whole(b, row, s).materialize());
             }
         }
-        let value = Cell::Owned(Variable::Object(record));
+        let value = Cell::Object(record);
         self.base = Some(value.clone());
         value
     }

@@ -129,7 +129,7 @@ impl Json {
             Cell::Number(n) => self.number(*n),
             Cell::Text(text) => self.string(text),
             Cell::String(text) => self.string(text),
-            Cell::Owned(v) => self.variable(v),
+            Cell::Object(_) | Cell::Array(_) | Cell::Dynamic(_) => self.variable(&v.materialize()),
             v => match v.list_len() {
                 Some(len) => self.list(0..len, |json, i| json.encoded(&v.element(i))),
                 None => {
@@ -142,9 +142,6 @@ impl Json {
     }
     fn variable(&mut self, v: &Variable) {
         match v {
-            Variable::Null => self.0.push_str("null"),
-            Variable::Bool(b) => self.0.push_str(if *b { "true" } else { "false" }),
-            Variable::Number(n) => self.number(*n),
             Variable::String(text) => self.string(text),
             Variable::Dynamic(d) => self.string(&d.to_string()),
             Variable::Array(items) => self.list(items.borrow().iter(), Self::variable),
@@ -155,6 +152,7 @@ impl Json {
                 sorted.sort_unstable_by_key(|(k, _)| *k);
                 self.record(sorted.into_iter(), Self::variable)
             }
+            scalar => self.encoded(&scalar.clone().into()),
         }
     }
     /// An object with any names, which must not read as markers. The history

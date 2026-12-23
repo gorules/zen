@@ -128,9 +128,7 @@ impl<'s, 'a> Reader<'s, 'a> {
             return rows;
         }
         let dense = |r: &usize| match self.at(*r) {
-            ValueRef::Owned(Variable::Object(o)) => {
-                o.borrow().values().all(|v| !matches!(v, Variable::Null))
-            }
+            ValueRef::Object(o) => o.borrow().values().all(|v| !matches!(v, Variable::Null)),
             ValueRef::Json(Value::Object(o)) => o.values().all(|v| !v.is_null()),
             ValueRef::Record(c, i) => {
                 (c.fields.iter()).all(|(_, v)| !matches!(v.at(i), ValueRef::Null))

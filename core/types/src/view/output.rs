@@ -352,13 +352,15 @@ impl<'a> Output<'a> {
             }
         }
     }
-    pub fn detach(&mut self, all: bool) {
+    /// Records with nulls get objects of their own: merging a record over
+    /// the same object keeps its nulls.
+    pub fn detach(&mut self) {
         if self.column().primitive() {
             return;
         }
         for i in 0..self.len() {
             let v = self.at(i);
-            if v.nullable() || all && (v.is_record() || v.list_len().is_some()) {
+            if v.nullable() {
                 self.replace(i, v.materialize().deep_clone().into())
             }
         }
@@ -457,6 +459,8 @@ struct Domain<'a> {
     exceptions: Vec<(usize, ValueRef<'a>)>,
     offsets: Vec<usize>,
     data: Box<Storage<'a>>,
+    /// A loop has the rows, `data` is not the list until they are back.
+    lent: bool,
 }
 
 impl<'v> Domain<'v> {
@@ -466,10 +470,14 @@ impl<'v> Domain<'v> {
         }
         Variable::from_array(
             self.range(row)
-                .map(|i| self.data.read(item, i, omit).into())
+                .map(|i| self.data().read(item, i, omit).into())
                 .collect(),
         )
         .into()
+    }
+    fn data(&self) -> &Storage<'v> {
+        debug_assert!(!self.lent, "a list is read while it is lent");
+        &self.data
     }
     fn range(&self, row: usize) -> std::ops::Range<usize> {
         self.offsets[row]..self.offsets[row + 1]
@@ -571,6 +579,7 @@ impl<'a> Storage<'a> {
         self.retaining = false;
         self.shared = None;
         for domain in &mut self.domains[..self.used] {
+            debug_assert!(!domain.lent);
             domain.data.clear(0)
         }
         self.used = 0;
@@ -599,6 +608,25 @@ impl<'a> Storage<'a> {
         out.collect_typed(rows.len(), |i| get(self, rows[i]));
         self.commit(slot, rows, out)
     }
+    /// Change written cells. Each is taken out for it: a record nobody else
+    /// holds need not be copied.
+    pub fn update(
+        &mut self,
+        slot: Slot,
+        rows: &[usize],
+        mut change: impl FnMut(usize, ValueRef<'a>) -> ValueRef<'a>,
+    ) {
+        self.invalidate(slot, Some(rows));
+        let Binding::Calculated(out) = &mut self.bindings[slot.index()] else {
+            unreachable!("only a written slot is changed")
+        };
+        for (i, &r) in rows.iter().enumerate() {
+            let old = out.at(r);
+            out.replace(r, ValueRef::Missing);
+            out.replace(r, change(i, old))
+        }
+        self.reflect(slot, Some(rows))
+    }
     pub fn commit(&mut self, slot: Slot, rows: &[usize], out: Output<'a>) {
         if rows.len() == self.rows && rows.iter().copied().eq(0..self.rows) {
             self.set(slot, out)
@@ -615,9 +643,8 @@ impl<'a> Storage<'a> {
         }
         self.reflect(slot, None)
     }
-    /// Retain the identity of a version for repeated whole-record and
-    /// list reads. Use only for stable data with no external mutable aliases.
-    /// A version which only forwards is kept by its source.
+    /// Build each record or list of a version once for all whole reads. A
+    /// version which only forwards is kept by its source.
     pub fn retain(&mut self, slot: Slot) {
         let slot = self.origin(slot);
         self.touch(slot);
@@ -972,7 +999,7 @@ impl<'a> Storage<'a> {
     ) -> Option<(&[usize], &Storage<'a>, Slot, &[(usize, ValueRef<'a>)])> {
         let (id, item) = self.list_binding(s)?;
         let domain = &self.domains[id];
-        Some((&domain.offsets, &domain.data, item, &domain.exceptions))
+        Some((&domain.offsets, domain.data(), item, &domain.exceptions))
     }
     pub fn element(&self, s: Slot, row: usize, i: usize) -> Option<ValueRef<'a>> {
         let (data, item, range) = self.items_of(self.root(s, row), row)?;
@@ -1003,6 +1030,7 @@ impl<'a> Storage<'a> {
                 offsets: vec![],
                 exceptions: vec![],
                 data: Box::new(Self::new(layout, 0)),
+                lent: false,
             })
         } else if !std::ptr::eq(layout, self.domains[id].data.layout) {
             *self.domains[id].data = Self::new(layout, 0);
@@ -1117,18 +1145,21 @@ impl<'a> Storage<'a> {
         self.replace(slot, Binding::List(id, item));
         id
     }
-    /// Temporarily lend a domain to a downstream block in the same plan.
-    /// Exchange again before accessing either list.
+    /// Lend the rows of a list to a loop, or take them back.
     pub fn exchange_list(&mut self, slot: Slot, child: &mut Storage<'a>) {
         let (id, _) = self.list_binding(slot).expect("expected list");
         self.lend(id, child)
     }
     pub fn lend(&mut self, id: usize, child: &mut Storage<'a>) {
         assert!(std::ptr::eq(self.layout, child.layout));
-        std::mem::swap(&mut *self.domains[id].data, child);
+        let domain = &mut self.domains[id];
+        std::mem::swap(&mut *domain.data, child);
+        domain.lent = !domain.lent;
     }
     pub fn items(&mut self, id: usize) -> &mut Storage<'a> {
-        &mut self.domains[id].data
+        let domain = &mut self.domains[id];
+        debug_assert!(!domain.lent);
+        &mut domain.data
     }
     pub fn project_list(&mut self, slot: Slot, source: Slot, item: Slot) {
         let (id, _) = self.list_binding(source).expect("expected list");
@@ -1402,7 +1433,7 @@ impl<'a> Storage<'a> {
         };
         let domain = &self.domains[id];
         (self.active(s, row) && domain.absence(row).is_none())
-            .then(|| (&*domain.data, item, domain.range(row)))
+            .then(|| (domain.data(), item, domain.range(row)))
     }
     fn find<const OWNED: bool>(&self, s: Slot, row: usize) -> Found<'_, 'a> {
         if OWNED {
@@ -1522,7 +1553,7 @@ impl<'a> Storage<'a> {
     }
     pub(super) fn fields(&self, s: Slot, row: usize) -> Entries<'_> {
         if self.layout.ancestors(s).nth(8).is_some() {
-            return ValueRef::Owned(self.read(s, row, None).materialize()).fields();
+            return ValueRef::from(self.read(s, row, None).materialize()).fields();
         }
         let mut layers = SmallVec::<[Slot; 8]>::new();
         let mut root = s;

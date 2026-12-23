@@ -18,7 +18,6 @@ pub struct Program {
     pub(super) modules: usize,
     pub(super) slots: Slots,
     pub(super) body: Body,
-    pub(super) isolate: bool,
     pub(super) merges: bool,
     pub(super) host: Option<Host>,
     pub(super) steps: bool,
@@ -132,6 +131,24 @@ impl Target {
             later.any(|b| Self::overlap(&a.path, &b.path))
         };
         targets.clone().enumerate().any(clash)
+    }
+    /// The record with one more field. Every record on the way is copied, and
+    /// a value which is no record keeps the field out.
+    pub fn insert(record: Variable, path: &str, value: Variable) -> Variable {
+        let Variable::Object(fields) = record else {
+            return record;
+        };
+        let mut fields = Rc::unwrap_or_clone(fields).into_inner();
+        let (key, value) = match path.split_once('.') {
+            Some((key, rest)) => {
+                let inner = fields.get_str(key).cloned();
+                let inner = inner.unwrap_or_else(Variable::empty_object);
+                (key, Self::insert(inner, rest, value))
+            }
+            None => (path, value),
+        };
+        fields.insert_str(key, value);
+        Variable::from_object(fields)
     }
     /// Whether writing one path changes what is at the other.
     pub fn overlap(a: &str, b: &str) -> bool {
@@ -423,8 +440,6 @@ pub(super) struct Graph {
     pub exports: Vec<Patch>,
     pub straight: bool,
     pub history: bool,
-    /// Its result may share objects with its input.
-    pub aliased: bool,
 }
 impl Graph {
     pub fn output(&self, data: &Storage, row: usize, omit: Option<&[&str]>) -> Variable {

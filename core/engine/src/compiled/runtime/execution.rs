@@ -83,7 +83,7 @@ impl<'a> Frame<'a> {
             _ => None,
         };
         if let Some(slot) = record {
-            self.write(slot, rows, |_, _| Variable::empty_object().into())
+            self.write(slot, rows, |_, _| Cell::EmptyRecord)
         }
         for (list, rows, _) in op.span.batches(op, rows) {
             let mut active = std::borrow::Cow::Borrowed(rows);
@@ -97,16 +97,14 @@ impl<'a> Frame<'a> {
                 let before = self.failed;
                 let mut out = self.eval(&a.source, &active, site, cx);
                 out.resolve_missing();
-                // The expression result may be patched by a later assignment
-                // or passed to a mutable consumer. Do not mutate a scoped alias.
                 if record.is_some() || a.source.reads_context && matches!(site, Site::Node(_)) {
-                    out.detach(record.is_some() || cx.mutable)
+                    out.detach()
                 }
                 let stepped = |p: &lane::Program| p.has_steps();
                 let stepped = traced && cx.code[a.source.id.0].as_ref().is_ok_and(stepped);
                 let position = || op.iter().position(|other| std::ptr::eq(other, a));
                 let noted = traced && op.clash;
-                if stepped || noted || record.is_some() {
+                if stepped || noted {
                     for (i, &r) in active.iter().enumerate() {
                         if !self.live(r) {
                             continue;
@@ -118,26 +116,26 @@ impl<'a> Frame<'a> {
                                     .push(r, Note::Steps(a.target.path.clone(), steps))
                             }
                         }
-                        if !noted && record.is_none() {
-                            continue;
-                        }
-                        let value = out.at(i).materialize();
                         if noted {
                             let k = position().expect("assignment");
-                            self.notes.push(r, Note::Value(k, value.clone()))
-                        }
-                        if let Some(slot) = record {
-                            self.data
-                                .at(slot, r)
-                                .materialize()
-                                .dot_insert(&a.target.path, value);
+                            self.notes.push(r, Note::Value(k, out.at(i).into()))
                         }
                     }
                 }
-                if record.is_none() {
-                    self.scatter(a.target.slot, &active, out)
-                } else {
-                    self.data.recycle(out)
+                match record {
+                    Some(slot) => {
+                        self.changed(slot);
+                        self.data
+                            .update(slot, &active, |i, record| match self.errors[active[i]] {
+                                Some(_) => record,
+                                None => {
+                                    Target::insert(record.into(), &a.target.path, out.at(i).into())
+                                        .into()
+                                }
+                            });
+                        self.data.recycle(out)
+                    }
+                    None => self.scatter(a.target.slot, &active, out),
                 }
                 if self.failed != before {
                     if traced {

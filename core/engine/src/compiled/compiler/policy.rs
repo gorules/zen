@@ -311,7 +311,6 @@ impl Program {
             sites: compiler.sites,
             modules: 0,
             slots: compiler.slots,
-            isolate: false,
             merges: false,
             host: None,
             steps: false,

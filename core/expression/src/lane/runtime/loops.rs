@@ -71,8 +71,8 @@ impl<'a> Runner<'a> {
     }
 
     fn begin(value: Cell<'a>) -> Result<Cell<'a>> {
-        if let Cell::Owned(v) = &value {
-            if let Some(interval) = v.dynamic::<VmInterval>() {
+        if let Cell::Dynamic(d) = &value {
+            if let Some(interval) = d.as_any().downcast_ref::<VmInterval>() {
                 return Ok(Variable::from_array(
                     interval
                         .to_array()

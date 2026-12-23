@@ -129,7 +129,7 @@ impl Arg<'_> {
         match self {
             Self::Date(date) => date.as_text(),
             _ => match self.cell()? {
-                Cell::Owned(value) => value.as_str(),
+                Cell::Dynamic(value) => value.as_text(),
                 cell => cell.text(),
             },
         }
@@ -138,14 +138,13 @@ impl Arg<'_> {
         match self {
             Self::Date(date) => Some(date),
             _ => match self.cell()? {
-                Cell::Owned(value) => value.dynamic(),
+                Cell::Dynamic(value) => value.as_any().downcast_ref(),
                 _ => None,
             },
         }
     }
     pub fn dynamic(&self) -> bool {
-        matches!(self, Self::Date(_))
-            || matches!(self.cell(), Some(Cell::Owned(Variable::Dynamic(_))))
+        matches!(self, Self::Date(_)) || matches!(self.cell(), Some(Cell::Dynamic(_)))
     }
     pub fn len(&self) -> Option<usize> {
         match self {

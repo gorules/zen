@@ -921,7 +921,7 @@ async fn writes_stay_within_their_key_and_selected_request() {
             json!({"id":"a","name":"a","type":"expressionNode","content":{"expressions":[{"id":"x","key":"left","value":"inp"},{"id":"y","key":"right","value":"inp"}]}}),
             js(
                 "js",
-                "export const handler = input => ({same:input.left === input.right})",
+                "export const handler = input => ({same:[input.left, input.right]})",
             ),
             output_node(),
         ],
@@ -930,7 +930,10 @@ async fn writes_stay_within_their_key_and_selected_request() {
     let plan = decision.prepare().await.unwrap();
     let mut run = plan.session();
     run.run(&rows, Default::default()).await;
-    assert_eq!(json!(run.result(0).unwrap())["same"], true);
+    assert_eq!(
+        json!(run.result(0).unwrap())["same"],
+        json!([{"x":2},{"x":2}])
+    );
 }
 
 #[tokio::test]

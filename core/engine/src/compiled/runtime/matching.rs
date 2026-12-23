@@ -402,7 +402,7 @@ impl<'a> Frame<'a> {
                     }
                     let mut out = self.eval(cell, &active, Site::Quiet, cx);
                     out.resolve_missing();
-                    out.detach(cx.mutable);
+                    out.detach();
                     if cell.linked.is_err() {
                         active.iter().for_each(|&r| matched[r] = false)
                     } else {

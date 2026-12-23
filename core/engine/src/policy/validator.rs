@@ -186,7 +186,7 @@ impl InputSchema {
             PropertyTypeIr::Number => v.number().is_some(),
             PropertyTypeIr::Boolean => matches!(v, ValueRef::Bool(_)),
             PropertyTypeIr::Date => {
-                matches!(v, ValueRef::Owned(v) if zen_expression::DateValue::is(v))
+                matches!(v, ValueRef::Dynamic(d) if d.type_name() == "date")
             }
             PropertyTypeIr::Enum(values) => {
                 (v.text()).is_some_and(|text| values.iter().any(|v| **v == *text))

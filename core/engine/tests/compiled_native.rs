@@ -271,7 +271,7 @@ fn rows_past_the_parent_are_missing() {
 #[test]
 fn wrapped_scalars_read_like_plain_ones() {
     let plain = [json!(false), json!(true), json!(0), json!(null)].map(Variable::from);
-    let wrapped = plain.clone().map(ValueRef::Owned);
+    let wrapped = plain.clone().map(ValueRef::from);
     let plain = Columns::new(4).with("a", Column::Any(&plain));
     let wrapped = Columns::new(4).with("a", Column::Refs(&wrapped));
     for source in ["bool(a)", "string(a)", "a ?? 5", "a == false", "a == 0"] {
@@ -287,7 +287,7 @@ fn wrapped_scalars_read_like_plain_ones() {
 #[tokio::test]
 async fn wrapped_scalars_compute_like_plain_ones() {
     let plain = [3, 4, 5].map(|n| Variable::Number(n.into()));
-    let wrapped = plain.clone().map(ValueRef::Owned);
+    let wrapped = plain.clone().map(ValueRef::from);
     let expressions = ["a * 2", "a + a", "a % 2", "-a", "a > 3", "round(a)"];
     let expressions =
         expressions.map(|e| json!({"id": e, "key": format!("k{}", e.len()), "value": e}));

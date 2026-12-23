@@ -30,9 +30,7 @@ impl Program {
         };
         let recorder = Arc::new(cache::Recorder::new(loader.clone()));
         let source: DynamicLoader = recorder.clone();
-        let mut graph = linker
-            .graph(model, &source, Slot::ROOT, false, &mut stack)
-            .await?;
+        let mut graph = linker.graph(model, &source, Slot::ROOT, &mut stack).await?;
         // A stateful module in the same request could have changed a
         // prototype, even in an earlier invocation of a linked function.
         linker.specialize(&mut graph);
@@ -50,7 +48,6 @@ impl Program {
             modules,
             slots: linker.slots,
             body: Body::Graph(graph),
-            isolate: linker.isolate,
             merges: linker.merges,
             host,
             steps,
@@ -147,7 +144,6 @@ impl Compiler {
         key: &Name,
         loader: &DynamicLoader,
         input: Slot,
-        aliased: bool,
         stack: &mut Vec<Name>,
     ) -> Child {
         let full = self.nodes >= Self::INLINED;
@@ -158,7 +154,6 @@ impl Compiler {
         };
         let Some(Ok(child)) = child else {
             self.effects += 1;
-            self.isolate |= aliased;
             self.shared_state = true;
             self.merges = true;
             return Child::Dynamic(key.clone());
@@ -167,7 +162,7 @@ impl Compiler {
             return Child::Invalid(format!("sub-decision '{key}' is a policy, expected graph"));
         };
         stack.push(key.clone());
-        let linked = Box::pin(self.graph(child.clone(), loader, input, aliased, stack)).await;
+        let linked = Box::pin(self.graph(child.clone(), loader, input, stack)).await;
         stack.pop();
         match linked {
             Ok(g) => Child::Linked(Box::new(g)),
@@ -341,7 +336,6 @@ impl Compiler {
         model: Arc<GraphContent>,
         loader: &DynamicLoader,
         root: Slot,
-        shared_input: bool,
         stack: &mut Vec<Name>,
     ) -> Result<Graph, Failure> {
         use DecisionNodeKind::*;
@@ -357,7 +351,6 @@ impl Compiler {
         let mut ids = HashMap::default();
         let mut terminals = Vec::new();
         let mut straight = true;
-        let mut aliased: Vec<bool> = Vec::new();
         let order = Self::topology(&model);
         // In a split graph a name can be linked only when its definition
         // is unambiguous and runs on every path to the consumer.
@@ -527,10 +520,6 @@ impl Compiler {
             }
             scope.input = item.unwrap_or(arg);
             let mut value = self.slots.scope();
-            let received = match sources {
-                [] => shared_input,
-                edges => edges.iter().any(|e| aliased[e.from.0]),
-            };
             let salt = salt ^ (history.index() as u64).rotate_left(32);
             let mut op = match &node.kind {
                 InputNode { content } => {
@@ -621,10 +610,7 @@ impl Compiler {
                     Op::Switch(table)
                 }
                 DecisionNode { content } => {
-                    let aliased =
-                        received || select.as_ref().is_some_and(|e| e.projection().is_none());
-                    let child = self.child(&content.key, loader, scope.input, aliased, stack);
-                    let child = child.await;
+                    let child = self.child(&content.key, loader, scope.input, stack).await;
                     if let Child::Linked(g) = &child {
                         value = g.value
                     }
@@ -639,8 +625,6 @@ impl Compiler {
                             let again = looped || !stack.is_empty();
                             self.shared_state |= script.sharing == Sharing::Nothing
                                 || script.sharing == Sharing::Realm && again;
-                            let single = script.fields.as_ref().is_some_and(|f| f.len() < 2);
-                            self.isolate |= received && !single;
                             Op::Function(script)
                         }
                     }
@@ -651,17 +635,6 @@ impl Compiler {
                 }
             };
             self.optimize(&mut op);
-            let fresh = |e: &Expr| self.code[e.id.0].as_ref().map_or(true, |p| p.facts.fresh);
-            aliased.push(
-                received
-                    || match &op {
-                        Op::Assign(list) => !list.iter().all(|a| fresh(&a.source)),
-                        Op::Switch(s) => !s.values().all(fresh),
-                        Op::Call(Child::Linked(g)) => attrs.pass_through || g.aliased,
-                        Op::Call(_) => true,
-                        _ => false,
-                    },
-            );
             if let Op::Switch(s) = &op {
                 if s.mode == Mode::Collect {
                     self.slots
@@ -737,7 +710,6 @@ impl Compiler {
             nodes[id.0].changes = changes.as_ref().map(|keys| keys.iter().map(step).collect());
             shapes.push(self.shape(&nodes[id.0], &shapes));
         }
-        let aliased = terminals.iter().any(|(_, id)| aliased[id.0]);
         terminals.sort_by_key(|(i, _)| *i);
         let terminals: Vec<_> = terminals.into_iter().map(|(_, id)| id).collect();
         straight &= terminals.len() == 1
@@ -790,7 +762,6 @@ impl Compiler {
             exports,
             straight,
             history: false,
-            aliased,
         })
     }
 

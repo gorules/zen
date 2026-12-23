@@ -36,14 +36,18 @@ impl<'a> Frame<'a> {
             return;
         }
 
+        // Only an adapter can keep or change what it is given or answers.
+        let foreign = matches!(node.op, Op::Custom);
+        let own = |v: Variable| if foreign { v.deep_clone() } else { v };
+        let trace = cx.options.trace;
+        let details = |v: Option<Variable>| v.filter(|_| trace).map(|v| Note::Details(own(v)));
         let mut out = self.data.buffer();
         let dst = out.values();
 
         for &r in rows {
             cx.evaluation.enter(self.origin(r));
             let arg = node.each.map_or(node.arg, |e| e.item);
-            let detach = matches!(node.op, Op::Custom);
-            let input = if detach {
+            let input = if foreign {
                 self.data.detached(arg, r)
             } else {
                 self.data.at(arg, r).materialize()
@@ -55,7 +59,7 @@ impl<'a> Frame<'a> {
                 let whole = Default::default();
                 let value = history.read(&self.data, r, &[], lane::Projection::Value, &whole);
                 cx.observe(|d| d.histories += whole.get());
-                value.map(|v| if detach { v.deep_clone() } else { v })
+                value.map(own)
             } else {
                 None
             };
@@ -101,17 +105,15 @@ impl<'a> Frame<'a> {
             match response {
                 Ok(v) => {
                     let mut output = Cell::from(v.output);
-                    if detach {
+                    if foreign {
                         output = output.capture(Some(ZEN_RESERVED_PROPERTIES))
                     }
                     dst.push(output);
-                    let details = v.trace_data.filter(|_| cx.options.trace);
-                    self.notes.extend(r, details.map(Note::Details))
+                    self.notes.extend(r, details(v.trace_data))
                 }
                 Err(e) => {
                     dst.push(Cell::Missing);
-                    let details = e.trace.filter(|_| cx.options.trace);
-                    self.notes.extend(r, details.map(Note::Details));
+                    self.notes.extend(r, details(e.trace));
                     self.fail(r, node.error(e.source))
                 }
             }

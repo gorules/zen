@@ -163,7 +163,7 @@ impl Classes {
             Cell::Missing | Cell::Null => Self::NULL,
             Cell::Bool(b) => Self::FLAGS + *b as usize,
             Cell::Number(n) => self.rank(self.numbers.binary_search(n)),
-            Cell::Owned(Variable::Dynamic(_)) => Self::OPEN,
+            Cell::Dynamic(_) => Self::OPEN,
             v => match v.text() {
                 Some(text) => self.text(text),
                 None if v.is_record() || v.list_len().is_some() => Self::RECORD,

@@ -15,7 +15,7 @@ use crate::nodes::function::v2::{
 use rquickjs::prelude::{Func, List};
 use rquickjs::promise::PromiseState;
 use rquickjs::{
-    CatchResultExt, Ctx, Error, Function as JsFunction, IntoJs, JsLifetime, Module, Object,
+    Array, CatchResultExt, Ctx, Error, Function as JsFunction, IntoJs, JsLifetime, Module, Object,
     Persistent, Value,
 };
 use std::cell::Cell as Shelf;
@@ -58,7 +58,7 @@ impl Call {
         config.prop("trace", self.trace)?;
         ctx.globals().set("config", config)?;
         let nodes = self.nodes.clone().unwrap_or_default();
-        let nodes = Func::from(move || JsValue(nodes.clone()));
+        let nodes = Func::from(move || Copied(nodes.clone()));
         ctx.globals().set("__getNodesData", nodes)?;
         Console::init(ctx)
     }
@@ -96,8 +96,33 @@ impl Call {
 impl<'js> IntoJs<'js> for Call {
     fn into_js(self, ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
         match self.nodes {
-            Some(_) => JsValueWithNodes(JsValue(self.input)).into_js(ctx),
-            None => JsValue(self.input).into_js(ctx),
+            Some(_) => JsValueWithNodes(Copied(self.input)).into_js(ctx),
+            None => Copied(self.input).into_js(ctx),
+        }
+    }
+}
+
+/// A value of which a script gets an object of its own under each name,
+/// however the rows are stored.
+struct Copied(Variable);
+impl<'js> IntoJs<'js> for Copied {
+    fn into_js(self, ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
+        match self.0 {
+            Variable::Array(items) => {
+                let array = Array::new(ctx.clone())?;
+                for (i, item) in items.borrow().iter().enumerate() {
+                    array.set(i, Self(item.clone()))?
+                }
+                Ok(array.into_value())
+            }
+            Variable::Object(fields) => {
+                let object = Object::new(ctx.clone())?;
+                for (key, field) in fields.borrow().iter() {
+                    object.set(key.as_str(), Self(field.clone()))?
+                }
+                Ok(object.into_value())
+            }
+            scalar => JsValue(scalar).into_js(ctx),
         }
     }
 }

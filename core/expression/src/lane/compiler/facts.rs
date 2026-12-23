@@ -1,5 +1,4 @@
 use super::{Compiler, DecimalRange, Literal};
-use crate::functions::{ClosureFunction as Loop, FunctionKind, InternalFunction as F};
 use crate::lexer::{
     ArithmeticOperator as A, Bracket, ComparisonOperator as C, LogicalOperator as L, Operator,
 };
@@ -7,7 +6,6 @@ use crate::parser::Node;
 use rust_decimal::Decimal;
 use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::ops::RangeBounds;
-use zen_types::variable::Variable;
 use zen_types::view::{Slot, ValueRef};
 
 #[derive(Default)]
@@ -15,7 +13,6 @@ pub struct Facts {
     pub literal: Option<Literal>,
     pub projection: Option<Slot>,
     pub tests: Option<Vec<(Slot, Test)>>,
-    pub fresh: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -28,7 +25,7 @@ pub enum Test {
 }
 impl Test {
     pub fn check(&self, v: &ValueRef) -> Option<bool> {
-        if matches!(v, ValueRef::Owned(Variable::Dynamic(_))) {
+        if matches!(v, ValueRef::Dynamic(_)) {
             return None;
         }
         Some(match self {
@@ -77,7 +74,6 @@ impl<'a> Compiler<'a> {
             literal,
             projection: self.field(root).filter(|_| !unary),
             tests: self.tests(root, unary),
-            fresh: Self::fresh(root),
         }
     }
     fn inner(mut n: &'a Node<'a>) -> &'a Node<'a> {
@@ -259,42 +255,5 @@ impl<'a> Compiler<'a> {
             _ => return None,
         };
         Some((s, bounds))
-    }
-    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
-    fn fresh(n: &'a Node<'a>) -> bool {
-        match Self::inner(n) {
-            Node::Null
-            | Node::Bool(_)
-            | Node::Number(_)
-            | Node::String(_)
-            | Node::TemplateString(_)
-            | Node::Unary { .. }
-            | Node::MethodCall { .. } => true,
-            Node::Binary {
-                left,
-                operator,
-                right,
-            } => {
-                !matches!(operator, Operator::Logical(_)) || Self::fresh(left) && Self::fresh(right)
-            }
-            Node::Conditional {
-                on_true, on_false, ..
-            } => Self::fresh(on_true) && Self::fresh(on_false),
-            Node::Array(items) => items.iter().all(|n| Self::fresh(n)),
-            Node::Object(items) => items.iter().all(|(_, n)| Self::fresh(n)),
-            Node::FunctionCall {
-                kind: FunctionKind::Closure(kind),
-                arguments,
-            } => match kind {
-                Loop::Filter => false,
-                Loop::Map | Loop::FlatMap => arguments.get(1).is_some_and(|n| Self::fresh(n)),
-                _ => true,
-            },
-            Node::FunctionCall { kind, .. } => !matches!(
-                kind,
-                FunctionKind::Internal(F::Flatten | F::Merge | F::MergeDeep | F::Values)
-            ),
-            _ => false,
-        }
     }
 }

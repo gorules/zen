@@ -14,8 +14,9 @@ pub use scan::{Patched, Scan};
 pub use series::Series;
 pub use slots::{Key, Mapping, Path, Slot, Slots, Step};
 
+use crate::rccell::RcCell;
 use crate::symbol::{Symbol, Text};
-use crate::variable::{Variable, VariableMap};
+use crate::variable::{DynamicVariable, Variable, VariableMap};
 use rust_decimal::Decimal;
 use serde_json::Value;
 use smallvec::SmallVec;
@@ -41,8 +42,17 @@ pub enum ValueRef<'a> {
     List(&'a Column<'a>, Range<usize>),
     /// Row of a computed list. Only the child column is shared across rows.
     Items(Rc<Output<'a>>, Range<usize>),
-    /// Rc-backed objects and arrays retain identity across field reads.
-    Owned(Variable),
+    /// Built values stay the same object across field reads. A scalar has the
+    /// forms above only.
+    Object(RcCell<VariableMap>),
+    Array(RcCell<Vec<Variable>>),
+    Dynamic(Rc<dyn DynamicVariable>),
+}
+
+impl std::fmt::Debug for dyn DynamicVariable {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{self}")
+    }
 }
 
 /// The kinds of value held by a set of rows.
@@ -75,7 +85,9 @@ impl From<Variable> for ValueRef<'_> {
             Variable::Bool(b) => Self::Bool(b),
             Variable::Number(n) => Self::Number(n),
             Variable::String(s) => Self::String(s),
-            other => Self::Owned(other),
+            Variable::Object(o) => Self::Object(o),
+            Variable::Array(a) => Self::Array(a),
+            Variable::Dynamic(d) => Self::Dynamic(d),
         }
     }
 }
@@ -89,11 +101,7 @@ impl Variable {
 }
 impl From<ValueRef<'_>> for Variable {
     fn from(v: ValueRef<'_>) -> Self {
-        match v {
-            ValueRef::Owned(v) => v,
-            ValueRef::String(s) => Self::String(s),
-            v => v.materialize(),
-        }
+        v.materialize()
     }
 }
 impl<'a> From<&'a Value> for ValueRef<'a> {
@@ -111,32 +119,31 @@ impl<'a> ValueRef<'a> {
     pub fn kind(&self) -> Kinds {
         match self {
             Self::Missing => Kinds::MISSING,
-            Self::Null | Self::Owned(Variable::Null) => Kinds::NULL,
+            Self::Null => Kinds::NULL,
             Self::EmptyRecord
             | Self::Record(..)
             | Self::Patched(..)
             | Self::Json(Value::Object(_))
-            | Self::Owned(Variable::Object(_)) => Kinds::RECORD,
+            | Self::Object(_) => Kinds::RECORD,
             Self::Computed(data, s, row) if data.length(*s, *row).is_none() => Kinds::RECORD,
             Self::Computed(..)
             | Self::List(..)
             | Self::Items(..)
             | Self::Json(Value::Array(_))
-            | Self::Owned(Variable::Array(_)) => Kinds::LIST,
+            | Self::Array(_) => Kinds::LIST,
             _ => Kinds::SCALAR,
         }
     }
     pub fn is_null(&self) -> bool {
-        matches!(
-            self,
-            Self::Null | Self::Missing | Self::Owned(Variable::Null)
-        )
+        matches!(self, Self::Null | Self::Missing)
     }
     /// Does it hold no date or other dynamic value?
     pub fn plain(&self) -> bool {
         match self {
             Self::Json(_) => true,
-            Self::Owned(v) => Column::settled(v),
+            Self::Object(o) => o.borrow().values().all(Column::settled),
+            Self::Array(a) => a.borrow().iter().all(Column::settled),
+            Self::Dynamic(_) => false,
             v => match v.list_len() {
                 Some(len) => (0..len).all(|i| v.element(i).plain()),
                 None => !v.any_field(|_, v| !v.plain()),
@@ -149,13 +156,13 @@ impl<'a> ValueRef<'a> {
     pub fn text(&self) -> Option<&str> {
         match self {
             Self::Text(s) => Some(s),
-            Self::String(s) | Self::Owned(Variable::String(s)) => Some(s),
+            Self::String(s) => Some(s),
             _ => None,
         }
     }
     pub fn number(&self) -> Option<Decimal> {
         match self {
-            Self::Number(n) | Self::Owned(Variable::Number(n)) => Some(*n),
+            Self::Number(n) => Some(*n),
             _ => None,
         }
     }
@@ -164,7 +171,7 @@ impl<'a> ValueRef<'a> {
             Self::Computed(data, s, row) => data.length(*s, *row),
             Self::List(_, range) | Self::Items(_, range) => Some(range.len()),
             Self::Json(Value::Array(a)) => Some(a.len()),
-            Self::Owned(Variable::Array(a)) => Some(a.borrow().len()),
+            Self::Array(a) => Some(a.borrow().len()),
             _ => None,
         }
     }
@@ -178,7 +185,7 @@ impl<'a> ValueRef<'a> {
             Self::Json(Value::Object(o)) => (o.iter())
                 .map(|(k, v)| (Text::borrowed(k.as_str()), v.into()))
                 .collect(),
-            Self::Owned(Variable::Object(o)) => (o.borrow().iter())
+            Self::Object(o) => (o.borrow().iter())
                 .map(|(k, v)| (k.clone(), v.clone().into()))
                 .collect(),
             _ => Entries::new(),
@@ -189,7 +196,7 @@ impl<'a> ValueRef<'a> {
     pub fn any_field(&self, mut test: impl FnMut(&str, &ValueRef) -> bool) -> bool {
         match self {
             Self::Computed(data, s, row) => data.any_field(*s, *row, &mut test),
-            Self::Owned(Variable::Object(o)) => {
+            Self::Object(o) => {
                 let fields = o.borrow();
                 fields.iter().any(|(k, v)| test(k, &v.clone().into()))
             }
@@ -207,12 +214,11 @@ impl<'a> ValueRef<'a> {
         match (self, other) {
             (Self::Number(a), Self::Number(b)) => a == b,
             (Self::Bool(a), Self::Bool(b)) => a == b,
-            (Self::Owned(Variable::Dynamic(a)), Self::Owned(Variable::Dynamic(b))) => {
-                Rc::ptr_eq(a, b)
-            }
+            (Self::Dynamic(a), Self::Dynamic(b)) => Rc::ptr_eq(a, b),
             (a, b) if a.is_null() || b.is_null() => a.is_null() && b.is_null(),
             (a, b) if a.text().is_some() || b.text().is_some() => a.text() == b.text(),
-            (Self::Owned(a), Self::Owned(b)) => a == b,
+            (Self::Object(a), Self::Object(b)) => a == b,
+            (Self::Array(a), Self::Array(b)) => a == b,
             (a, b) if a.same_source(b) => true,
             (a, b) => match (a.list_len(), b.list_len()) {
                 (Some(x), Some(y)) => x == y && (0..x).all(|i| a.element(i).equals(&b.element(i))),
@@ -241,9 +247,7 @@ impl<'a> ValueRef<'a> {
             written
                 .map(|(k, _)| read(Text::borrowed(k.as_str())))
                 .collect()
-        } else if let (Self::Owned(Variable::Object(a)), Self::Owned(Variable::Object(b))) =
-            (self, other)
-        {
+        } else if let (Self::Object(a), Self::Object(b)) = (self, other) {
             let (a, b) = (a.borrow(), b.borrow());
             let changed = a.iter().filter(|(k, v)| b.get(k) != Some(*v));
             let added = b.iter().filter(|(k, _)| !a.contains_key(k));
@@ -272,7 +276,7 @@ impl<'a> ValueRef<'a> {
             Self::Record(c, row) => c.get(key).map(|v| v.at(*row)),
             Self::Patched(p, row) => return p.field(key, *row),
             Self::Json(v) => v.get(key).map(Self::from),
-            Self::Owned(Variable::Object(o)) => o.borrow().get_str(key).cloned().map(Self::from),
+            Self::Object(o) => o.borrow().get_str(key).cloned().map(Self::from),
             _ => None,
         }
         .unwrap_or_default()
@@ -281,7 +285,7 @@ impl<'a> ValueRef<'a> {
     #[inline]
     pub fn field_at(&self, key: &str, position: &mut usize) -> Self {
         match self {
-            Self::Owned(Variable::Object(o)) => o
+            Self::Object(o) => o
                 .borrow()
                 .get_positioned(key, position)
                 .cloned()
@@ -299,15 +303,15 @@ impl<'a> ValueRef<'a> {
             Self::Items(c, r) if i < r.len() => Some(c.at(r.start + i)),
             Self::List(c, r) if i < r.len() => Some(c.at(r.start + i)),
             Self::Json(Value::Array(a)) => a.get(i).map(Self::from),
-            Self::Owned(Variable::Array(a)) => a.borrow().get(i).cloned().map(Self::from),
+            Self::Array(a) => a.borrow().get(i).cloned().map(Self::from),
             Self::Text(t) => i
                 .checked_add(1)
                 .and_then(|end| t.get(i..end))
                 .map(Self::Text),
-            Self::Owned(v) => v
-                .as_str()
-                .and_then(|s| s.get(i..i.checked_add(1)?))
-                .map(|s| Self::Owned(Variable::String(s.into()))),
+            Self::Dynamic(d) => d
+                .as_text()
+                .and_then(|t| t.get(i..i.checked_add(1)?))
+                .map(|s| Self::String(s.into())),
             _ => None,
         }
         .unwrap_or_default()
@@ -315,9 +319,7 @@ impl<'a> ValueRef<'a> {
     /// Append the items of a list. False for any other value.
     pub fn spread(&self, out: &mut Vec<Self>) -> bool {
         match self {
-            Self::Owned(Variable::Array(a)) => {
-                out.extend(a.borrow().iter().cloned().map(Self::from))
-            }
+            Self::Array(a) => out.extend(a.borrow().iter().cloned().map(Self::from)),
             list => match list.list_len() {
                 Some(len) => out.extend((0..len).map(|i| list.element(i))),
                 None => return false,
@@ -343,9 +345,7 @@ impl<'a> ValueRef<'a> {
             (Self::Record(a, i), Self::Record(b, j)) => i == j && std::ptr::eq(*a, *b),
             (Self::Patched(a, i), Self::Patched(b, j)) => i == j && std::ptr::eq(*a, *b),
             (Self::Missing, Self::Missing) => true,
-            (Self::Owned(Variable::Object(a)), Self::Owned(Variable::Object(b))) => {
-                Rc::ptr_eq(a, b)
-            }
+            (Self::Object(a), Self::Object(b)) => Rc::ptr_eq(a, b),
             (Self::Items(a, r), Self::Items(b, t)) => r == t && Rc::ptr_eq(a, b),
             (Self::List(a, r), Self::List(b, t)) => r == t && std::ptr::eq(*a, *b),
             _ => false,
@@ -357,7 +357,7 @@ impl<'a> ValueRef<'a> {
         match self {
             Self::Null => depth > 1,
             Self::Json(v) => Self::json_nulls(v, depth),
-            Self::Owned(_) => false,
+            Self::Object(_) => false,
             v => v.any_field(|_, v| v.nested_nulls(depth + 1)),
         }
     }
@@ -414,13 +414,15 @@ impl<'a> ValueRef<'a> {
                 Self::record(o.iter().map(|(k, v)| (k.as_str().into(), v.into())), omit)
             }
             Self::Json(v) if omit.is_none() || !v.is_array() => Variable::from(*v),
-            Self::Owned(Variable::Object(o)) if omit.is_some() => Self::record(
+            Self::Object(o) if omit.is_some() => Self::record(
                 o.borrow()
                     .iter()
                     .map(|(k, v)| (k.clone(), v.clone().into())),
                 omit,
             ),
-            Self::Owned(v) if omit.is_none() || !v.is_array() => v.clone(),
+            Self::Object(o) => Variable::Object(o.clone()),
+            Self::Array(a) if omit.is_none() => Variable::Array(a.clone()),
+            Self::Dynamic(d) => Variable::Dynamic(d.clone()),
             Self::Record(c, row) if omit.is_none() && c.nullable() => c.kept(*row),
             Self::Record(c, row) => c.record(*row, omit),
             Self::Patched(..) => {
@@ -523,20 +525,6 @@ impl<'a> Column<'a> {
             Self::I64(_) | Self::Decimal(_) | Self::Bool(_) | Self::Text(_)
         )
     }
-    /// True when a record has no nested values whose identity can be
-    /// observed through multiple paths within one request.
-    pub fn flat_record(self) -> bool {
-        fn scalar(c: Column<'_>) -> bool {
-            match c {
-                Column::Utf8(..) | Column::Native(_) => true,
-                Column::Dictionary(_, v) | Column::Nullable(v, _) | Column::Present(v, _) => {
-                    scalar(*v)
-                }
-                _ => c.primitive(),
-            }
-        }
-        matches!(self,Self::Struct(c) if c.fields.iter().all(|(_,v)| scalar(*v)))
-    }
     /// Does a row hold nulls in a record that is not built once for all
     /// readers? Columns keep theirs.
     pub fn loose_nulls(self) -> bool {
@@ -625,10 +613,7 @@ impl<'a> Column<'a> {
             Self::Text(v) => ValueRef::Text(v[i]),
             Self::Any(v) => v[i].clone().into(),
             Self::Json(v) => (&v[i]).into(),
-            Self::Refs(v) => match &v[i] {
-                ValueRef::Owned(v) => v.clone().into(),
-                v => v.clone(),
-            },
+            Self::Refs(v) => v[i].clone(),
             Self::Overlay(o) => o.at(i),
             Self::Struct(c) => ValueRef::Record(c, i),
             Self::Patched(p) => ValueRef::Patched(p, i),

@@ -340,7 +340,7 @@ impl<'a> Frame<'a> {
                         })
                     }
                     if let Some(join) = node.join.as_ref().filter(|_| !selected.is_empty()) {
-                        let whole = !cx.mutable && !serial && all_rows.len() == n;
+                        let whole = !serial && all_rows.len() == n;
                         self.join(join, g, node, &routes, &selected, whole, cx)
                     }
                     &selected
@@ -352,7 +352,7 @@ impl<'a> Frame<'a> {
                     routes[index].mark(live, n)
                 }
                 if !live.is_empty() {
-                    self.receive(node, live, cx);
+                    self.receive(node, live);
                     if node.merges {
                         self.data.retain_patched(node.input)
                     }
@@ -391,8 +391,7 @@ impl<'a> Frame<'a> {
                         // An ordered child invocation can normalize its result
                         // before the next invocation writes to the same slot.
                         let partial = (all_rows.len() != n || serial) && active.len() != n;
-                        if node.output != node.value && (partial || !self.forward(node, active, cx))
-                        {
+                        if node.output != node.value && (partial || !self.forward(node, active)) {
                             cx.observe(|d| d.records += active.len());
                             self.write(node.output, active, |data, r| {
                                 let value = match node.op {
@@ -405,18 +404,8 @@ impl<'a> Frame<'a> {
                             })
                         }
                     }
-                    if !cx.mutable && (node.retain || cx.options.trace) {
+                    if node.retain || cx.options.trace {
                         self.data.retain(node.output)
-                    } else if node.retain
-                        && !matches!(
-                            self.data.input(node.output),
-                            Some(Column::Struct(_) | Column::List(..))
-                        )
-                    {
-                        self.write(node.output, live, |data, r| {
-                            data.at(node.output, r).materialize().into()
-                        });
-                        cx.observe(|d| d.records += live.len());
                     }
                     if let Some(start) = start {
                         let perf = start.elapsed().as_nanos() as u64;
@@ -556,8 +545,7 @@ impl<'a> Frame<'a> {
                                 .iter()
                                 .all(|&r| !merged(r) || matches!(prior.observe(r), Cell::Missing))
                     };
-                    if !cx.mutable
-                        && normal.len() == n
+                    if normal.len() == n
                         && source.index() < f.target.index()
                         && covers(*edge, &normal)
                         && f.prior.is_none_or(settled)
@@ -579,13 +567,12 @@ impl<'a> Frame<'a> {
             }
         }
     }
-    fn receive(&mut self, node: &Node, live: &[usize], cx: &Context) {
+    fn receive(&mut self, node: &Node, live: &[usize]) {
         if let Some(slot) = node.incoming {
             // A direct table with no matched rule can have
             // linked fields but no record on that row.
             let record = |data: &Storage| data.reader(slot).kinds(live) == Kinds::RECORD;
-            if !cx.mutable
-                && self.data.forwards(node.input, slot, live)
+            if self.data.forwards(node.input, slot, live)
                 && (record(&self.data) || self.data.list(slot).is_some())
             {
                 self.data.forward(node.input, slot)
@@ -643,12 +630,12 @@ impl<'a> Frame<'a> {
             })
         }
     }
-    fn forward(&mut self, node: &Node, rows: &[usize], cx: &mut Context) -> bool {
+    fn forward(&mut self, node: &Node, rows: &[usize]) -> bool {
         match &node.publish {
-            Publish::Wrap(target) if !cx.mutable && rows.len() == self.data.len() => {
+            Publish::Wrap(target) if rows.len() == self.data.len() => {
                 self.data.forward(*target, node.value)
             }
-            Publish::Fields(patches) if !cx.mutable => {
+            Publish::Fields(patches) => {
                 let input = node.each.map_or(node.input, |e| e.item);
                 if !self.data.forwards(node.output, input, rows)
                     || !self.data.reader(input).records(rows)
@@ -661,8 +648,7 @@ impl<'a> Frame<'a> {
                 }
             }
             Publish::Value
-                if !cx.mutable
-                    && node.attrs.pass_through
+                if node.attrs.pass_through
                     && node.attrs.output_path.is_none()
                     && node.value.index() < node.output.index()
                     && self.data.forwards(node.output, node.value, rows)
@@ -685,7 +671,7 @@ impl<'a> Frame<'a> {
         match &node.op {
             // Dates reach a called decision as text and stay dates outside.
             Op::Input(None) if node.value != node.input => {
-                if !cx.mutable && self.data.forwards(node.value, node.input, rows) {
+                if self.data.forwards(node.value, node.input, rows) {
                     self.data.forward(node.value, node.input)
                 } else {
                     self.write(node.value, rows, |data, r| data.at(node.input, r))
@@ -718,9 +704,7 @@ impl<'a> Frame<'a> {
                     self.traces[r].close_call()
                 }
                 let settled = |s| {
-                    self.data.list(s).is_some()
-                        || !(cx.mutable && self.data.column(s).is_some())
-                            && self.data.flat(s, rows, None).len() == rows.len()
+                    self.data.list(s).is_some() || self.data.flat(s, rows, None).len() == rows.len()
                 };
                 let whole = g.exports.is_empty();
                 if whole && !g.merged && !settled(g.result) {
@@ -728,7 +712,7 @@ impl<'a> Frame<'a> {
                         data.merged(g.result, r, None).into()
                     })
                 } else if whole && g.value != g.result {
-                    if !cx.mutable && self.data.forwards(g.value, g.result, rows) {
+                    if self.data.forwards(g.value, g.result, rows) {
                         self.data.forward(g.value, g.result)
                     } else {
                         self.write(g.value, rows, |data, r| data.at(g.result, r))
@@ -858,9 +842,9 @@ impl<'a> Frame<'a> {
             if !full && !(self.data.vacant(fresh) && ordered()) {
                 return false;
             }
-            !attrs.pass_through || !cx.mutable && record() && (node.patched() || flat())
+            !attrs.pass_through || record() && (node.patched() || flat())
         });
-        let list = list.filter(|_| !node.patched() || frame.forward(node, &domain, cx));
+        let list = list.filter(|_| !node.patched() || frame.forward(node, &domain));
         let mut lists = vec![];
         if list.is_none() {
             cx.observe(|d| d.records += len);

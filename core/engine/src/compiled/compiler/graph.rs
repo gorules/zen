@@ -1,4 +1,5 @@
 use super::*;
+use crate::compiled::wire::Json;
 use crate::nodes::{
     custom::DynamicCustomNode, function::v2::shared::Sharing, http_handler::DynamicHttpHandler,
 };
@@ -232,6 +233,23 @@ impl Compiler {
         } else {
             Publish::Fields(patches)
         }
+    }
+    /// The quoted path from a record to a field below it.
+    fn pointer(&self, record: Slot, field: Slot) -> Option<Box<str>> {
+        let mut keys = vec![];
+        let mut at = field;
+        while at != record {
+            let Step::Field(key) = &self.slots[at].step else {
+                return None;
+            };
+            keys.push(Json::escape(key));
+            at = self.slots[at].parent
+        }
+        let path = keys
+            .iter()
+            .rev()
+            .fold(String::new(), |path, k| format!("{path}/{k}"));
+        Some(Json::quoted(&path))
     }
     fn changed(&self, node: &Node) -> Option<Vec<Name>> {
         let paths: Vec<&str> = match (node.attrs.output_path.as_deref(), &node.op) {
@@ -506,6 +524,8 @@ impl Compiler {
                 Some(e) => e.projection().unwrap_or_else(|| self.slots.scope()),
                 None => input,
             };
+            let projected = select.as_ref().and_then(Expr::projection);
+            let scope_path = projected.and_then(|slot| self.pointer(input, slot));
             let looped = matches!(attrs.execution_mode, TransformExecutionMode::Loop);
             let item = looped.then(|| {
                 let item = self.slots.scope();
@@ -525,7 +545,7 @@ impl Compiler {
             let mut op = match &node.kind {
                 InputNode { content } => {
                     let schema = self.schema(&node, content.schema.as_deref(), salt, error, input);
-                    if schema.is_none() {
+                    if schema.is_none() && stack.is_empty() {
                         value = input
                     }
                     Op::Input(schema)
@@ -719,19 +739,12 @@ impl Compiler {
                 join,
                 publish,
                 changes: None,
-                stepped: false,
+                scope: scope_path,
             });
             let last = &nodes[id.0];
             let changes = self.changed(last);
-            let stepped = |a: &Assignment| {
-                let code = self.code[a.source.id.0].as_ref();
-                code.is_ok_and(lane::Program::has_steps)
-            };
-            let stepped = (last.op.assignments()).is_some_and(|list| list.iter().any(stepped));
             let step = |k: &Name| Step::Field(k.as_ref().into());
-            let last = &mut nodes[id.0];
-            last.stepped = stepped;
-            last.changes = changes.as_ref().map(|keys| keys.iter().map(step).collect());
+            nodes[id.0].changes = changes.as_ref().map(|keys| keys.iter().map(step).collect());
             shapes.push(self.shape(&nodes[id.0], &shapes));
         }
         let aliased = terminals.iter().any(|(_, id)| aliased[id.0]);

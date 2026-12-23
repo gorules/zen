@@ -1,5 +1,5 @@
 use super::series::Fields;
-use super::{Column, Kinds, Output, Selection, Slot, Step, Storage, ValueRef, View};
+use super::{Column, Kinds, Lent, Output, Selection, Slot, Step, Storage, ValueRef, View};
 use crate::variable::Variable;
 use serde_json::Value;
 use smallvec::SmallVec;
@@ -199,13 +199,16 @@ impl<'s, 'a> Reader<'s, 'a> {
     pub fn stored(&self) -> bool {
         matches!(self.source, Source::Slot(..))
     }
-    pub fn grouped(&self) -> Option<(&'s [usize], &'s std::rc::Rc<Output<'a>>)>
+    /// Lists whose items lie end to end, one per row.
+    pub fn lists(&self) -> Option<(&'s [usize], Lent<'s, 'a>)>
     where
         'a: 's,
     {
         match self.source {
-            Source::Output(out) if self.steps.is_empty() => out.grouped(),
-            _ => self.input()?.groups(),
+            Source::Output(out) if self.steps.is_empty() => {
+                out.grouped().map(|(o, items)| (o, Lent::Computed(items)))
+            }
+            _ => self.input()?.lists(),
         }
     }
 }

@@ -1,16 +1,16 @@
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
 };
 use zen_engine::{
-    compiled::{Program, Version},
-    loader::{ClosureLoader, LoaderError, MemoryLoader},
+    compiled::{Column, Columns, Program, Version, View},
+    loader::{ClosureLoader, DynamicLoader, LoaderError, MemoryLoader},
     model::DecisionContent,
-    Decision, DecisionEngine, EvaluationOptions,
+    Decision, DecisionEngine, EvaluationOptions, Variable,
 };
 use zen_expression::lane;
 
@@ -54,35 +54,115 @@ impl Case {
     }
     async fn prepare(document: Value) -> Program {
         let engine = DecisionEngine::default().with_loader(Self::loader(document));
-        engine.prepare("main", &[]).await.unwrap()
+        engine
+            .prepare("main", &[])
+            .await
+            .unwrap_or_else(|e| panic!("{e:#?}"))
     }
-    /// Whatever V1 answers, a batch answers too, after running the same nodes.
+    fn pack(cells: Vec<Option<&Value>>) -> Column<'static> {
+        let given: Vec<_> = cells.iter().flatten().copied().collect();
+        let column = if !given.is_empty() && given.iter().all(|v| v.is_object()) {
+            let keys = given.iter().flat_map(|v| v.as_object().unwrap().keys());
+            let fields = keys.collect::<BTreeSet<_>>().into_iter().map(|key| {
+                let field = cells.iter().map(|v| v.and_then(|v| v.get(key)));
+                (key, Self::pack(field.collect()))
+            });
+            let empty = Columns::new(cells.len());
+            Column::Struct(Box::leak(Box::new(
+                fields.fold(empty, |all, (key, field)| all.with(key, field)),
+            )))
+        } else if !given.is_empty() && given.iter().all(|v| v.is_array()) {
+            let mut items = vec![];
+            let mut offsets = vec![0];
+            for cell in &cells {
+                items.extend(cell.iter().flat_map(|v| v.as_array().unwrap()).map(Some));
+                offsets.push(items.len())
+            }
+            Column::List(offsets.leak(), Box::leak(Box::new(Self::pack(items))))
+        } else {
+            let cells = cells.iter().map(|v| v.map(Variable::from));
+            Column::Any(Vec::leak(cells.map(Option::unwrap_or_default).collect()))
+        };
+        if given.len() == cells.len() {
+            return column;
+        }
+        let given: Vec<_> = cells.iter().map(Option::is_some).collect();
+        Column::Present(Box::leak(Box::new(column)), given.leak())
+    }
+    /// Whatever V1 answers, single rows, batches and columns answer too,
+    /// after running the same nodes.
     async fn agrees(document: Value, rows: &[Value]) {
         let v1 = DecisionEngine::default().with_loader(Self::loader(document.clone()));
         let program = Self::prepare(document.clone()).await;
-        let (mut plain, mut traced) = (program.session(), program.session());
-        let options = || EvaluationOptions {
-            trace: true,
+        Self::matches_v1(&v1, &program, &document, rows).await
+    }
+    /// The decisions a graph calls are linked, or loaded while it runs.
+    async fn calls_agree(document: Value, children: &Value, rows: &[Value]) {
+        let mut known = HashMap::new();
+        for (key, child) in children.as_object().unwrap() {
+            let child: DecisionContent = serde_json::from_value(child.clone()).unwrap();
+            known.insert(key.clone(), Arc::new(child));
+        }
+        let main: DecisionContent = serde_json::from_value(document.clone()).unwrap();
+        known.insert("main".into(), Arc::new(main));
+        let linked = MemoryLoader::default();
+        for (key, child) in &known {
+            linked.add(key.clone(), child.as_ref().clone())
+        }
+        let late = ClosureLoader::new(move |key: String| {
+            let found = known.get(&key).cloned();
+            async move { found.ok_or_else(|| LoaderError::NotFound(key).into()) }
+        });
+        let loaders: [DynamicLoader; 2] = [Arc::new(linked), Arc::new(late)];
+        for loader in loaders {
+            let engine = DecisionEngine::default().with_loader(loader);
+            let program = engine.prepare("main", &[]).await.unwrap();
+            let whole = json!({"main": document, "children": children});
+            Self::matches_v1(&engine, &program, &whole, rows).await
+        }
+    }
+    async fn matches_v1(v1: &DecisionEngine, program: &Program, document: &Value, rows: &[Value]) {
+        let options = |trace| EvaluationOptions {
+            trace,
             ..Default::default()
         };
-        plain.run(rows, Default::default()).await;
-        traced.run(rows, options()).await;
-        for (i, row) in rows.iter().enumerate() {
-            let Ok(expected) = v1.evaluate_with_opts("main", row.into(), options()).await else {
-                continue;
-            };
-            for session in [&plain, &traced] {
-                let result = session.result(i).map(|v| json!(v));
-                let result = result.map_err(|e| e.to_string());
-                assert_eq!(result, Ok(json!(expected.result)), "{row} {document}");
+        let mut expected = vec![];
+        for row in rows {
+            let answer = v1.evaluate_with_opts("main", row.into(), options(true));
+            expected.push(answer.await.ok())
+        }
+        let variables: Vec<_> = rows.iter().map(Variable::from).collect();
+        let columns = Self::pack(rows.iter().map(Some).collect());
+        let single = variables.iter().map(View::from).enumerate();
+        let batches = [(0, View::from(rows)), (0, View::from(columns))];
+        for (first, view) in single.chain(batches) {
+            for trace in [false, true] {
+                let mut session = program.session();
+                session.run(view, options(trace)).await;
+                for (i, row) in rows[first..][..view.len()].iter().enumerate() {
+                    let Some(expected) = &expected[first + i] else {
+                        continue;
+                    };
+                    let result = session.result(i).map(|v| json!(v));
+                    let result = result.map_err(|e| e.to_string());
+                    let mode = format!("{:?} trace {trace}", view.column());
+                    assert_eq!(
+                        result,
+                        Ok(json!(expected.result)),
+                        "{row} {document} {mode}"
+                    );
+                    let trace = session.trace(i).map(|trace| trace.document(true));
+                    let Some(nodes) = trace.as_ref().and_then(|v| v["nodes"].as_array()) else {
+                        continue;
+                    };
+                    let ran = nodes.iter().map(|n| n["id"].as_str().unwrap());
+                    let ran: BTreeSet<_> = ran.collect();
+                    let expected = json!(expected.trace);
+                    let nodes = expected.as_object().unwrap().keys();
+                    let expected: BTreeSet<_> = nodes.map(String::as_str).collect();
+                    assert_eq!(ran, expected, "{row} {document} {mode}");
+                }
             }
-            let trace = traced.trace(i).unwrap().document(true);
-            let nodes = trace["nodes"].as_array().unwrap().iter();
-            let ran: BTreeSet<_> = nodes.map(|n| n["id"].as_str().unwrap()).collect();
-            let expected = json!(expected.trace);
-            let nodes = expected.as_object().unwrap().keys();
-            let expected: BTreeSet<_> = nodes.map(String::as_str).collect();
-            assert_eq!(ran, expected, "{row} {document}");
         }
     }
 }
@@ -150,6 +230,325 @@ impl Random {
         }
         json!({"nodes": nodes, "edges": edges})
     }
+    fn pick<'t>(&mut self, from: &[&'t str]) -> &'t str {
+        from[self.below(from.len())]
+    }
+    fn value(&mut self, depth: usize) -> Value {
+        let nested = if depth < 2 { 9 } else { 5 };
+        match self.below(nested) {
+            0 | 1 => Value::Null,
+            2 => json!(self.below(3)),
+            3 => json!("x"),
+            4 => json!(true),
+            5 | 6 => (0..self.below(3)).map(|_| self.value(depth + 1)).collect(),
+            _ => self.record(depth + 1),
+        }
+    }
+    fn record(&mut self, depth: usize) -> Value {
+        let mut fields = serde_json::Map::new();
+        for key in ["a", "b", "k"] {
+            let value = match self.below(4) {
+                0 => continue,
+                1 if key == "k" => (0..self.below(4)).map(|_| self.record(1)).collect(),
+                _ => self.value(depth),
+            };
+            fields.insert(key.into(), value);
+        }
+        fields.into()
+    }
+    fn companies(&mut self) -> Value {
+        let company = |random: &mut Self| match random.below(8) {
+            0 => random.value(1),
+            _ => {
+                let mut company = random.record(1);
+                company["n"] = json!(random.below(3));
+                match random.below(3) {
+                    0 => company["staff"] = random.value(0),
+                    _ => company["staff"] = (0..random.below(3)).map(|i| json!({"n": i})).collect(),
+                }
+                company
+            }
+        };
+        match self.below(6) {
+            0 => self.value(0),
+            1 => company(self),
+            _ => (0..self.below(4)).map(|_| company(self)).collect(),
+        }
+    }
+    /// Nodes that write, wrap, repeat and join whatever the row holds. V1
+    /// writes and ends in place, so nothing the row holds may reach a dotted
+    /// key or two results more than once.
+    fn shapes(&mut self, joined: bool) -> Value {
+        const VALUES: [&str; 14] = [
+            "null",
+            "1",
+            "'x'",
+            "[1, null]",
+            "{k: null}",
+            "{k: {n: null}}",
+            "{k: {m: 1}, a: 2}",
+            "a",
+            "b",
+            "k",
+            "[a, b]",
+            "map(k ?? [], #)",
+            "$nodes.n0.k",
+            "$root",
+        ];
+        let values = &VALUES[..if joined { 14 } else { 7 }];
+        let size = if joined { 3 + self.below(5) } else { 3 };
+        let id = |i: usize| format!("n{i}");
+        let mut nodes = vec![Case::node("n0", "inputNode", json!({}))];
+        let mut edges = vec![];
+        for i in 1..size {
+            let node = match self.below(6) {
+                0 => Case::switch(&id(i), "collect", &["type(a) == 'null'", "true"]),
+                1 if i > 2 && !joined => Case::node(&id(i), "outputNode", json!({})),
+                kind => {
+                    let fields = (0..1 + self.below(2)).map(|j| {
+                        let key =
+                            self.pick(&["a", "b", "k", "k.a", "b.k"][..if joined { 3 } else { 5 }]);
+                        json!({"id": j.to_string(), "key": key, "value": self.pick(values)})
+                    });
+                    // A node that changes nothing hands on the very object it got.
+                    let mark = json!({"id": "id", "key": id(i), "value": "1"});
+                    let fields: Value = fields.chain([mark]).collect();
+                    let looped = kind > 3;
+                    let input = match (joined, looped) {
+                        (true, true) => {
+                            self.pick(&["k", "k", "k", "[a, b]", "map(k ?? [], #)", "[k]"])
+                        }
+                        (true, false) => self.pick(&["", "", "", "a", "{k: b}"]),
+                        (false, true) => "[{k: {n: null}}, {a: 1}, null]",
+                        (false, false) => "",
+                    };
+                    let output = self.pick(&["", "", "k", "k", "b.k"]);
+                    let path = |path: &str| (!path.is_empty()).then(|| path.to_string());
+                    let content = json!({
+                        "expressions": fields, "passThrough": self.below(3) > 0,
+                        "executionMode": if looped { "loop" } else { "single" },
+                        "inputField": path(input), "outputPath": path(output),
+                    });
+                    Case::node(&id(i), "expressionNode", content)
+                }
+            };
+            nodes.push(node);
+            let open = (0..i).filter(|&j| nodes[j]["type"] != "outputNode");
+            let open: Vec<_> = open.collect();
+            let from = (0..1 + self.below(3))
+                .map(|_| open[open.len() - 1 - self.below(open.len().min(3))]);
+            for j in from.collect::<BTreeSet<_>>() {
+                let arm = (nodes[j]["type"] == "switchNode").then(|| self.below(2));
+                edges.push(Case::edge(&id(j), &id(i), arm))
+            }
+        }
+        if joined {
+            let ends = (0..size).filter(|&i| edges.iter().all(|e| e["sourceId"] != id(i)));
+            let ends = ends.map(|i| (i, (nodes[i]["type"] == "switchNode").then_some(1)));
+            let ends: Vec<_> = ends
+                .map(|(i, arm)| Case::edge(&id(i), "end", arm))
+                .collect();
+            edges.extend(ends);
+            nodes.push(Case::node("end", "outputNode", json!({})))
+        }
+        json!({"nodes": nodes, "edges": edges})
+    }
+    /// A chain that reads, overwrites and hands on the dates its schema names.
+    fn dated(&mut self, schema: Option<&Value>, calls: bool) -> Value {
+        const VALUES: [&str; 12] = [
+            "d",
+            "e",
+            "type(d)",
+            "type(e)",
+            "type(o.d)",
+            "d == e",
+            "string(d)",
+            "'2024-01-15'",
+            "[d, e]",
+            "{d: e, z: null}",
+            "map(k ?? [], type(#.d))",
+            "o",
+        ];
+        let schema = schema.map(Value::to_string);
+        let mut nodes = vec![Case::node("n0", "inputNode", json!({"schema": schema}))];
+        let size = 2 + self.below(4);
+        for i in 1..size {
+            let looped = self.below(4) == 0;
+            let mut content = json!({
+                "passThrough": self.below(4) > 0,
+                "executionMode": if looped { "loop" } else { "single" },
+                "inputField": looped.then_some("k"),
+                "outputPath": looped.then_some("k"),
+            });
+            let kind = if calls && self.below(2) == 0 {
+                content["key"] = json!(self.pick(&["c0", "c1"]));
+                "decisionNode"
+            } else {
+                let fields = (0..1 + self.below(2)).map(|j| {
+                    let key = self.pick(&["d", "e", "o", "x", "y"]);
+                    json!({"id": j.to_string(), "key": key, "value": self.pick(&VALUES)})
+                });
+                let mark = json!({"id": "id", "key": format!("n{i}"), "value": "1"});
+                content["expressions"] = fields.chain([mark]).collect();
+                "expressionNode"
+            };
+            nodes.push(Case::node(&format!("n{i}"), kind, content))
+        }
+        let edges = (1..size).map(|i| Case::edge(&format!("n{}", i - 1), &format!("n{i}"), None));
+        json!({"edges": edges.collect::<Vec<_>>(), "nodes": nodes})
+    }
+}
+
+#[tokio::test]
+async fn random_entity_lists_read_like_v1() {
+    let relation = |name: &str, target: &str| json!({"id": name, "name": name, "type": "relationship", "target": target, "array": true, "optional": true});
+    let model = |name: &str, relation: Value| {
+        let number = json!({"id": "n", "name": "n", "type": "number", "optional": true});
+        let data = json!({"name": name, "scope": "entity", "properties": [number, relation]});
+        json!({"id": name, "type": "dataModel", "props": {"data": data}})
+    };
+    let models = [
+        model("customer", relation("companies", "company")),
+        model("company", relation("staff", "person")),
+        model(
+            "person",
+            json!({"id": "a", "name": "a", "type": "number", "optional": true}),
+        ),
+    ];
+    let expressions = [
+        ("company.v", "(company.n ?? 0) + 1"),
+        ("company.w", "[customer.n, company.n]"),
+        ("company.t", "type(company)"),
+        ("company.s", "map(company.staff ?? [], #.n)"),
+        ("customer.numbers", "map(customer.companies ?? [], #.n)"),
+        ("customer.count", "len(customer.companies ?? [])"),
+        (
+            "customer.kept",
+            "filter(customer.companies ?? [], #.n != 1)",
+        ),
+        ("customer.seen", "customer.companies"),
+    ];
+    for seed in 1..2000u64 {
+        let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut blocks = models.to_vec();
+        let mut block = |key: &str, value: &str| {
+            let data = json!({"key": key, "value": value});
+            blocks.push(json!({"id": key, "type": "expression", "props": {"data": data}}))
+        };
+        for (key, value) in expressions {
+            if random.below(2) == 0 {
+                block(key, value)
+            }
+        }
+        let rows = [0; 3].map(|_| {
+            let list = random.companies();
+            json!({"customer": {"n": random.below(3), "companies": list}})
+        });
+        let policy = json!({"blocks": blocks});
+        Case::agrees(policy, &rows).await
+    }
+}
+
+#[tokio::test]
+async fn random_shapes_repeat_and_merge_like_v1() {
+    for seed in 1..4000u64 {
+        let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let rows = [0; 3].map(|_| random.record(0));
+        Case::agrees(random.shapes(seed % 2 == 0), &rows).await
+    }
+}
+
+#[tokio::test]
+async fn random_dates_cross_decisions_like_v1() {
+    let date = json!({"type": "string", "format": "date"});
+    let date = json!({"anyOf": [date, {"type": "null"}]});
+    let inner = json!({"type": "object", "properties": {"d": date}});
+    let schema = json!({"type": "object", "properties": {
+        "d": date, "e": date, "o": inner, "k": {"type": "array", "items": inner}}});
+    for seed in 1..2000u64 {
+        let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let rows = [0; 3].map(|_| {
+            let mut date = || match random.below(4) {
+                0 => Value::Null,
+                n => json!(["2024-01-15", "2024/01/15", "2023-05-01"][n - 1]),
+            };
+            json!({"d": date(), "e": date(), "o": {"d": date()}, "k": [{"d": date()}, {"d": date()}]})
+        });
+        let own = (random.below(3) == 0).then_some(&schema);
+        let children = json!({"c0": random.dated(None, false), "c1": random.dated(own, false)});
+        Case::calls_agree(random.dated(Some(&schema), true), &children, &rows).await
+    }
+}
+
+#[tokio::test]
+async fn called_decisions_keep_dates_and_nulls_like_v1() {
+    let input = |schema: Value| {
+        let schema = (!schema.is_null()).then(|| schema.to_string());
+        Case::node("i", "inputNode", json!({"schema": schema}))
+    };
+    let write = |id: &str, pass: bool, key: &str, value: &str| {
+        let fields = json!([{"id": "x", "key": key, "value": value}]);
+        Case::node(
+            id,
+            "expressionNode",
+            json!({"passThrough": pass, "expressions": fields}),
+        )
+    };
+    let call = |id: &str, key: &str, more: Value| {
+        let mut content = json!({"key": key, "passThrough": true});
+        content
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        Case::node(id, "decisionNode", content)
+    };
+    let chain = |nodes: Vec<Value>| {
+        let ids: Vec<_> = nodes.iter().map(|n| n["id"].as_str().unwrap()).collect();
+        let edges: Vec<_> = ids
+            .windows(2)
+            .map(|w| Case::edge(w[0], w[1], None))
+            .collect();
+        json!({"nodes": nodes, "edges": edges})
+    };
+    let plain = || input(Value::Null);
+    let children = json!({
+        "mark": chain(vec![plain(), write("w", false, "z", "1")]),
+        "kind": chain(vec![plain(), write("w", false, "t", "[type(d), d == '2024-01-15']")]),
+        "out": chain(vec![plain(), write("w", false, "out.x", "w")]),
+        "more": chain(vec![plain(), write("w", true, "k", "1")]),
+    });
+    let dated = || {
+        input(json!({"type": "object", "properties": {
+            "d": {"anyOf": [{"type": "string", "format": "date"}, {"type": "null"}]}}}))
+    };
+    let year = write("y", false, "y", "d == null ? 0 : d.year()");
+    let step = write("s", true, "s", "1");
+    let same = write("s", true, "x", "d");
+    let kind = || call("c", "kind", json!({}));
+    let rows = [
+        json!({"d": null}),
+        json!({"d": "2024-01-15"}),
+        json!({"d": "2024/01/15"}),
+    ];
+    for nodes in [
+        vec![dated(), call("c", "mark", json!({})), year],
+        vec![dated(), kind()],
+        vec![dated(), step, kind()],
+        vec![dated(), same, kind()],
+    ] {
+        Case::calls_agree(chain(nodes), &children, &rows).await
+    }
+    let items = json!({"executionMode": "loop", "inputField": "items", "outputPath": "items"});
+    let loops = chain(vec![
+        plain(),
+        call("a", "out", items.clone()),
+        call("b", "more", items),
+    ]);
+    let rows = [
+        json!({"items": [{"t": null}]}),
+        json!({"items": [{"w": 1}, {}]}),
+    ];
+    Case::calls_agree(loops, &children, &rows).await
 }
 
 #[tokio::test]

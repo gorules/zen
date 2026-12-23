@@ -15,7 +15,7 @@ impl Program {
         let trace = session.frame.traces.pop();
         if let Some(mut error) = session.frame.errors.pop().flatten() {
             if let EvaluationError::NodeError { trace: slot, .. } = &mut *error {
-                *slot = trace.as_ref().map(|t| Variable::from(&t.document(false)));
+                *slot = trace.as_ref().map(Trace::parse);
             }
             return Err(error);
         }

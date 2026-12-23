@@ -400,7 +400,9 @@ pub(super) struct Node {
     pub retain: bool,
     pub merges: bool,
     pub changes: Option<Vec<Step>>,
-    pub stepped: bool,
+    /// The quoted path of the part of its input it works on, if it selects
+    /// nothing but plain fields.
+    pub scope: Option<Box<str>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

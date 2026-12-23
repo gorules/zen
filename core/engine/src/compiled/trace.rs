@@ -31,6 +31,9 @@ pub(super) enum Mark {
 
 impl Serialize for Trace {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        if self.deep() {
+            return self.parse::<Value>().serialize(s);
+        }
         let mut raw = s.serialize_struct(RAW, 1)?;
         raw.serialize_field(RAW, self.as_str())?;
         raw.end()
@@ -42,10 +45,30 @@ impl Trace {
     pub fn as_str(&self) -> &str {
         &self.text
     }
+    /// Whether parsers with the usual limit of 128 levels refuse the text.
+    fn deep(&self) -> bool {
+        let (mut depth, mut quoted, mut escaped) = (0, false, false);
+        self.text.bytes().any(|b| {
+            match b {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => quoted = !quoted,
+                b'{' | b'[' if !quoted => depth += 1,
+                b'}' | b']' if !quoted => depth -= 1,
+                _ => {}
+            }
+            depth >= 128
+        })
+    }
+    pub(super) fn parse<T: serde::de::DeserializeOwned>(&self) -> T {
+        let mut text = serde_json::Deserializer::from_str(&self.text);
+        text.disable_recursion_limit();
+        T::deserialize(&mut text).expect("trace document")
+    }
     /// Standalone by default. With documents, read sets may be reconstructed
     /// from the supplied policy sources.
     pub fn document(&self, documents: bool) -> Value {
-        let mut doc: Value = serde_json::from_str(&self.text).expect("trace document");
+        let mut doc: Value = self.parse();
         if let Some(Value::Array(list)) = doc.get_mut("executions").filter(|_| documents) {
             for execution in list.iter_mut().filter_map(Value::as_object_mut) {
                 execution.remove("reads");
@@ -91,12 +114,13 @@ impl Trace {
         self.text.push_str(Self::CALL);
         self.mark(Mark::Open);
         self.scope.push('/');
-        self.scope.push_str(id)
+        self.scope.push_str(&Json::escape(id))
     }
-    pub(super) fn close_call(&mut self, id: &str) {
+    pub(super) fn close_call(&mut self) {
         self.mark(Mark::Close);
         self.text.push('}');
-        self.scope.truncate(self.scope.len() - id.len() - 1)
+        self.scope
+            .truncate(self.scope.rfind('/').expect("open call"))
     }
     pub(super) fn step(&mut self, body: Json) {
         self.steps.push((self.scope.clone(), body.to_string()))
@@ -106,20 +130,12 @@ impl Trace {
         self.text.push_str(&child.text);
         self.marks
             .extend(child.marks.iter().map(|&(at, mark)| (base + at, mark)));
-        self.adopt(&child, "")
-    }
-    fn adopt(&mut self, child: &Trace, item: &str) {
         self.lists |= child.lists;
-        let steps = child.steps.iter();
-        let steps = steps.map(|(at, body)| (format!("{}{item}{at}", self.scope), body.clone()));
+        let steps = child.steps.into_iter();
+        let steps = steps.map(|(at, body)| (format!("{}{at}", self.scope), body));
         self.steps.extend(steps)
     }
 
-    fn settle(&self, out: &mut Json, times: Option<&mut Vec<u64>>) {
-        let end = self.text.len();
-        out.reserve(end);
-        Self::splice(&self.text, 0..end, &self.marks, out, times)
-    }
     fn splice(
         text: &str,
         range: std::ops::Range<usize>,
@@ -127,80 +143,44 @@ impl Trace {
         out: &mut Json,
         mut times: Option<&mut Vec<u64>>,
     ) {
+        out.reserve(range.len());
         let mut at = range.start;
-        let mut own = None::<Vec<u64>>;
-        let mut depth = 0;
-        for (i, &(position, mark)) in marks.iter().enumerate() {
+        for &(position, mark) in marks {
+            let Mark::Perf(perf) = mark else { continue };
             out.push_str(&text[at..position]);
             at = position;
-            let factored = times.is_some() || own.is_some();
-            match mark {
-                Mark::Perf(perf) => match times.as_deref_mut().or(own.as_mut()) {
-                    Some(times) => times.push(perf),
-                    None => out.key("perf").integer(perf),
-                },
-                Mark::Open => {
-                    let mut calls = marks[i + 1..].iter().map(|(_, mark)| mark);
-                    let next = calls.find(|mark| !matches!(mark, Mark::Perf(_)));
-                    depth += 1;
-                    if factored || matches!(next, Some(Mark::Open)) {
-                        out.push_str("\"path\":{");
-                        if !factored {
-                            own = Some(vec![])
-                        }
-                    }
-                }
-                Mark::Close => {
-                    depth -= 1;
-                    if factored {
-                        out.push('}')
-                    }
-                    if let Some(times) = own.take_if(|_| depth == 0) {
-                        out.key("timings").list([times], Self::times)
-                    }
-                }
-                _ => {}
+            match &mut times {
+                Some(times) => times.push(perf),
+                None => out.key("perf").integer(perf),
             }
         }
         out.push_str(&text[at..range.end])
     }
-    fn times(out: &mut Json, times: Vec<u64>) {
-        out.list(times, Json::integer)
-    }
 
-    pub(super) fn calls(&mut self, id: &str, items: &mut [Trace]) {
-        let mut subs = Vec::with_capacity(items.len());
-        for (i, item) in items.iter().enumerate() {
-            let own = 1 + id.len();
-            for (scope, body) in &item.steps {
-                let scope = format!("{}/{id}/{i}{}", self.scope, &scope[own..]);
-                self.steps.push((scope, body.clone()))
+    pub(super) fn calls(&mut self, items: &mut [Trace]) {
+        for (i, item) in items.iter_mut().enumerate() {
+            for (scope, body) in std::mem::take(&mut item.steps) {
+                let end = scope[1..].find('/').map_or(scope.len(), |at| at + 1);
+                let (call, rest) = scope.split_at(end);
+                let scope = format!("{}{call}/{i}{rest}", self.scope);
+                self.steps.push((scope, body))
             }
-            self.lists |= item.lists;
-            if item.called() {
-                subs.push(item)
-            }
+            self.lists |= item.lists
         }
+        let subs: Vec<_> = items.iter().filter(|item| item.called()).collect();
         let path = |sub: &Trace, times: Option<&mut Vec<u64>>| {
             let mut path = Json::default();
             let range = Self::CALL.len() - 1..sub.text.len();
-            path.reserve(range.len());
-            let marks = &sub.marks[1..sub.marks.len() - 1];
-            Self::splice(&sub.text, range, marks, &mut path, times);
+            Self::splice(&sub.text, range, &sub.marks, &mut path, times);
             path
         };
+        let raw = |out: &mut Json, path: &Json| out.push_str(path);
         let out = &mut self.text;
         out.key("type").string("decision");
         out.key("loop");
         if subs.len() < 2 {
-            out.list(subs, |out, sub| out.push_str(&path(sub, None)));
-            return;
+            return out.list(subs, |out, sub| raw(out, &path(sub, None)));
         }
-        let nested = |sub: &&Trace| {
-            let mut inner = sub.marks[1..].iter();
-            inner.any(|(_, mark)| matches!(mark, Mark::Open))
-        };
-        let nested = subs.iter().any(nested);
         let mut paths: Vec<Json> = vec![];
         let mut indices = vec![];
         let mut timings = vec![];
@@ -214,22 +194,11 @@ impl Trace {
             }
             timings.push(times)
         }
-        let raw = |out: &mut Json, path: &Json| out.push_str(path);
         out.push('{');
-        out.key("timings").list(timings, Self::times);
-        if let [path] = paths.as_slice() {
-            match nested {
-                true => out.key("path").push_str(path),
-                false => out.key("paths").list([path], raw),
-            }
-            out.key("iterations").integer(indices.len() as u64)
-        } else if nested && paths.len() == indices.len() {
-            out.key("iterationPaths").list(&paths, raw)
-        } else {
-            out.key("paths").list(&paths, raw);
-            let index = |out: &mut Json, i| out.integer(i as u64);
-            out.key("iterationPaths").list(indices, index)
-        }
+        let times = |out: &mut Json, times| out.list(times, Json::integer);
+        out.key("timings").list(timings, times);
+        out.key("paths").list(&paths, raw);
+        out.key("iterationPaths").integers(indices);
         out.push('}')
     }
 
@@ -282,7 +251,7 @@ impl Trace {
         } else {
             spare.string("graph");
             spare.push(',');
-            self.settle(spare, None);
+            Self::splice(&self.text, 0..self.text.len(), &self.marks, spare, None);
             if self.lists {
                 requires.push("result-rows")
             }
@@ -317,9 +286,11 @@ pub(super) struct Model {
 pub(super) struct Labels {
     pub id: Box<str>,
     pub head: Box<str>,
+    /// What every trace of an expression or a table says about its node.
+    pub kind: Box<str>,
     pub keys: Vec<Box<str>>,
-    pub distinct: usize,
-    pub inputs: Option<Box<str>>,
+    /// Results which overlap or could read as markers are listed in order.
+    pub listed: bool,
     rules: Vec<OnceLock<Rule>>,
 }
 #[derive(Debug)]
@@ -353,31 +324,37 @@ impl Model {
             if self.name != self.id {
                 head.key("name").string(&self.name)
             }
-            let mut inputs = Json::default();
+            let mut kind = Json::default();
+            kind.push(',');
             let mut keys = vec![];
-            let mut distinct = usize::MAX;
+            let mut listed = false;
             let mut rules = 0;
             match &self.kind {
                 Kind::DecisionTableNode { content } => {
                     rules = content.rules.len();
-                    let mut plain = std::collections::BTreeMap::new();
+                    kind.push_str("\"type\":\"table\"");
+                    let mut inputs = std::collections::BTreeMap::new();
                     for input in content.inputs.iter() {
                         if let Some(field) = input.field.as_deref().filter(|f| !Self::computed(f)) {
-                            plain.insert(input.id.as_ref(), field);
+                            inputs.insert(input.id.as_ref(), field);
                         }
                     }
-                    for (id, field) in plain {
-                        inputs.key(id).string(field)
+                    if !inputs.is_empty() {
+                        kind.key("inputs")
+                            .record(inputs.iter().map(|(k, v)| (*k, *v)), Json::string)
                     }
                 }
                 Kind::ExpressionNode { content } => {
+                    let attrs = &content.transform_attributes;
+                    kind.push_str("\"type\":\"expression\"");
+                    if let Some(path) = &attrs.output_path {
+                        kind.key("resultsAt").string(&Json::path(path))
+                    }
                     let paths: Vec<&str> = content.used().map(|e| e.key.as_ref()).collect();
-                    let listed = |&i: &usize| {
+                    listed = (paths.iter().enumerate()).any(|(i, path)| {
                         let mut earlier = paths[..i].iter();
-                        paths[i].starts_with('$')
-                            || earlier.any(|path| Target::overlap(path, paths[i]))
-                    };
-                    distinct = (0..paths.len()).find(listed).unwrap_or(distinct);
+                        path.starts_with('$') || earlier.any(|other| Target::overlap(other, path))
+                    });
                     keys.extend(paths.into_iter().map(Json::quoted))
                 }
                 Kind::SwitchNode { content } => {
@@ -388,9 +365,9 @@ impl Model {
             Labels {
                 id,
                 head: head.as_str().into(),
+                kind: kind.as_str().into(),
                 keys,
-                distinct,
-                inputs: (!inputs.is_empty()).then(|| format!("{{{}}}", *inputs).into()),
+                listed,
                 rules: (0..rules).map(|_| OnceLock::new()).collect(),
             }
         })
@@ -423,15 +400,8 @@ impl Model {
             text.push('{');
             text.key("id")
                 .string(source.get("_id").map_or("", |id| id.as_ref()));
-            text.key("cells").push('{');
-            let marked = cells.keys().any(|k| k.starts_with('$'));
-            if marked {
-                text.key("$literal").push('{')
-            }
-            for (key, value) in cells {
-                text.key(&key).string(value)
-            }
-            text.push_str(if marked { "}}" } else { "}" });
+            let cells = cells.iter().map(|(key, value)| (key.as_str(), *value));
+            text.key("cells").record(cells, Json::string);
             text.key("index").integer(i as u64);
             if let Some(description) = source.get("_description") {
                 text.key("description").string(description)
@@ -458,15 +428,8 @@ impl Model {
             }
         }
         if !found.is_empty() {
-            let marked = found.keys().any(|k| k.starts_with('$'));
-            out.key("references").push('{');
-            if marked {
-                out.key("$literal").push('{')
-            }
-            for (key, v) in &found {
-                out.key(key).value(v)
-            }
-            out.push_str(if marked { "}}" } else { "}" })
+            out.key("references")
+                .record(found.iter().map(|(k, v)| (*k, v)), Json::encoded)
         }
         out.push('}')
     }

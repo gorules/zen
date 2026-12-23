@@ -2,6 +2,7 @@ use super::*;
 use crate::functions::ClosureFunction as Loop;
 use crate::lane::builtins::{Input, Lane};
 use crate::lane::kernels::Numbers;
+use crate::lane::{Lent, Reader};
 use crate::lexer::{ComparisonOperator as C, Operator};
 use crate::vm::VmDate;
 use rust_decimal::prelude::ToPrimitive;
@@ -89,16 +90,15 @@ impl<'a> Vector<'a> {
         scope: Slot,
     ) -> Option<(&'s [usize], Bound<'s, 'a>)> {
         let (offsets, items) = match self.location {
-            Location::Input(s) => {
-                if let Some((offsets, items)) = b.list(s) {
-                    return Some((offsets, b.view(*items, scope)));
-                }
-                b.grouped(s)?
-            }
-            Location::Buffer => self.output.grouped()?,
+            Location::Input(s) => b.lists(s)?,
+            Location::Buffer => Reader::from(&self.output).lists()?,
             _ => return None,
         };
-        Some((offsets, b.items(items, scope)))
+        let items = match items {
+            Lent::Input(items) => b.view(*items, scope),
+            Lent::Computed(items) => b.items(items, scope),
+        };
+        Some((offsets, items))
     }
     pub(super) fn numbers<'s>(&'s self, b: &'s Bound<'_, 'a>) -> Option<Numbers<'s>> {
         match self.location {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::nodes::input::dates::DeclaredDates;
 use ahash::HashMap;
 use std::collections::BTreeSet;
 
@@ -369,7 +370,7 @@ impl<'a> Frame<'a> {
                     });
                     let start = cx.options.trace.then(Instant::now);
                     if start.is_some() {
-                        self.begin(node, &mut trail, live)
+                        self.begin(index, &routes, &mut trail, live)
                     }
                     self.argument(node, live, cx);
                     let remaining;
@@ -419,7 +420,7 @@ impl<'a> Frame<'a> {
                     }
                     if let Some(start) = start {
                         let perf = start.elapsed().as_nanos() as u64;
-                        self.record(index, &routes, &mut trail, live, &choices, &items, perf)
+                        self.record(node, live, &choices, &items, perf)
                     }
                     if let Some(journal) = cx.journal.as_deref_mut() {
                         let failed = live.iter().filter(|_| self.failed > before);
@@ -533,18 +534,12 @@ impl<'a> Frame<'a> {
         if !fallback.is_empty() {
             cx.observe(|d| d.records += fallback.len());
             self.write(node.input, &fallback, |data, r| {
-                let mut incoming = node
-                    .edges
-                    .iter()
+                let edges = node.edges.iter();
+                let mut incoming = edges
                     .filter(|e| routes[e.from.0].passes(e, r))
-                    .map(|e| data.at(g.nodes[e.from.0].output, r).materialize());
-                let head = incoming
-                    .next()
-                    .filter(|v| v.is_object() || v.is_array())
-                    .unwrap_or_else(Variable::empty_object);
-                incoming
-                    .fold(head, |mut left, right| left.merge_clone(&right))
-                    .into()
+                    .map(|e| data.at(g.nodes[e.from.0].output, r));
+                let head = incoming.next().filter(|v| v.kind().has(Kinds::NESTED));
+                incoming.fold(head.unwrap_or(Cell::EmptyRecord), Cell::overlay)
             })
         }
         if !normal.is_empty() {
@@ -630,24 +625,17 @@ impl<'a> Frame<'a> {
                 self.write(g.result, &missing, |_, _| Cell::EmptyRecord)
             }
         }
-        if !g
-            .terminals
-            .iter()
-            .any(|id| g.nodes[id.0].output == g.result)
-        {
+        let direct = |id: &NodeId| g.nodes[id.0].output == g.result;
+        if !g.terminals.iter().any(direct) {
             self.write(g.result, rows, |data, r| {
-                let mut result = Variable::empty_object();
                 let walk = g.walk.as_ref();
                 let find = |w: &Walk| w.reached(&g.nodes, routes, r);
                 let reached = walk.map(|w| outcomes.reached(r, || find(w)));
-                for id in &g.terminals {
-                    if routes[id.0].active(r)
-                        && reached.as_ref().is_none_or(|order| order.seen[id.0])
-                    {
-                        result = result.merge_clone(&data.at(g.nodes[id.0].output, r).materialize())
-                    }
-                }
-                result.into()
+                let seen = |i: usize| reached.as_ref().is_none_or(|order| order.seen[i]);
+                let ends = g.terminals.iter().map(|id| id.0);
+                let ends = ends.filter(|&i| routes[i].active(r) && seen(i));
+                let results = ends.map(|i| data.at(g.nodes[i].output, r));
+                results.fold(Cell::EmptyRecord, Cell::overlay)
             })
         }
     }
@@ -691,28 +679,19 @@ impl<'a> Frame<'a> {
     ) -> Vec<Pick> {
         let site = Site::Node(node);
         match &node.op {
-            Op::Input(None) if depth > 0 && !self.data.record_scope(node.value) => {
-                let mut changes = Vec::new();
-                let mut out = self.data.buffer();
-                let values = out.values();
-                for &r in rows {
-                    let Cell::Owned(v) = self.data.at(node.value, r) else {
-                        continue;
-                    };
-                    if let Some(value) = crate::nodes::input::dates::DeclaredDates::prepare(
-                        &v,
-                        None,
-                        cx.evaluation.timezone,
-                    ) {
-                        changes.push(r);
-                        values.push(value.into())
-                    }
-                }
-                if changes.is_empty() {
-                    self.data.recycle(out)
+            // Dates reach a called decision as text and stay dates outside.
+            Op::Input(None) if node.value != node.input => {
+                if !cx.mutable && self.data.forwards(node.value, node.input, rows) {
+                    self.data.forward(node.value, node.input)
                 } else {
-                    self.scatter(node.value, &changes, out)
+                    self.write(node.value, rows, |data, r| data.at(node.input, r))
                 }
+                let dated = self.data.dynamic(node.input, rows);
+                let zone = cx.evaluation.timezone;
+                self.write(node.value, &dated, |data, r| {
+                    let v = data.at(node.input, r).materialize();
+                    DeclaredDates::prepare(&v, None, zone).unwrap_or(v).into()
+                })
             }
             Op::Input(None) | Op::Output(None) => {}
             Op::Assign(list) => {
@@ -732,7 +711,7 @@ impl<'a> Frame<'a> {
                 }
                 Box::pin(self.graph(g, rows, depth + 1, cx)).await;
                 for &r in rows.iter().filter(|_| cx.options.trace) {
-                    self.traces[r].close_call(&node.model.id)
+                    self.traces[r].close_call()
                 }
                 let settled = |s| {
                     self.data.list(s).is_some()
@@ -813,55 +792,36 @@ impl<'a> Frame<'a> {
         depth: u8,
         cx: &mut Context<'_>,
     ) -> Vec<Items> {
-        let mut offsets = Vec::with_capacity(rows.len() + 1);
-        offsets.push(0);
-        let mut parents = Vec::new();
         let mut frame = self.take_child();
-        let mut items = None;
         let full = rows.len() == self.data.len();
-        let dense = |o: &[usize]| full && o.len() == rows.len() + 1;
-        let input = self.data.input(node.arg).and_then(Column::items);
-        let direct = input.filter(|v| dense(v.0));
         // The body may read the list again as a result of the node before.
         let lent = |v: &(_, _, Slot)| full && v.2 == item && !node.needs_history;
         let previous = self.data.list(node.arg).filter(lent);
-        let grouped = self.data.grouped(node.arg).filter(|v| dense(v.0));
         let chained = previous.is_some();
-        let shared = grouped.map(|(_, items)| items.clone());
-        if let Some(o) = previous
-            .map(|(o, _, _)| o)
-            .or_else(|| direct.map(|(o, _)| o))
-            .or_else(|| grouped.map(|(o, _)| o))
-        {
-            offsets.extend_from_slice(&o[1..]);
-        } else {
-            let values = items.insert(frame.data.buffer()).values();
-            for &r in rows {
-                let list = self.data.at(node.arg, r);
-                if let Some(len) = list.list_len() {
-                    values.extend((0..len).map(|i| list.element(i)))
-                } else {
+        let (offsets, items) = match previous {
+            Some((offsets, ..)) => (offsets.to_vec(), None),
+            None => {
+                let (rows, data) = (rows.iter().copied(), &mut frame.data);
+                let (offsets, items, absent) = self.data.spread(node.arg, rows, data);
+                for (r, _) in absent {
                     self.fail(r, node.error("Expected an array"))
                 }
-                offsets.push(values.len());
+                (offsets, Some(items))
             }
-        }
+        };
+        let mut parents = vec![];
         if node.needs_history || cx.options.seed.is_some() || cx.journal.is_some() {
-            for (&r, &end) in rows.iter().zip(&offsets[1..]) {
-                parents.resize(end, r)
-            }
+            parents = Column::parents(&offsets, rows.iter().copied())
         }
         let len = offsets[rows.len()];
         frame.start_child(len, cx);
         frame.descend(self, parents.iter().copied(), cx);
-        if chained {
-            self.data.exchange_list(node.arg, &mut frame.data);
-        } else if let Some(child) = shared {
-            frame.data.bind_shared(item, child)
-        } else if let Some((_, c)) = direct {
-            frame.data.bind(item, *c)
-        } else if let Some(items) = items {
-            frame.publish(item, items)
+        match items {
+            Some(items) => frame.data.adopt(item, items),
+            None => self.data.exchange_list(node.arg, &mut frame.data),
+        }
+        if node.merges {
+            frame.data.retain_patched(item)
         }
         let mut picks: Vec<Pick> = Vec::new();
         let mut domain = std::mem::take(&mut frame.indices);
@@ -931,12 +891,11 @@ impl<'a> Frame<'a> {
             cx.observe(|d| d.records += len);
             lists.extend(offsets.windows(2).map(|range| {
                 let values = (range[0]..range[1]).map(|i| {
-                    let v = frame.data.at(node.value, i).materialize();
-                    if attrs.pass_through {
-                        frame.data.at(item, i).materialize().merge_clone(&v)
-                    } else {
-                        v
-                    }
+                    let v = frame.data.at(node.value, i);
+                    Variable::from(match attrs.pass_through {
+                        true => frame.data.at(item, i).overlay(v),
+                        false => v,
+                    })
                 });
                 Variable::from_array(values.collect())
             }))
@@ -978,7 +937,7 @@ impl Node {
             v = wrapper;
         }
         if self.attrs.pass_through {
-            data.at(self.input, r).materialize().merge_clone(&v)
+            data.at(self.input, r).overlay(v.into()).into()
         } else {
             v
         }

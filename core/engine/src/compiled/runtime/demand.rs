@@ -375,53 +375,33 @@ impl<'a> Frame<'a> {
         let list = &p.lists[index];
         let n = self.data.len();
         let mut frame = self.take_child();
-        let mut items = frame.data.buffer();
-        let mut offsets = vec![0];
-        let mut absent = vec![];
+        let data = &mut frame.data;
+        let (offsets, mut items, mut absent) = self.data.spread(list.source, 0..n, data);
         let mut singles = vec![];
-        let direct = (self.data.input(list.source).and_then(Column::items))
-            .filter(|(o, c)| matches!(c, Column::Struct(_)) && o.len() == n + 1);
-        let values = items.values();
-        if let Some((o, _)) = direct {
-            offsets = o.to_vec()
-        } else {
-            for r in 0..n {
-                let v = self.data.at(list.source, r);
-                if let Some(len) = v.list_len() {
-                    values.extend((0..len).map(|i| v.element(i)))
-                } else {
-                    if v.is_record() {
-                        singles.push((absent.len(), v.clone()))
-                    }
-                    absent.push((r, v))
-                }
-                offsets.push(values.len())
+        for (k, (_, v)) in absent.iter().enumerate() {
+            if v.is_record() {
+                items.push(v.clone());
+                singles.push(k)
             }
-            values.extend(singles.iter().map(|v| v.1.clone()))
         }
         let len = offsets[n] + singles.len();
         if len == 0 {
             self.children.push(frame);
             return None;
         }
-        let bare = (values.iter().enumerate())
-            .filter_map(|(i, v)| (!v.is_record()).then_some(i))
-            .collect();
         frame.start_child(len, cx);
-        match direct {
-            Some((_, column)) => frame.data.bind(list.item, *column),
-            None => frame.data.set(list.item, items),
-        }
+        frame.data.adopt(list.item, items);
+        let records = frame.data.record_scope(list.item);
+        let bare = |i: &usize| !records && !frame.data.observe(list.item, *i).is_record();
+        let bare = (0..len).filter(bare).collect();
         frame.data.share(list.item);
+        let mut parents = Column::parents(&offsets, 0..n);
         let mut spans: Vec<_> = offsets.windows(2).map(|w| (w[0]..w[1], false)).collect();
-        for (i, &(k, _)) in (offsets[n]..).zip(&singles) {
+        for (i, k) in (offsets[n]..).zip(singles) {
             let (r, v) = &mut absent[k];
             *v = frame.data.at(list.item, i);
-            spans[*r] = (i..i + 1, true)
-        }
-        let mut parents = vec![0; len];
-        for (r, (span, _)) in spans.iter().enumerate() {
-            parents[span.clone()].fill(r)
+            spans[*r] = (i..i + 1, true);
+            parents.push(*r)
         }
         frame.descend(self, parents.iter().copied(), cx);
         let id = (self.data).publish_list(list.source, offsets, &mut frame.data, list.item);

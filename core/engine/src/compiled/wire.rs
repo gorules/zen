@@ -121,55 +121,48 @@ impl Json {
         }
         self.0.push(']')
     }
-    pub fn value(&mut self, v: &Cell) {
-        self.cell(v, false)
-    }
     pub fn encoded(&mut self, v: &Cell) {
-        self.cell(v, true)
-    }
-    fn cell(&mut self, v: &Cell, encode: bool) {
         match v {
             Cell::Missing | Cell::Null => self.0.push_str("null"),
             Cell::Bool(b) => self.0.push_str(if *b { "true" } else { "false" }),
             Cell::Number(n) => self.number(*n),
             Cell::Text(text) => self.string(text),
             Cell::String(text) => self.string(text),
-            Cell::Owned(v) => self.variable(v, encode),
+            Cell::Owned(v) => self.variable(v),
             v => match v.list_len() {
-                Some(len) => self.list(0..len, |json, i| json.cell(&v.element(i), encode)),
+                Some(len) => self.list(0..len, |json, i| json.encoded(&v.element(i))),
                 None => {
                     let fields = v.entries();
                     let fields = fields.iter().map(|(k, v)| (k.as_str(), v));
-                    self.record(fields, encode, |json, v| json.cell(v, encode))
+                    self.record(fields, Self::encoded)
                 }
             },
         }
     }
-    fn variable(&mut self, v: &Variable, encode: bool) {
-        let write = |json: &mut Self, v: &Variable| json.variable(v, encode);
+    fn variable(&mut self, v: &Variable) {
         match v {
             Variable::Null => self.0.push_str("null"),
             Variable::Bool(b) => self.0.push_str(if *b { "true" } else { "false" }),
             Variable::Number(n) => self.number(*n),
             Variable::String(text) => self.string(text),
             Variable::Dynamic(d) => self.string(&d.to_string()),
-            Variable::Array(items) => self.list(items.borrow().iter(), write),
+            Variable::Array(items) => self.list(items.borrow().iter(), Self::variable),
             Variable::Object(fields) => {
                 let fields = fields.borrow();
                 let mut sorted: SmallVec<[(&str, &Variable); 16]> =
                     fields.iter().map(|(k, v)| (k.as_str(), v)).collect();
                 sorted.sort_unstable_by_key(|(k, _)| *k);
-                self.record(sorted.into_iter(), encode, write)
+                self.record(sorted.into_iter(), Self::variable)
             }
         }
     }
-    fn record<'k, V>(
+    /// An object with any names, which must not read as markers.
+    pub fn record<'k, V>(
         &mut self,
         fields: impl Iterator<Item = (&'k str, V)> + Clone,
-        encode: bool,
         mut write: impl FnMut(&mut Self, V),
     ) {
-        let literal = encode && fields.clone().any(|(k, _)| k.starts_with('$'));
+        let literal = fields.clone().any(|(k, _)| k.starts_with('$'));
         if literal {
             self.0.push_str("{\"$literal\":")
         }

@@ -131,8 +131,7 @@ impl<'s> Series<'s> {
         let mut offsets = vec![0];
         let mut cells = vec![];
         for row in 0..self.column().len() {
-            let list = self.at(row);
-            cells.extend((0..list.list_len().unwrap_or(0)).map(|i| list.element(i)));
+            self.at(row).spread(&mut cells);
             offsets.push(cells.len())
         }
         (offsets.into(), self.part(None, cells))
@@ -178,8 +177,7 @@ impl<'a> Column<'a> {
                 let (offsets, items, item, _) = data.list_rows(slot)?;
                 Some((offsets, items.view(item).column()))
             }
-            Self::Groups(..) => self.groups().map(|(o, items)| (o, items.column())),
-            _ => self.items().map(|(o, items)| (o, *items)),
+            _ => self.lists().map(|(o, items)| (o, items.column())),
         }
     }
 }

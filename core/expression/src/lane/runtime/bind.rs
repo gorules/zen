@@ -1,7 +1,7 @@
 use super::*;
 use crate::lane::builtins::Rows;
 use crate::lane::compiler::Lookup;
-use crate::lane::{Kinds, Mapping, Reader, Selection, Step, Storage};
+use crate::lane::{Kinds, Lent, Mapping, Reader, Selection, Step, Storage};
 use std::cell::OnceCell;
 
 #[derive(Clone, Copy)]
@@ -38,13 +38,7 @@ struct Outer<'p, 'a> {
 }
 impl Outer<'_, '_> {
     fn parent(&self, item: usize) -> usize {
-        self.parents.get_or_init(|| {
-            let mut parents = Vec::new();
-            for (row, &end) in self.offsets[1..].iter().enumerate() {
-                parents.resize(end, row)
-            }
-            parents
-        })[item]
+        (self.parents).get_or_init(|| Column::parents(self.offsets, 0..))[item]
     }
 }
 
@@ -220,8 +214,9 @@ impl<'p, 'a> Bound<'p, 'a> {
             _ => self.direct(s, row),
         }
     }
-    pub(super) fn grouped(&self, s: Slot) -> Option<(&'p [usize], &'p std::rc::Rc<Output<'a>>)> {
-        self.reader(s).grouped().filter(|_| self.aligned())
+    pub(super) fn lists(&self, s: Slot) -> Option<(&'p [usize], Lent<'p, 'a>)> {
+        let lists = self.reader(s).lists().filter(|_| self.aligned());
+        lists.filter(|(offsets, _)| offsets.len() == self.len() + 1)
     }
     pub(super) fn stored_rows(
         &self,
@@ -251,11 +246,6 @@ impl<'p, 'a> Bound<'p, 'a> {
     pub(super) fn dense_offsets(&self, s: Slot) -> Option<&'p [usize]> {
         let (offsets, _, _, _, _, exceptions) = self.stored_rows(s)?;
         exceptions.is_empty().then_some(offsets)
-    }
-    pub(super) fn list(&self, s: Slot) -> Option<(&'a [usize], &'a Column<'a>)> {
-        let column = self.reader(s).input().filter(|_| self.aligned())?;
-        let (o, c) = column.items()?;
-        (o.len() == self.len() + 1).then_some((o, c))
     }
     pub(super) fn gather(&self, s: Slot, domain: Domain, out: &mut Output<'a>) -> bool {
         if let Some(outer) = self.outer(s) {

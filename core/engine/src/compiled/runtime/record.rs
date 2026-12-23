@@ -5,7 +5,6 @@ use crate::compiled::wire::{Delta, Json};
 use crate::model::{DecisionTableContent, TransformExecutionMode};
 use lane::{ExpressionStep, Reader, Scan};
 use smallvec::SmallVec;
-use std::cell::OnceCell;
 
 pub(super) enum Note {
     Stopped(usize),
@@ -61,25 +60,15 @@ impl Notes {
 pub(super) struct Trail<'g> {
     graph: &'g Graph,
     visited: Vec<SmallVec<[usize; 14]>>,
-    absent: Vec<usize>,
 }
 
-#[derive(Clone, Copy, Default)]
-pub(super) struct Items {
-    count: usize,
-    uneven: bool,
-}
+/// How many items of a row ran, up to the first failure.
+pub(super) type Items = usize;
 
 struct Change<'s> {
     key: &'s str,
     prior: Reader<'s, 's>,
     next: Reader<'s, 's>,
-}
-impl Change<'_> {
-    fn same(&self, row: usize) -> bool {
-        let (a, b) = (self.prior.observe(row), self.next.observe(row));
-        matches!(a, Cell::Missing) == matches!(b, Cell::Missing) && a.equals(&b)
-    }
 }
 
 /// The rows a node ran on, with the columns it read and wrote.
@@ -108,18 +97,6 @@ impl<'s> Batch<'s> {
     }
 }
 
-/// The outputs of a graph, looked at when a row needs them.
-struct Outputs<'s> {
-    graph: &'s Graph,
-    batch: Batch<'s>,
-    known: Vec<OnceCell<Column<'s>>>,
-}
-impl<'s> Outputs<'s> {
-    fn of(&self, id: usize) -> &Column<'s> {
-        self.known[id].get_or_init(|| self.batch.column(self.graph.nodes[id].output))
-    }
-}
-
 struct Results<'s> {
     list: &'s Assign,
     labels: &'s Labels,
@@ -145,20 +122,19 @@ impl<'s> Results<'s> {
         let all = if failed { 0 } else { self.list.len() };
         self.notes.stopped(row).unwrap_or(all)
     }
-    fn row(&self, node: &Node, row: usize, done: usize, out: &mut Json) -> bool {
-        if done > self.labels.distinct {
+    fn row(&self, node: &Node, row: usize, done: usize, out: &mut Json) {
+        if self.labels.listed {
             let Kind::ExpressionNode { content } = &node.model.kind else {
                 unreachable!()
             };
             let used = content.used();
-            out.list(used.take(done).enumerate(), |out, (k, e)| {
+            return out.list(used.take(done).enumerate(), |out, (k, e)| {
                 out.push('{');
                 out.key("id").string(&e.id);
                 out.key("key").string(&e.key);
                 out.key("value").encoded(&self.get(row, k));
                 out.push('}')
             });
-            return true;
         }
         out.push('{');
         for k in 0..done {
@@ -166,8 +142,7 @@ impl<'s> Results<'s> {
             out.push(':');
             out.encoded(&self.get(row, k))
         }
-        out.push('}');
-        false
+        out.push('}')
     }
 }
 
@@ -176,7 +151,6 @@ impl<'g> Trail<'g> {
         Self {
             graph,
             visited: vec![],
-            absent: vec![],
         }
     }
     fn nodes(&self, index: usize, row: usize) -> impl DoubleEndedIterator<Item = usize> + '_ {
@@ -213,32 +187,21 @@ impl Node {
             .filter(move |e| g.straight || routes[e.from.0].passes(e, row))
             .map(|e| e.from.0)
     }
-    fn nested<'v>(v: Cell<'v>, path: &str) -> Cell<'v> {
-        path.split('.').fold(v, |v, key| match v.is_record() {
-            true => v.field(key),
-            false => Cell::Missing,
-        })
-    }
-    fn scope(&self, data: &Storage, row: usize, items: usize, failed: bool, out: &mut Json) {
-        let Some(field) = &self.attrs.input_field else {
-            return;
+    /// What the node worked on. Only a loop has items.
+    fn scope(&self, data: &Storage, row: usize, out: &mut Json) {
+        let path = match (&self.select, &self.scope) {
+            (None, _) if !self.looped() => return,
+            (None, _) => "\"\"",
+            (_, Some(path)) => path,
+            _ => "",
         };
-        let path = Json::path(field);
-        let whole = self.looped() && (!failed || items == 0);
-        let key = if whole { "items" } else { "scope" };
-        if matches!(
-            Self::nested(data.observe(self.input, row), field),
-            Cell::Missing
-        ) {
-            let found = data.observe(self.arg, row);
-            if !matches!(found, Cell::Missing) {
-                out.key(key).encoded(&found)
-            }
-        } else if self.looped() && (!whole || self.table().is_some() && items == 1) {
-            out.key("scope").string(&format!("{path}/{}", items - 1))
-        } else {
-            out.key(key).string(&path)
+        let out = out.key(if self.looped() { "items" } else { "scope" });
+        if path.is_empty() {
+            return out.encoded(&data.observe(self.arg, row));
         }
+        out.push_str("{\"$at\":");
+        out.push_str(path);
+        out.push('}')
     }
     fn rules(&self, data: &Storage, row: usize, pick: &Pick, out: &mut Json, one: bool) {
         let (table, s) = self.table().expect("table");
@@ -275,13 +238,10 @@ impl Node {
         let mut body = Json::default();
         body.key("node").push_str(&self.model.labels().id);
         if !own.is_empty() {
-            body.key("keys").push('{');
-            for (i, (key, steps)) in own.iter().enumerate() {
-                if !own[i + 1..].iter().any(|(k, _)| k == key) {
-                    encode(body.key(key), steps)
-                }
-            }
-            body.push('}')
+            let last = |i: &usize| !own[i + 1..].iter().any(|(k, _)| *k == own[*i].0);
+            let last = (0..own.len()).filter(last);
+            let fields = last.map(|i| (own[i].0.as_ref(), own[i].1));
+            body.key("keys").record(fields, encode)
         }
         let mut keys: Vec<&Name> = vec![];
         for (key, _) in items.iter().flatten() {
@@ -289,111 +249,96 @@ impl Node {
                 keys.push(key)
             }
         }
-        let mut columns = Json::default();
-        let mut singles = Json::default();
-        for key in keys {
+        let values = |key: &Name| -> Vec<&[ExpressionStep]> {
             let of = |item: &Vec<(&Name, &'s [ExpressionStep])>| {
                 let found = item.iter().find(|(k, _)| *k == key);
                 found.map_or(&[][..], |(_, steps)| *steps)
             };
-            let values: Vec<&[ExpressionStep]> = items.iter().map(of).collect();
+            items.iter().map(of).collect()
+        };
+        let fields = keys.into_iter().map(|key| (key.as_ref(), values(key)));
+        let aligned = |(_, values): &(&str, Vec<&[ExpressionStep]>)| {
             let first = values[0];
-            let aligned = |row: &&[ExpressionStep]| {
-                let single = |(s, t): (&ExpressionStep, &ExpressionStep)| {
-                    s.expression == t.expression && s.values.len() == 1 && !s.repeated
-                };
+            let single = |(s, t): (&ExpressionStep, &ExpressionStep)| {
+                s.expression == t.expression && s.values.len() == 1 && !s.repeated
+            };
+            let same = |row: &&[ExpressionStep]| {
                 row.len() == first.len() && row.iter().zip(first).all(single)
             };
-            if values.len() > 1 && !first.is_empty() && values.iter().all(aligned) {
-                columns.key(key).list(0..first.len(), |out, j| {
-                    out.push('{');
-                    out.key("expr").string(&first[j].expression);
-                    let values = values.iter().map(|row| &row[j].values[0]);
-                    out.key("values").list(values, |out, v| out.value(&cell(v)));
-                    out.push('}')
+            values.len() > 1 && !first.is_empty() && values.iter().all(same)
+        };
+        let (columns, singles): (Vec<_>, Vec<_>) = fields.partition(aligned);
+        if !columns.is_empty() {
+            body.key("columns")
+                .record(columns.iter().map(|(k, v)| (*k, v)), |out, values| {
+                    out.list(0..values[0].len(), |out, j| {
+                        out.push('{');
+                        out.key("expr").string(&values[0][j].expression);
+                        let values = values.iter().map(|row| &row[j].values[0]);
+                        out.key("values")
+                            .list(values, |out, v| out.encoded(&cell(v)));
+                        out.push('}')
+                    })
                 })
-            } else {
-                singles.key(key).list(values, encode)
-            }
         }
-        for (name, fields) in [("columns", columns), ("perItem", singles)] {
-            if !fields.is_empty() {
-                body.key(name).push('{');
-                body.push_str(&fields);
-                body.push('}')
-            }
+        if !singles.is_empty() {
+            let singles = singles.iter().map(|(k, v)| (*k, v));
+            body.key("perItem").record(singles, |out, values| {
+                out.list(values, |out, v| encode(out, v))
+            })
         }
         Some(body)
     }
 }
 
 impl<'a> Frame<'a> {
-    pub(super) fn begin(&mut self, node: &Node, trail: &mut Trail, live: &[usize]) {
-        trail.absent.clear();
-        if let Some(path) = &node.attrs.input_field {
-            let input = self.data.reader(node.input);
-            let absent = |r: usize| matches!(Node::nested(input.observe(r), path), Cell::Missing);
-            trail.absent.extend(live.iter().filter(|&&r| absent(r)))
-        }
-        let labels = node.model.labels();
-        for &r in live {
-            let trace = &mut self.traces[r];
-            trace.text.item().push_str(&labels.head);
-            trace.mark(Mark::Perf(0))
-        }
-    }
-
-    fn received(
-        outputs: &Outputs,
-        input: &Column,
-        routes: &[Route],
-        trail: &mut Trail,
-        index: usize,
-        row: usize,
-        out: &mut Json,
-    ) {
-        let g = trail.graph;
-        let node = &g.nodes[index];
-        let Some(last) = trail.nodes(index, row).next_back() else {
-            return;
-        };
-        let from: SmallVec<[usize; 4]> = node.arrivals(g, routes, row).collect();
-        let received = input.at(row);
-        let field = node.attrs.input_field.as_ref();
-        let added = trail.absent.binary_search(&row).is_ok()
-            && !field
-                .is_some_and(|path| matches!(Node::nested(received.clone(), path), Cell::Missing));
-        let merges = |&i: &usize| {
-            let output = outputs.of(i).at(row);
-            output.is_record() || from.len() == 1 && output.list_len().is_some()
-        };
-        let named = !added && !from.is_empty() && from.iter().all(merges);
-        if named && from[..] == [last] {
-            return;
-        }
-        out.key("input");
-        if named {
-            out.push('{');
-            let id = |out: &mut Json, i: usize| out.push_str(&g.nodes[i].model.labels().id);
-            out.key("$merge").list(from, id);
-            return out.push('}');
-        }
-        out.encoded(&received)
-    }
-
-    pub(super) fn record(
+    /// Names the nodes whose outputs reach a node, but for a record which
+    /// is merged over itself: that changes nothing, not even its nulls.
+    pub(super) fn begin(
         &mut self,
         index: usize,
         routes: &[Route],
         trail: &mut Trail,
         live: &[usize],
+    ) {
+        let g = trail.graph;
+        let node = &g.nodes[index];
+        if !g.straight && trail.visited.is_empty() {
+            trail.visited.resize_with(self.data.len(), Default::default)
+        }
+        for &r in live {
+            let trace = &mut self.traces[r];
+            trace.text.item().push_str(&node.model.labels().head);
+            trace.mark(Mark::Perf(0));
+            let last = trail.nodes(index, r).next_back();
+            let mut from: SmallVec<[usize; 4]> = node.arrivals(g, routes, r).collect();
+            let sent = |i: usize| self.data.observe(g.nodes[i].output, r);
+            while from.len() > 1 && sent(from[0]).same_source(&sent(from[1])) {
+                from.remove(0);
+            }
+            let out = &mut trace.text;
+            if from.is_empty() && last.is_some() {
+                out.key("input").encoded(&self.data.observe(node.input, r))
+            } else if from[..] != *last.as_slice() {
+                let id = |out: &mut Json, i: usize| out.push_str(&g.nodes[i].model.labels().id);
+                out.key("input").push('{');
+                out.key("$merge").list(from, id);
+                out.push('}')
+            }
+            if let Some(row) = trail.visited.get_mut(r) {
+                row.push(index)
+            }
+        }
+    }
+
+    pub(super) fn record(
+        &mut self,
+        node: &Node,
+        live: &[usize],
         picks: &[Pick],
         items: &[Items],
         perf: u64,
     ) {
-        let g = trail.graph;
-        let node = &g.nodes[index];
-        let kind = &node.model.kind;
         let labels = node.model.labels();
         let notes = self.notes.take();
         let Self {
@@ -403,80 +348,76 @@ impl<'a> Frame<'a> {
             ..
         } = self;
         let data = &*data;
-        if !g.straight && trail.visited.is_empty() {
-            trail.visited.resize_with(data.len(), Default::default)
-        }
         let scan = Scan::new(live);
         let batch = Batch {
             data,
             rows: live,
             scan: &scan,
         };
-        let outputs = Outputs {
-            graph: g,
-            batch,
-            known: g.nodes.iter().map(|_| OnceCell::new()).collect(),
-        };
-        let input = batch.column(node.input);
-        let output = outputs.of(index);
+        let assigns = matches!(node.op, Op::Assign(_));
         let results = match &node.op {
             Op::Assign(list) if !node.looped() => Some(Results::new(node, list, &batch, &notes)),
             _ => None,
         };
-        let mut changes: Vec<Change> = vec![];
-        if let Some(keys) = node.changes.as_ref().filter(|_| node.attrs.pass_through) {
-            changes.extend(keys.iter().filter_map(|step| {
+        let ends = (node.output != node.input && !assigns && !matches!(node.op, Op::Input(None)))
+            .then(|| (batch.column(node.input), batch.column(node.output)));
+        let mut changes: Option<Vec<Change>> = None;
+        let keys = node.changes.as_ref().filter(|_| node.attrs.pass_through);
+        if let Some(keys) = keys.filter(|_| ends.is_some()) {
+            let change = |step| {
                 Some(Change {
                     key: Node::key(step)?,
                     prior: batch.field(node.input, step),
                     next: batch.field(node.output, step),
                 })
-            }));
-            changes.sort_by_key(|c| c.key);
-            changes.dedup_by_key(|c| c.key)
+            };
+            let mut list: Vec<_> = keys.iter().filter_map(change).collect();
+            list.sort_by_key(|c| c.key);
+            list.dedup_by_key(|c| c.key);
+            changes = Some(list)
         }
-        let patched = node.changes.is_some() && node.attrs.pass_through;
         let record = data.record_scope(node.input);
-        let plain = |row: usize| record || input.at(row).is_record();
         for &r in live {
             let trace = &mut traces[r];
             trace.time(perf);
             let failed = errors[r].is_some();
-            let count = items.get(r).copied().unwrap_or_default();
-            Self::received(&outputs, &input, routes, trail, index, r, &mut trace.text);
             let out = &mut trace.text;
             if let Some(e) = &errors[r] {
                 out.push_str(",\"failed\":true,\"error\":");
-                out.string(&e.to_string())
-            }
-            let published =
-                results.is_some() || matches!(node.op, Op::Assign(_)) && count.count > 0;
-            if !failed
-                && !published
-                && !matches!(kind, Kind::OutputNode { .. })
-                && node.output != node.input
-            {
+                out.string(&e.to_string());
+                if let Some(last) = items.get(r).and_then(|count| count.checked_sub(1)) {
+                    out.key("failedItem").integer(last as u64)
+                }
+            } else if let Some((input, output)) = &ends {
                 let start = out.len();
                 out.key("output");
-                let changed = if patched && plain(r) {
-                    let mut delta = Delta::new(out);
-                    for gone in [true, false] {
-                        for c in &changes {
-                            let v = c.next.observe(r);
-                            if matches!(v, Cell::Missing) == gone {
-                                delta.field(c.key, &c.prior.observe(r), &v)
+                let (from, to) = (input.at(r), output.at(r));
+                let changed = match &changes {
+                    Some(changes) if record || from.is_record() => {
+                        let mut delta = Delta::new(out);
+                        for gone in [true, false] {
+                            for c in changes {
+                                let v = c.next.observe(r);
+                                if matches!(v, Cell::Missing) == gone {
+                                    delta.field(c.key, &c.prior.observe(r), &v)
+                                }
                             }
                         }
+                        delta.finish()
                     }
-                    delta.finish()
-                } else {
-                    out.change(&input.at(r), &output.at(r))
+                    _ => out.change(&from, &to),
                 };
                 if !changed {
                     out.truncate(start)
                 }
+            } else if assigns && node.attrs.pass_through {
+                out.push_str(match node.looped() {
+                    true => ",\"output\":{\"$from\":\"input+items+results\"}",
+                    false => ",\"output\":{\"$from\":\"input+results\"}",
+                })
             }
-            match kind {
+            node.scope(data, r, out);
+            match &node.model.kind {
                 Kind::InputNode { .. } if !failed => out.push_str(",\"type\":\"input\""),
                 Kind::OutputNode { .. } if !failed => out.push_str(",\"type\":\"output\""),
                 Kind::SwitchNode { .. } => {
@@ -489,100 +430,42 @@ impl<'a> Frame<'a> {
                     let log = notes.details(r).and_then(|d| d.dot("log"));
                     if let Some(log) = log.map(Cell::from) {
                         if log.list_len().is_some_and(|n| n > 0) {
-                            out.key("log").value(&log)
+                            out.key("log").encoded(&log)
                         }
                     }
                 }
-                Kind::DecisionNode { .. } => node.scope(data, r, count.count, failed, out),
-                Kind::ExpressionNode { content } if node.looped() => {
-                    if count.count == 0 {
-                        if !failed {
-                            out.push_str(",\"loop\":[]")
-                        }
-                        continue;
-                    }
-                    if !node.attrs.pass_through || failed {
-                        continue;
-                    }
-                    node.scope(data, r, count.count, failed, out);
-                    let attrs = &content.transform_attributes;
-                    let replaced =
-                        attrs.input_field == attrs.output_path && input.at(r).entries().len() == 1;
-                    let marker = match replaced {
-                        true => "{\"$from\":\"items+results\"}",
-                        false => "{\"$from\":\"input+items+results\"}",
-                    };
-                    out.key("output").push_str(marker)
-                }
-                Kind::ExpressionNode { content } => {
-                    let results = results.as_ref().expect("results");
-                    out.push_str(",\"type\":\"expression\"");
-                    if let Some(path) = &node.attrs.output_path {
-                        out.key("resultsAt").string(&Json::path(path))
-                    }
-                    let done = results.done(r, failed);
+                Kind::ExpressionNode { .. } => {
+                    let Some(results) = &results else { continue };
+                    out.push_str(&labels.kind);
                     out.key("results");
-                    let lists = results.row(node, r, done, out);
-                    if failed {
-                        let mut used = content.used();
-                        if let Some(key) = used.nth(done).filter(|_| done > 0 || node.stepped) {
-                            out.key("failedKey").string(&key.key)
-                        }
-                    } else if node.attrs.pass_through {
-                        let same = match patched && plain(r) {
-                            true => changes.iter().all(|c| c.same(r)),
-                            false => input.at(r).equals(&output.at(r)),
-                        };
-                        let marker = match same {
-                            true => "{\"$from\":\"input\"}",
-                            false => "{\"$from\":\"input+results\"}",
-                        };
-                        out.key("output").push_str(marker)
+                    results.row(node, r, results.done(r, failed), out);
+                    if let Some(k) = notes.stopped(r) {
+                        out.key("failedKey").push_str(&labels.keys[k])
                     }
-                    trace.lists |= lists;
+                    trace.lists |= labels.listed;
                     if let Some(body) = node.steps(notes.steps(r).collect(), vec![]) {
                         trace.step(body)
                     }
                 }
-                Kind::DecisionTableNode { content } => {
-                    let each = node.looped();
-                    let hits = picks.get(r).map_or(0, |p| p.hits.len());
+                Kind::DecisionTableNode { content } if !node.looped() => {
                     let multiple = Model::multiple(content);
-                    if each && count.count == 0 {
-                        out.push_str(",\"loop\":[]");
-                        continue;
-                    }
-                    if !multiple && !each && hits == 0 {
-                        continue;
-                    }
-                    if !each || node.attrs.pass_through || count.uneven {
-                        node.scope(data, r, count.count, failed, out)
-                    }
-                    if each {
-                        continue;
-                    }
-                    out.push_str(",\"type\":\"table\"");
-                    if let Some(inputs) = &labels.inputs {
-                        out.key("inputs").push_str(inputs)
-                    }
-                    out.key(if multiple { "rules" } else { "rule" });
-                    match picks.get(r) {
-                        Some(pick) => node.rules(data, r, pick, out, !multiple),
-                        None => out.push_str("[]"),
+                    let pick = picks.get(r).filter(|p| multiple || !p.hits.is_empty());
+                    out.push_str(&labels.kind);
+                    if let Some(pick) = pick {
+                        out.key(if multiple { "rules" } else { "rule" });
+                        node.rules(data, r, pick, out, !multiple)
                     }
                 }
-                _ => {
+                Kind::CustomNode { .. } => {
                     if let Some(d) = notes.details(r).filter(|d| !matches!(d, Variable::Null)) {
                         out.key("details").encoded(&d.clone().into())
                     }
                 }
+                _ => {}
             }
         }
         for &r in live {
-            traces[r].text.push('}');
-            if let Some(row) = trail.visited.get_mut(r) {
-                row.push(index)
-            }
+            traces[r].text.push('}')
         }
     }
 
@@ -596,7 +479,7 @@ impl<'a> Frame<'a> {
     ) -> Vec<Items> {
         let labels = node.model.labels();
         let notes = frame.notes.take();
-        let mut items = vec![Items::default(); self.data.len()];
+        let mut items = vec![0; self.data.len()];
         let all: Vec<usize> = (0..frame.data.len()).collect();
         let scan = Scan::new(&all);
         let batch = Batch {
@@ -612,61 +495,51 @@ impl<'a> Frame<'a> {
             let range = range[0]..range[1];
             let failed = range.clone().find(|&i| !frame.live(i));
             let range = range.start..failed.map_or(range.end, |i| i + 1);
-            items[r].count = range.len();
-            if range.is_empty() {
-                continue;
-            }
+            items[r] = range.len();
             let trace = &mut self.traces[r];
             let out = &mut trace.text;
             if let Some(results) = &results {
-                out.push_str(",\"type\":\"expression\"");
-                if let Some(path) = &node.attrs.output_path {
-                    out.key("resultsAt").string(&Json::path(path))
-                }
-                let done = |i: usize| results.done(i, !frame.live(i));
-                if range.len() > 1 && range.clone().all(|i| done(i) <= labels.distinct) {
+                out.push_str(&labels.kind);
+                let columns = !labels.listed && !results.list.is_empty();
+                if range.len() > 1 && failed.is_none() && columns {
                     out.key("resultColumns").push('{');
-                    for k in 0..done(range.start) {
-                        out.item().push_str(&labels.keys[k]);
+                    for (k, key) in labels.keys.iter().enumerate() {
+                        out.item().push_str(key);
                         out.push(':');
-                        out.list(range.clone(), |out, i| match k < done(i) {
-                            true => out.encoded(&results.get(i, k)),
-                            false => out.push_str("null"),
-                        })
+                        out.list(range.clone(), |out, i| out.encoded(&results.get(i, k)))
                     }
                     out.push('}')
                 } else {
-                    let mut lists = false;
                     out.key("results").list(range.clone(), |out, i| {
-                        lists |= results.row(node, i, done(i), out)
+                        results.row(node, i, results.done(i, !frame.live(i)), out)
                     });
-                    trace.lists |= lists
+                    trace.lists |= labels.listed
                 }
                 let steps = range.clone().map(|i| notes.steps(i).collect()).collect();
                 if let Some(body) = node.steps(vec![], steps) {
                     trace.step(body)
                 }
             } else if let Some((table, _)) = node.table() {
-                out.push_str(",\"type\":\"table\"");
-                if let Some(inputs) = &labels.inputs {
-                    out.key("inputs").push_str(inputs)
-                }
+                out.push_str(&labels.kind);
                 let none = Pick::default();
                 let pick = |i: usize| picks.get(i).unwrap_or(&none);
-                items[r].uneven = range.clone().any(|i| pick(i).hits.len() != 1);
-                let single = !Model::multiple(table) && !items[r].uneven;
+                let one = |i: usize| pick(i).hits.len() == 1;
+                let single = !Model::multiple(table) && range.clone().all(one);
                 out.key(if single { "rules" } else { "rulesPerItem" });
                 out.list(range, |out, i| {
                     node.rules(&frame.data, i, pick(i), out, single)
                 })
             } else {
-                trace.calls(&node.model.id, &mut frame.traces[range])
+                trace.calls(&mut frame.traces[range])
             }
         }
         items
     }
 }
 
+/// The operands it had, the conditional cells it took and the order of
+/// its writes. Items which agree on all of them share an execution.
+type Facts = SmallVec<[usize; 8]>;
 struct Access {
     text: Json,
     reads: bool,
@@ -679,8 +552,8 @@ pub(super) struct Executions<'p, 's, 'a> {
     notes: Notes,
     head: Json,
     fields: Vec<(&'p Target, Reader<'s, 'a>)>,
-    operands: Vec<Reader<'s, 'a>>,
-    known: ahash::HashMap<Vec<usize>, Access>,
+    operands: Vec<(Reader<'s, 'a>, Option<bool>)>,
+    known: ahash::HashMap<Facts, Access>,
 }
 impl<'p, 's, 'a> Executions<'p, 's, 'a> {
     pub fn new(
@@ -709,6 +582,13 @@ impl<'p, 's, 'a> Executions<'p, 's, 'a> {
         if block.owner.policy_path != policy.entry {
             head.key("policy").string(&block.owner.policy_path)
         }
+        let all: Vec<usize> = (0..data.len()).collect();
+        let operand = |slot| {
+            let reader = data.reader(slot);
+            let kinds = reader.kinds(&all);
+            let even = kinds == Kinds::MISSING || !kinds.has(Kinds::MISSING);
+            (reader, even.then_some(kinds != Kinds::MISSING))
+        };
         let operands = block.operands.iter();
         Self {
             policy,
@@ -720,7 +600,7 @@ impl<'p, 's, 'a> Executions<'p, 's, 'a> {
                 .into_iter()
                 .map(|t| (t, data.reader(t.slot)))
                 .collect(),
-            operands: operands.map(|(_, slot)| data.reader(*slot)).collect(),
+            operands: operands.map(|(_, slot)| operand(*slot)).collect(),
             known: Default::default(),
         }
     }
@@ -896,19 +776,70 @@ impl<'p, 's, 'a> Executions<'p, 's, 'a> {
             operands: !operands.is_empty(),
         }
     }
+    fn facts(&self, i: usize) -> Facts {
+        let operands = self.operands.iter().enumerate();
+        let missing = |v: &Reader| matches!(v.observe(i), Cell::Missing);
+        let present = operands.filter(|(_, (v, even))| even.unwrap_or_else(|| !missing(v)));
+        let mut facts: Facts = present.map(|(j, _)| j).collect();
+        if let Some(s) = self.switch() {
+            facts.push(usize::MAX);
+            for &(i, j) in &self.picks[i].cells {
+                if !s.cases[i].needs[j].is_empty() {
+                    facts.extend([i, j])
+                }
+            }
+            if s.clash {
+                facts.push(usize::MAX);
+                facts.extend(self.order(i))
+            }
+        }
+        facts
+    }
     pub fn write(&mut self, trace: &mut Trace, items: &[usize], member: Option<&str>) {
+        let facts = self.facts(items[0]);
+        if self.switch().is_none() && self.operands.iter().all(|(_, even)| even.is_some()) {
+            return self.execution(trace, items, member, facts, items);
+        }
+        let mut groups = vec![(facts, vec![items[0]])];
+        for &i in &items[1..] {
+            let facts = self.facts(i);
+            match groups.iter_mut().find(|(known, _)| *known == facts) {
+                Some((_, group)) => group.push(i),
+                None => groups.push((facts, vec![i])),
+            }
+        }
+        for (facts, group) in groups {
+            self.execution(trace, &group, member, facts, items)
+        }
+    }
+    fn execution(
+        &mut self,
+        trace: &mut Trace,
+        items: &[usize],
+        member: Option<&str>,
+        facts: Facts,
+        all: &[usize],
+    ) {
         let first = items[0];
         let many = items.len() > 1;
         trace.mark(Mark::Execution);
         let out = &mut trace.text;
         out.item().push_str(&self.head);
         if let Some(path) = member {
-            out.key(if many { "members" } else { "member" })
-                .string(path)
+            match (many, all.len()) {
+                (false, 2..) => out
+                    .key("member")
+                    .string(&format!("{path}/{}", first - all[0])),
+                (false, _) => out.key("member").string(path),
+                _ => out.key("members").string(path),
+            }
+            if many && (items.len() < all.len() || self.fields.is_empty()) {
+                out.key("items").integers(items.iter().map(|i| i - all[0]))
+            }
         }
         let conditions = |out: &mut Json, i: usize| {
             out.list(&self.picks[i].conditions, |out, flag| {
-                out.value(&Cell::Bool(*flag))
+                out.encoded(&Cell::Bool(*flag))
             });
             true
         };
@@ -954,23 +885,12 @@ impl<'p, 's, 'a> Executions<'p, 's, 'a> {
                 out.push('}')
             }),
         }
-        let present = self.operands.iter().enumerate();
-        let present = present.filter(|(_, v)| !matches!(v.observe(first), Cell::Missing));
-        let mut key: Vec<usize> = present.map(|(j, _)| j).collect();
-        let count = key.len();
-        if let Some(s) = self.switch() {
-            key.push(usize::MAX);
-            for &(i, j) in &self.picks[first].cells {
-                if !s.cases[i].needs[j].is_empty() {
-                    key.extend([i, j])
-                }
-            }
+        if !self.known.contains_key(&facts) {
+            let present = facts.iter().copied().take_while(|&j| j != usize::MAX);
+            let access = self.access(first, &present.collect::<Facts>());
+            self.known.insert(facts.clone(), access);
         }
-        if !self.known.contains_key(&key) {
-            let access = self.access(first, &key[..count]);
-            self.known.insert(key.clone(), access);
-        }
-        let access = &self.known[&key];
+        let access = &self.known[&facts];
         if !access.text.is_empty() {
             out.item().push_str(&access.text)
         }

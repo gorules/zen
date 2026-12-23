@@ -1,5 +1,5 @@
 use super::reader::{Reader, Source};
-use super::{Column, Entries, Kinds, Omit, Selection, Slot, Slots, Step, ValueRef, View};
+use super::{Column, Entries, Kinds, Lent, Omit, Selection, Slot, Slots, Step, ValueRef, View};
 use crate::symbol::Text;
 use crate::variable::{Variable, VariableMap};
 use rust_decimal::Decimal;
@@ -372,6 +372,17 @@ enum Binding<'a> {
     Unbound,
 }
 
+/// Items to be read by the rows of a child frame.
+pub struct Items<'a>(Binding<'a>);
+impl<'a> Items<'a> {
+    /// Add an item behind those of the lists.
+    pub fn push(&mut self, item: ValueRef<'a>) {
+        if let Binding::Calculated(out) = &mut self.0 {
+            out.values.push(item)
+        }
+    }
+}
+
 struct Domain<'a> {
     exceptions: Vec<(usize, ValueRef<'a>)>,
     offsets: Vec<usize>,
@@ -429,7 +440,7 @@ pub struct Storage<'a> {
     pub(super) children: Vec<Vec<Slot>>,
     // Opt-in identity for stable versions. Allocate cell storage on the
     // first whole-value read, never on a projected field read.
-    retained: Vec<Option<OnceCell<Vec<OnceCell<Option<Variable>>>>>>,
+    retained: Vec<Option<OnceCell<Vec<OnceCell<Variable>>>>>,
     published: Vec<bool>,
     dirty: Vec<bool>,
     written: Vec<Slot>,
@@ -588,7 +599,7 @@ impl<'a> Storage<'a> {
             return;
         };
         let update = |r: usize| {
-            if let Some(Some(Variable::Object(object))) = cells[r].get() {
+            if let Some(Variable::Object(object)) = cells[r].get() {
                 match self.read(field, r, None) {
                     ValueRef::Missing => object.borrow_mut().remove_str(key),
                     v => object.borrow_mut().insert_str(key, v.materialize()),
@@ -660,6 +671,14 @@ impl<'a> Storage<'a> {
         self.domains[id].data.replace(slot, binding);
     }
 
+    /// The rows that hold a date or another dynamic value.
+    pub fn dynamic(&self, s: Slot, rows: &[usize]) -> Vec<usize> {
+        if rows.len() == self.rows && self.view(s).column().plain() {
+            return vec![];
+        }
+        let rows = rows.iter().copied();
+        rows.filter(|&r| !self.observe(s, r).plain()).collect()
+    }
     /// Only borrowed inputs may outlive the current borrow of storage.
     pub fn record_scope(&self, s: Slot) -> bool {
         self.reader(s).scoped()
@@ -1201,13 +1220,40 @@ impl<'a> Storage<'a> {
             child = parent;
         }
     }
-    /// Borrow a computed list across frame and expression boundaries.
-    pub fn grouped(&self, s: Slot) -> Option<(&[usize], &Rc<Output<'a>>)> {
-        self.whole(s)?.grouped()
+    /// The items of one list per row and the offsets of each row: lent where
+    /// they lie end to end, else gathered into a buffer of `child`. Rows
+    /// without a list have no items and are returned with their values.
+    pub fn spread(
+        &self,
+        s: Slot,
+        rows: impl ExactSizeIterator<Item = usize>,
+        child: &mut Self,
+    ) -> (Vec<usize>, Items<'a>, Vec<(usize, ValueRef<'a>)>) {
+        let mut absent = vec![];
+        let lent = self.whole(s).and_then(|lists| lists.lists());
+        let dense = |o: &[usize]| rows.len() == self.rows && o.len() == self.rows + 1;
+        if let Some((offsets, items)) = lent.filter(|(o, _)| dense(o)) {
+            let items = match items {
+                Lent::Input(items) => Binding::Input((*items).into()),
+                Lent::Computed(items) => Binding::Shared(items.clone()),
+            };
+            return (offsets.to_vec(), Items(items), absent);
+        }
+        let mut offsets = Vec::with_capacity(rows.len() + 1);
+        let mut out = child.buffer();
+        let items = out.values();
+        offsets.push(0);
+        for r in rows {
+            let v = self.at(s, r);
+            if !v.spread(items) {
+                absent.push((r, v))
+            }
+            offsets.push(items.len())
+        }
+        (offsets, Items(Binding::Calculated(out)), absent)
     }
-    pub fn bind_shared(&mut self, s: Slot, items: Rc<Output<'a>>) {
-        assert_eq!(self.rows, items.len());
-        self.replace(s, Binding::Shared(items));
+    pub fn adopt(&mut self, s: Slot, items: Items<'a>) {
+        self.replace(s, items.0);
     }
     pub fn column(&self, s: Slot) -> Option<Column<'_>> {
         match self.place(s, false)? {
@@ -1438,11 +1484,13 @@ impl<'a> Storage<'a> {
         self.read(s, row, Some(&[])).materialize()
     }
     pub fn merged(&self, s: Slot, row: usize, omit: Omit) -> Variable {
-        Variable::from(self.read(s, row, omit)).without_nulls()
+        let v = self.read(s, row, omit);
+        ValueRef::EmptyRecord.overlay(v).into()
     }
     pub fn at(&self, s: Slot, row: usize) -> ValueRef<'a> {
         self.read(s, row, None)
     }
+    /// Retains what it reads, but not a row which its source has yet to write.
     pub fn read(&self, s: Slot, row: usize, omit: Omit) -> ValueRef<'a> {
         if row >= self.rows {
             return ValueRef::Missing;
@@ -1451,19 +1499,17 @@ impl<'a> Storage<'a> {
             && let Some(cache) = &self.retained[s.index()]
         {
             let cells = cache.get_or_init(|| (0..self.rows).map(|_| OnceCell::new()).collect());
-            return cells[row]
-                .get_or_init(|| {
-                    let v = self.owned(s, row, None);
-                    let v = if self.shared == Some(s) && !self.patched[s.index()] {
-                        v.materialize().depth_clone(1).into()
-                    } else {
-                        v
-                    };
-                    (!matches!(v, ValueRef::Missing)).then(|| v.into())
-                })
-                .clone()
-                .map(ValueRef::from)
-                .unwrap_or_default();
+            if let Some(v) = cells[row].get() {
+                return v.clone().into();
+            }
+            let v: Variable = match self.owned(s, row, None) {
+                ValueRef::Missing => return ValueRef::Missing,
+                v if self.shared == Some(s) && !self.patched[s.index()] => {
+                    v.materialize().depth_clone(1)
+                }
+                v => v.into(),
+            };
+            return cells[row].get_or_init(|| v).clone().into();
         }
         self.owned(s, row, omit)
     }

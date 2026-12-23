@@ -258,6 +258,66 @@ fn a_column_answers_for_its_rows_what_each_row_answers() {
 }
 
 #[test]
+fn whole_results_overlay_like_v1() {
+    let cells = [
+        json!(null),
+        json!(1),
+        json!([1, null]),
+        json!({}),
+        json!({"a": null, "b": {"c": null, "d": 1}}),
+        json!({"a": {"c": null}, "b": {"c": 2}}),
+        json!({"a": 1, "b": null}),
+        json!({"b": [null], "c": {"d": null}}),
+    ];
+    let v1 = |base: &Variable, next: &Variable| base.clone().merge_clone(next).to_value();
+    for base in &cells {
+        for next in &cells.clone() {
+            let expected = v1(&base.into(), &next.into());
+            let result = ValueRef::from(base).overlay(next.into());
+            assert_eq!(result.materialize().to_value(), expected, "{base} {next}");
+        }
+        let expected = v1(&Variable::empty_object(), &base.into());
+        let result = ValueRef::EmptyRecord.overlay(base.into());
+        assert_eq!(result.materialize().to_value(), expected, "{base}");
+        let alone = ValueRef::from(base).overlay(ValueRef::Missing);
+        assert_eq!(alone.materialize().to_value(), *base);
+    }
+}
+
+#[test]
+fn spread_lists_are_lent_or_gathered_alike() {
+    let mut slots = Slots::new();
+    let [lists, cells] = ["lists", "cells"].map(|name| slots.intern(name));
+    let item = slots.scope();
+    let items = Column::I64(&[1, 2, 3]);
+    let rows = [json!([1, 2]), json!([]), json!([3]), json!({"a": 1})];
+    let mut data = Storage::new(&slots, 4);
+    data.bind(lists, Column::List(&[0, 2, 2, 3, 3], &items));
+    data.bind(cells, Column::Json(&rows));
+    for (slot, rows, offsets, absent) in [
+        (lists, vec![0, 1, 2, 3], vec![0, 2, 2, 3, 3], vec![]),
+        (cells, vec![0, 1, 2, 3], vec![0, 2, 2, 3, 3], vec![3]),
+        (lists, vec![0, 2], vec![0, 2, 3], vec![]),
+        (cells, vec![0, 2], vec![0, 2, 3], vec![]),
+    ] {
+        let mut child = Storage::new(&slots, 0);
+        let spread = data.spread(slot, rows.into_iter(), &mut child);
+        assert_eq!(spread.0, offsets);
+        assert_eq!(spread.2.iter().map(|v| v.0).collect::<Vec<_>>(), absent);
+        child.clear(3);
+        child.adopt(item, spread.1);
+        let read = [0, 1, 2].map(|i| child.at(item, i).number().unwrap());
+        assert_eq!(read, [1.into(), 2.into(), 3.into()]);
+        let lent = child.input(item).is_some();
+        assert_eq!(lent, slot == lists && offsets.len() == 5);
+    }
+    assert_eq!(
+        Column::parents(&[0, 2, 2, 3], [4, 5, 6].into_iter()),
+        [4, 4, 6]
+    );
+}
+
+#[test]
 fn native_columns_read_as_the_same_json() {
     let check = |buffer: Buffer, expected: serde_json::Value| {
         let native = Native::from(buffer);
@@ -494,6 +554,31 @@ fn a_scan_reads_what_the_storage_reads() {
             }
         }
     }
+}
+
+#[test]
+fn a_scan_of_some_items_leaves_the_others_to_the_list() {
+    let mut slots = Slots::new();
+    let list = slots.scope();
+    let item = slots.scope();
+    let id = slots.field(item, "id");
+    let fees = slots.field(item, "fees");
+    let fee = slots.field(fees, "fee");
+    let mut data = Storage::new(&slots, 1);
+    let mut items = Storage::new(&slots, 2);
+    items.write(id, &[0, 1], |_, r| ValueRef::Number(r.into()));
+    items.write(fee, &[0, 1], |_, r| match r {
+        0 => ValueRef::Missing,
+        _ => ValueRef::Number(7.into()),
+    });
+    data.publish_list(list, vec![0, 2], &mut items, item);
+    let (_, items, item) = data.list(list).unwrap();
+    let scan = Scan::new(&[0]);
+    let first = scan.column(items.view(fees).column()).at(0);
+    assert!(matches!(first, ValueRef::Missing));
+    let second = scan.column(data.view(list).column()).at(0).element(1);
+    assert!(second.equals(&items.observe(item, 1)));
+    assert_eq!(second.field("fees").field("fee").number(), Some(7.into()));
 }
 
 #[test]

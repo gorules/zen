@@ -249,7 +249,7 @@ impl Frame<'_> {
                 let trace = &mut self.traces[r];
                 trace.open_call(&node.model.id);
                 trace.append(std::mem::take(&mut f.traces[i]));
-                trace.close_call(&node.model.id)
+                trace.close_call()
             }
             if f.errors[i].is_some() {
                 dst.push(Cell::Missing)

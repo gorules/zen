@@ -209,46 +209,30 @@ impl<'a> Runner<'a> {
         let index = it.input.index();
         let source = std::mem::take(&mut self.vectors[index]);
         let borrowed = domain.mask.is_none() && self.faults.is_empty();
-        let direct = {
-            let lists = borrowed.then(|| source.lists(b, it.scope)).flatten();
-            let direct = lists.is_some();
-            if let Some((offsets, items)) = lists {
-                self.reduce_children(items.within(b, offsets), it, offsets, dst, None)
-            }
-            direct
-        };
-        if direct {
-            self.vectors[index] = source;
-            return;
-        }
-        let values = self.items.values();
-        self.offsets.clear();
-        self.offsets.push(0);
-        for i in 0..b.len() {
-            if domain.active(i) && !self.faults.failed(i) {
-                match Self::begin(source.at(b, i)) {
-                    Ok(Cell::Owned(Variable::Array(a))) => {
-                        values.extend(a.borrow().iter().cloned().map(Cell::from))
+        if let Some((offsets, items)) = borrowed.then(|| source.lists(b, it.scope)).flatten() {
+            self.reduce_children(items.within(b, offsets), it, offsets, dst, None)
+        } else {
+            let mut rows = std::mem::take(&mut self.items);
+            let mut offsets = std::mem::take(&mut self.offsets);
+            let values = rows.values();
+            offsets.clear();
+            offsets.push(0);
+            for i in 0..b.len() {
+                if domain.active(i) && !self.faults.failed(i) {
+                    match Self::begin(source.at(b, i)) {
+                        Ok(list) if list.spread(values) => {}
+                        Ok(_) => self.faults.set(i, Kernel::unsupported("Begin")),
+                        Err(e) => self.faults.set(i, e),
                     }
-                    Ok(list) => {
-                        if let Some(n) = list.list_len() {
-                            values.extend((0..n).map(|j| list.element(j)))
-                        } else {
-                            self.faults.set(i, Kernel::unsupported("Begin"))
-                        }
-                    }
-                    Err(e) => self.faults.set(i, e),
                 }
+                offsets.push(values.len());
             }
-            self.offsets.push(values.len());
+            let items = b.items(&rows, it.scope).within(b, &offsets);
+            self.reduce_children(items, it, &offsets, dst, None);
+            self.items = rows;
+            self.offsets = offsets;
         }
-        let rows = std::mem::take(&mut self.items);
-        let offsets = std::mem::take(&mut self.offsets);
-        let items = b.items(&rows, it.scope).within(b, &offsets);
-        self.reduce_children(items, it, &offsets, dst, None);
         self.vectors[index] = source;
-        self.items = rows;
-        self.offsets = offsets;
     }
 
     fn reduce_children(

@@ -79,16 +79,11 @@ impl From<Variable> for ValueRef<'_> {
     }
 }
 impl Variable {
-    /// A merged record. Anything but a list or a record reads as empty.
-    fn without_nulls(self) -> Self {
-        match self {
-            Self::Object(mut o) => {
-                Rc::make_mut(&mut o).get_mut().omit_nulls();
-                Self::Object(o)
-            }
-            list @ Self::Array(_) => list,
-            _ => Self::empty_object(),
+    fn without_nulls(mut self) -> Self {
+        if let Self::Object(o) = &mut self {
+            Rc::make_mut(o).get_mut().omit_nulls()
         }
+        self
     }
 }
 impl From<ValueRef<'_>> for Variable {
@@ -135,6 +130,17 @@ impl<'a> ValueRef<'a> {
             self,
             Self::Null | Self::Missing | Self::Owned(Variable::Null)
         )
+    }
+    /// Does it hold no date or other dynamic value?
+    pub fn plain(&self) -> bool {
+        match self {
+            Self::Json(_) => true,
+            Self::Owned(v) => Column::settled(v),
+            v => match v.list_len() {
+                Some(len) => (0..len).all(|i| v.element(i).plain()),
+                None => !v.any_field(|_, v| !v.plain()),
+            },
+        }
     }
     pub fn is_record(&self) -> bool {
         self.kind() == Kinds::RECORD
@@ -305,6 +311,19 @@ impl<'a> ValueRef<'a> {
         }
         .unwrap_or_default()
     }
+    /// Append the items of a list. False for any other value.
+    pub fn spread(&self, out: &mut Vec<Self>) -> bool {
+        match self {
+            Self::Owned(Variable::Array(a)) => {
+                out.extend(a.borrow().iter().cloned().map(Self::from))
+            }
+            list => match list.list_len() {
+                Some(len) => out.extend((0..len).map(|i| list.element(i))),
+                None => return false,
+            },
+        }
+        true
+    }
     pub fn project(&self, step: &Step) -> Self {
         match step {
             Step::Field(k) => self.field(k),
@@ -353,6 +372,19 @@ impl<'a> ValueRef<'a> {
         let fields = self.fields();
         fields.iter().any(|(_, v)| v.is_null() || v.nullable())
     }
+    /// Write a whole result over this one. Only records and lists count:
+    /// nulls, scalars and missing results leave it as it is.
+    pub fn overlay(self, next: Self) -> Self {
+        match next.kind() {
+            Kinds::RECORD if matches!(self, Self::EmptyRecord) => {
+                Variable::from(next).without_nulls().into()
+            }
+            Kinds::RECORD | Kinds::LIST => self.merge(next),
+            _ => self,
+        }
+    }
+    /// Write one field of a result over this one. Null removes the field
+    /// and missing leaves it alone.
     pub fn merge(self, next: Self) -> Self {
         match next {
             Self::Missing => self,
@@ -465,17 +497,23 @@ impl<'a> Column<'a> {
             _ => None,
         }
     }
-    /// A whole contiguous item domain. Slices with a nonzero base and
-    /// irregular offsets use the ordinary selected cell reader.
-    pub fn items(self) -> Option<(&'a [usize], &'a Column<'a>)> {
-        let Self::List(o, c) = self else { return None };
-        Self::contiguous(o, c.len()).then_some((o, c))
+    /// The row each item belongs to.
+    pub fn parents(offsets: &[usize], rows: impl Iterator<Item = usize>) -> Vec<usize> {
+        let mut parents = Vec::with_capacity(offsets[offsets.len() - 1]);
+        for (&end, row) in offsets[1..].iter().zip(rows) {
+            parents.resize(end, row)
+        }
+        parents
     }
-    pub fn groups(self) -> Option<(&'a [usize], &'a Rc<Output<'a>>)> {
-        let Self::Groups(o, c) = self else {
-            return None;
+    /// Lists whose items already lie end to end. Slices with a nonzero base
+    /// and irregular offsets are read a cell at a time.
+    pub fn lists(self) -> Option<(&'a [usize], Lent<'a, 'a>)> {
+        let (offsets, items) = match self {
+            Self::List(offsets, items) => (offsets, Lent::Input(items)),
+            Self::Groups(offsets, items) => (offsets, Lent::Computed(items)),
+            _ => return None,
         };
-        Self::contiguous(o, c.len()).then_some((o, c))
+        Self::contiguous(offsets, items.column().len()).then_some((offsets, items))
     }
     pub fn primitive(self) -> bool {
         matches!(
@@ -533,7 +571,12 @@ impl<'a> Column<'a> {
             | Self::Present(v, _) => v.plain(),
             Self::Any(values) => values.iter().all(Self::settled),
             Self::Utf8(..) | Self::Json(_) | Self::Native(_) => true,
-            _ => self.primitive(),
+            Self::Groups(_, items) => items.column().plain(),
+            Self::Computed(data, slot) => match data.patches(slot) {
+                Some((base, own)) => base.plain() && own.iter().all(|(_, v)| v.plain()),
+                None => (0..data.len()).all(|r| self.at(r).plain()),
+            },
+            _ => self.primitive() || (0..self.len()).all(|r| self.at(r).plain()),
         }
     }
     fn settled(v: &Variable) -> bool {
@@ -610,6 +653,21 @@ impl<'a> Column<'a> {
                     ValueRef::Missing
                 }
             }
+        }
+    }
+}
+
+/// Items that lie end to end in the input or in a computed list.
+#[derive(Clone, Copy, Debug)]
+pub enum Lent<'s, 'a> {
+    Input(&'a Column<'a>),
+    Computed(&'s Rc<Output<'a>>),
+}
+impl<'s, 'a: 's> Lent<'s, 'a> {
+    pub fn column(self) -> Column<'s> {
+        match self {
+            Self::Input(items) => *items,
+            Self::Computed(items) => items.column(),
         }
     }
 }

@@ -62,7 +62,7 @@ pub(super) struct Links {
 struct Link {
     key: Name,
     sync: bool,
-    found: Option<Arc<DecisionContent>>,
+    found: Option<Result<Arc<DecisionContent>, String>>,
 }
 impl Links {
     pub fn history_enabled() -> bool {
@@ -74,12 +74,13 @@ impl Links {
         }
         for link in &self.loads {
             let found = if link.sync {
-                loader.load_sync(&link.key).and_then(Result::ok)
+                loader.load_sync(&link.key)
             } else {
-                loader.load(&link.key).await.ok()
+                Some(loader.load(&link.key).await)
             };
             if !match (&link.found, &found) {
-                (Some(a), Some(b)) => Cache::same(a, b),
+                (Some(Ok(a)), Some(Ok(b))) => Cache::same(a, b),
+                (Some(Err(a)), Some(Err(b))) => *a == b.to_string(),
                 (a, b) => a.is_none() && b.is_none(),
             } {
                 return false;
@@ -113,7 +114,7 @@ impl Recorder {
         self.loads.lock().expect("recorded loads").push(Link {
             key: key.into(),
             sync,
-            found: found.and_then(|r| r.as_ref().ok()).cloned(),
+            found: found.map(|r| r.as_ref().map(Arc::clone).map_err(|e| e.to_string())),
         })
     }
 }

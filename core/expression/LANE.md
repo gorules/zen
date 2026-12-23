@@ -211,3 +211,29 @@ let columns = Columns::new(2)
 ```
 
 Floats read as the same number in JSON, with NaN and infinity as null. Scaled integers are rounded to the digits a decimal holds. Dates and timestamps read as ISO text, and years outside 0 to 9999 as null. `ValueRef::float`, `date` and `timestamp` convert result cells back.
+
+## Results as columns
+
+`Session::columns()` reads the results of a run as a `Series`, one level at a time. A field that only passes through is the buffer of the input. A written field is the typed buffer of the run. Cells are collected only where rows hold records or lists of their own.
+
+```rust,ignore
+session.enable_journal(true);
+session.run(&input, options).await;
+for (name, field) in session.columns().fields() {
+    match field.column() {
+        Column::I64(values) => writer.integers(&name, values),
+        _ if field.kinds().has(Kinds::LIST) => {
+            let (offsets, items) = field.items();
+            writer.list(&name, &offsets, &items)
+        }
+        _ => writer.cells(&name, (0..session.len()).map(|row| field.at(row))),
+    }
+}
+for entry in session.journal().unwrap().entries() {
+    writer.steps(entry.caller, &entry.id, &entry.rows, &entry.matched, &entry.rules);
+}
+```
+
+The fields of a record and the items of a list only count on rows where the level above holds one, as in Arrow. Skip rows with an `error(row)`. `at(row)` tells missing from null in the same way as `result(row)`, while the buffer of `column()` can hold a null where a merged result leaves the field out.
+
+The journal has one entry for each node and call path, with the rows that reached it, the matched rules and the failed rows. Inside a loop a row repeats for each item, without the item's index. When an item fails, items that ran in the same batch are listed too. The full trace of row `i` comes from running that row alone with the same `now` and `timezone`, and with `seed + i`.

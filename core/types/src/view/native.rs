@@ -114,9 +114,22 @@ impl<'a> Native<'a> {
         }
     }
     fn float(value: f64) -> ValueRef<'static> {
+        if let Some(short) = Self::short(value) {
+            return ValueRef::Number(short);
+        }
         let number = Number::from_f64(value);
         let decimal = number.and_then(|n| Variable::decimal_from_number(&n));
         decimal.map_or(ValueRef::Null, ValueRef::Number)
+    }
+    /// Few enough digits to find them by division, which rounds correctly
+    /// here. The scale is the one the printed number has.
+    fn short(value: f64) -> Option<Decimal> {
+        (1..=6).find_map(|scale| {
+            let power = 10f64.powi(scale);
+            let digits = (value * power).round();
+            let exact = digits.abs() < 1e15 && digits / power == value;
+            exact.then(|| Decimal::new(digits as i64, scale as u32))
+        })
     }
     fn scaled(value: i128, scale: i8) -> ValueRef<'static> {
         let power = |digits| 10i128.checked_pow(digits);
@@ -147,8 +160,9 @@ impl<'a> Native<'a> {
             return Self::calendar(Some(moment), |moment| format!("{moment:?}"));
         };
         let offset = Some(zone.offset(moment)).filter(|o| o.local_minus_utc() % 60 == 0);
-        let local = offset.unwrap_or(Utc.fix()).from_utc_datetime(&moment);
-        Self::calendar(local.naive_local().into(), |_| {
+        let offset = offset.unwrap_or(Utc.fix());
+        Self::calendar(moment.checked_add_offset(offset), |_| {
+            let local = offset.from_utc_datetime(&moment);
             local.to_rfc3339_opts(SecondsFormat::AutoSi, true)
         })
     }
@@ -185,5 +199,31 @@ impl ValueRef<'_> {
         zoned
             .or_else(|| text.parse().ok())
             .or_else(|| text.parse::<NaiveDate>().ok()?.and_hms_opt(0, 0, 0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_floats_read_as_they_print() {
+        let mut state = 7u64;
+        for i in 0..400_000u32 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let digits = (state >> 12) as i64 % 10i64.pow(1 + i % 16);
+            let value = digits as f64 / 10f64.powi((i % 9) as i32);
+            for value in [value, -value, value * 0.1, f64::from_bits(state)] {
+                let printed = Number::from_f64(value);
+                let printed = printed.and_then(|n| Variable::decimal_from_number(&n));
+                if let Some(short) = Native::short(value) {
+                    let printed = printed.unwrap();
+                    assert_eq!(short, printed, "{value}");
+                    assert_eq!(short.to_string(), printed.to_string(), "{value}");
+                }
+            }
+        }
     }
 }

@@ -242,3 +242,17 @@ async fn result_columns_convert_to_native_buffers() {
     assert_eq!(stamps[0], Some(1711926000000000));
     assert_eq!(stamps[1], Some(-3600000000));
 }
+
+#[test]
+fn moments_past_the_calendar_are_null() {
+    let last = 8_210_266_876_799;
+    let first = -8_334_601_228_800;
+    for zone in ["+02:00", "-02:00", "Asia/Tokyo", "America/New_York"] {
+        let moments = [first, last, 0];
+        let moments = Buffer::Timestamp(&moments, TimeUnit::Second, zone.parse().ok());
+        let moments = Native::from(moments);
+        let input = Columns::new(3).with("at", Column::Native(&moments));
+        let at = |row| View::from(&input).at(row).field("at");
+        assert!(at(0).is_null() && at(1).is_null() && at(2).text().is_some());
+    }
+}

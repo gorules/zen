@@ -282,6 +282,17 @@ impl<'a> Output<'a> {
             }
         }
     }
+    pub fn detach(&mut self, all: bool) {
+        if self.column().primitive() {
+            return;
+        }
+        for i in 0..self.len() {
+            let v = self.at(i);
+            if v.nullable() || all && (v.is_record() || v.list_len().is_some()) {
+                self.replace(i, v.materialize().deep_clone().into())
+            }
+        }
+    }
     pub fn at(&self, row: usize) -> ValueRef<'a> {
         if let Some(cell) = self.exception(row) {
             return cell.clone();
@@ -531,6 +542,17 @@ impl<'a> Storage<'a> {
         self.touch(slot);
         self.retaining = true;
         self.retained[slot.index()].get_or_insert_with(OnceCell::new);
+        if let Binding::Forward(source) = self.bindings[slot.index()] {
+            self.retain_patched(source)
+        }
+        for i in 0..self.children[slot.index()].len() {
+            self.retain_patched(self.children[slot.index()][i])
+        }
+    }
+    fn retain_patched(&mut self, slot: Slot) {
+        if self.patched[self.origin(slot).index()] {
+            self.retain(slot)
+        }
     }
     pub fn share(&mut self, record: Slot) {
         self.retain(record);
@@ -643,7 +665,8 @@ impl<'a> Storage<'a> {
         self.reader(s).scoped()
     }
     pub(super) fn scoped(&self, s: Slot) -> bool {
-        self.patched[s.index()] || self.resolve(s, true).is_some_and(|v| v.scoped())
+        let calculated = matches!(self.bindings[s.index()], Binding::Calculated(_));
+        self.patched[s.index()] && !calculated || self.resolve(s, true).is_some_and(|v| v.scoped())
     }
     pub fn input(&self, s: Slot) -> Option<Column<'a>> {
         let view = self.input_view(s)?;
@@ -1445,7 +1468,7 @@ impl<'a> Storage<'a> {
     pub fn at(&self, s: Slot, row: usize) -> ValueRef<'a> {
         self.read(s, row, None)
     }
-    pub(super) fn read(&self, s: Slot, row: usize, omit: Omit) -> ValueRef<'a> {
+    pub fn read(&self, s: Slot, row: usize, omit: Omit) -> ValueRef<'a> {
         if row >= self.rows {
             return ValueRef::Missing;
         }

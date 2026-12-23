@@ -281,6 +281,13 @@ impl Compiler {
         let roots = paths.into_iter().filter_map(|p| p.split('.').next());
         Some(roots.map(Name::from).collect())
     }
+    fn reads(&self, e: &Expr, slot: Slot) -> bool {
+        let (Ok(map), Ok(code)) = (&e.linked, &self.code[e.id.0]) else {
+            return false;
+        };
+        code.reads()
+            .any(|dep| matches!(dep.access, lane::Access::Read(s) if map[s] == slot))
+    }
     fn shape(&self, node: &Node, shapes: &[Option<Vec<Name>>]) -> Option<Vec<Name>> {
         let mut all = vec![];
         if node.carries() {
@@ -378,6 +385,7 @@ impl Compiler {
         let mut names = HashMap::default();
         let enabled = cache::Links::history_enabled();
         let mut nodes: Vec<Node> = Vec::new();
+        let mut links = Vec::new();
         let mut shapes = Vec::new();
         let mut touched: Vec<Name> = Vec::new();
         let mut ids = HashMap::default();
@@ -413,7 +421,8 @@ impl Compiler {
             let outgoing = model.edges.iter().filter(|e| e.source_id == node.id);
             let outgoing: Vec<_> = outgoing.map(|e| &e.source_handle).collect();
             let mut edges = Vec::new();
-            for e in model.edges.iter().rev().filter(|e| e.target_id == node.id) {
+            let incoming = model.edges.iter().enumerate().rev();
+            for (index, e) in incoming.filter(|(_, e)| e.target_id == node.id) {
                 let from: NodeId = ids[&e.source_id];
                 let branch = match &nodes[from.0].model.kind {
                     SwitchNode { content } => {
@@ -423,8 +432,10 @@ impl Compiler {
                     }
                     _ => None,
                 };
+                let (from, to) = (from.0, id.0);
+                links.push((index, Link { from, to, branch }));
                 edges.push(Edge {
-                    from,
+                    from: NodeId(from),
                     branch,
                     branches: vec![],
                 });
@@ -469,7 +480,6 @@ impl Compiler {
                     let nullable = source.output == source.value
                         && matches!(&source.op, Op::Switch(s) if s.mode == Mode::First);
                     (nullable
-                        || overlapping
                         || matches!(
                             source.model.kind,
                             InputNode { .. } | FunctionNode { .. } | CustomNode { .. }
@@ -691,7 +701,6 @@ impl Compiler {
                 Each { item, list }
             });
             let publish = match path.filter(|_| item.is_none()) {
-                _ if overlapping && attrs.pass_through => Publish::Value,
                 path if attrs.pass_through => {
                     self.patches(path, &op, item.unwrap_or(input), value, output)
                 }
@@ -706,11 +715,22 @@ impl Compiler {
             let retain = matches!(node.kind, InputNode { .. })
                 && model.edges.len() >= model.nodes.len()
                 || outgoing.len() > 1;
+            let rereads = |a: &Assignment| {
+                let keys = a.target.path.split('.').map(|k| Step::Field(k.into()));
+                let own = keys.fold(Some(input), |s, key| self.slots.get(s?, key));
+                own.is_some_and(|slot| self.reads(&a.source, slot))
+            };
+            let merges = attrs.pass_through
+                && match &op {
+                    Op::Call(_) => true,
+                    op => op.assignments().is_some_and(|a| a.iter().any(rereads)),
+                };
             let effects = self.effects - prior_effects;
             nodes.push(Node {
                 effects,
                 ordered_items: effects != 0 || self.local_effects != prior_local || overlapping,
                 retain,
+                merges,
                 model: Arc::new(node.into()),
                 edges,
                 incoming,
@@ -773,12 +793,13 @@ impl Compiler {
             [id] if straight || merged(&nodes[id.0]) => nodes[id.0].output,
             _ => self.slots.scope(),
         };
+        let merged = !straight && !terminals.iter().any(|id| nodes[id.0].output == result);
         let fields = match terminals.as_slice() {
             [id] if !stack.is_empty() => shapes.swap_remove(id.0).unwrap_or_default(),
             _ => vec![],
         };
         let value = match fields.as_slice() {
-            [] => result,
+            [] if result != root || stack.is_empty() => result,
             _ => self.slots.scope(),
         };
         let exports = (fields.iter())
@@ -820,10 +841,24 @@ impl Compiler {
                 }))
             }
         }
+        links.sort_by_key(|(i, _)| *i);
+        let links = links.into_iter().map(|(_, link)| link).collect();
+        let walk = Walk::plan(links, &nodes);
+        if let Some(walk) = &walk {
+            let ends = |v: &Visit| matches!(nodes[v.node.0].op, Op::Output(_));
+            let (outputs, mut rest): (Vec<_>, Vec<_>) = visits.into_iter().partition(ends);
+            let gated = rest.iter().map(|v| v.node).filter(|id| walk.gated[id.0]);
+            let gated: Vec<_> = gated.map(|node| Visit { node, after: None }).collect();
+            rest.extend(gated);
+            rest.extend(outputs);
+            visits = rest
+        }
         Ok(Graph {
             span: Span::default(),
             visits,
+            walk,
             nodes,
+            merged,
             terminals,
             result,
             value,

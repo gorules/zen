@@ -73,15 +73,14 @@ impl<'a> Session<'a> {
         Ok(self.materialize(row))
     }
     fn materialize(&self, row: usize) -> Variable {
-        let slot = self.plan.result_slot();
         let data = &self.frame.data;
-        if matches!(self.plan.body, Body::Policy(_)) {
-            return data.at(slot, row).materialize();
-        }
+        let Body::Graph(g) = &self.plan.body else {
+            return data.at(self.plan.result_slot(), row).materialize();
+        };
         if !self.plan.isolate {
-            return data.merged(slot, row, Some(ZEN_RESERVED_PROPERTIES));
+            return g.output(data, row, Some(ZEN_RESERVED_PROPERTIES));
         }
-        let result = data.merged(slot, row, None);
+        let result = g.output(data, row, None);
         VariableCleaner::new().clean(&result);
         result
     }

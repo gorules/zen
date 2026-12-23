@@ -123,21 +123,18 @@ impl<'a> Frame<'a> {
                 out.resolve_missing();
                 // The expression result may be patched by a later assignment
                 // or passed to a mutable consumer. Do not mutate a scoped alias.
-                let detach = record.is_some()
-                    || a.source.reads_context && cx.mutable && matches!(site, Site::Node(_));
+                if record.is_some() || a.source.reads_context && matches!(site, Site::Node(_)) {
+                    out.detach(record.is_some() || cx.mutable)
+                }
                 let stepped = |p: &lane::Program| p.has_steps();
                 let stepped = traced && cx.code[a.source.id.0].as_ref().is_ok_and(stepped);
                 let position = || op.iter().position(|other| std::ptr::eq(other, a));
-                if stepped || traced && op.clash || record.is_some() || detach {
+                if stepped || traced && op.clash || record.is_some() {
                     for (i, &r) in active.iter().enumerate() {
                         if !self.live(r) {
                             continue;
                         }
-                        let mut value = out.at(i).materialize();
-                        if detach && (value.is_object() || value.is_array()) {
-                            value = value.deep_clone();
-                            out.replace(i, value.clone().into());
-                        }
+                        let value = out.at(i).materialize();
                         if stepped {
                             let steps = self.vm.take_steps(i);
                             if !steps.is_empty() {

@@ -54,6 +54,92 @@ impl Route {
             }
     }
 }
+impl Walk {
+    pub(in crate::compiled) fn plan(links: Vec<Link>, nodes: &[Node]) -> Option<Self> {
+        let mut leads = vec![false; nodes.len()];
+        for (i, node) in nodes.iter().enumerate().rev() {
+            leads[i] =
+                matches!(node.op, Op::Output(_)) || links.iter().any(|l| l.from == i && leads[l.to])
+        }
+        let ends = leads.iter().any(|&v| v) && leads.iter().any(|&v| !v);
+        let detached = nodes.iter().skip(1).any(|n| n.edges.is_empty());
+        let routed = links.iter().any(|l| l.branch.is_some());
+        let gate = |(node, leads): (&Node, bool)| !leads || matches!(node.op, Op::Output(_));
+        (routed && (ends || detached)).then(|| Self {
+            gated: nodes.iter().zip(leads).map(gate).collect(),
+            links,
+        })
+    }
+    fn select<'w>(
+        &'w self,
+        live: &'w [bool],
+        test: impl Fn(&Link) -> bool + 'w,
+    ) -> impl DoubleEndedIterator<Item = usize> + 'w {
+        (0..live.len()).filter(move |&i| live[i] && test(&self.links[i]))
+    }
+    fn cut(&self, link: usize, live: &mut [bool]) {
+        if !std::mem::take(&mut live[link]) {
+            return;
+        }
+        let Link { from, to, .. } = self.links[link];
+        let mut orphans = vec![];
+        if self.select(live, |l| l.to == to).next().is_none() {
+            orphans.extend(self.select(live, |l| l.from == to))
+        }
+        if self.select(live, |l| l.from == from).next().is_none() {
+            orphans.extend(self.select(live, |l| l.to == from))
+        }
+        for link in orphans {
+            self.cut(link, live)
+        }
+    }
+    fn reached(&self, nodes: &[Node], routes: &[Route], row: usize) -> Vec<bool> {
+        let mut live = vec![true; self.links.len()];
+        'walk: loop {
+            let mut seen = vec![false; nodes.len()];
+            let mut stack = vec![];
+            if self.select(&live, |l| l.from == 0).next().is_some() {
+                stack.push(0)
+            }
+            while let Some(i) = stack.pop() {
+                if seen[i] {
+                    continue;
+                }
+                let depth = stack.len();
+                stack.push(i);
+                let waits = self.select(&live, |l| l.to == i && !seen[l.from]);
+                stack.extend(waits.rev().map(|l| self.links[l].from));
+                if stack.len() > depth + 1 {
+                    continue;
+                }
+                stack.pop();
+                seen[i] = true;
+                if matches!(nodes[i].op, Op::Output(_)) {
+                    return seen;
+                }
+                if nodes[i].routes() {
+                    if !routes[i].active(row) {
+                        return seen;
+                    }
+                    let hits = &routes[i].picks[row].hits;
+                    let missed = |&l: &usize| {
+                        let branch = self.links[l].branch;
+                        branch.is_none_or(|b| !hits.contains(&b))
+                    };
+                    let next = self.select(&live, |l| l.from == i);
+                    let missed: Vec<_> = next.filter(missed).collect();
+                    if !missed.is_empty() {
+                        missed.into_iter().for_each(|l| self.cut(l, &mut live));
+                        continue 'walk;
+                    }
+                }
+                let next = self.select(&live, |l| l.from == i);
+                stack.extend(next.rev().map(|l| self.links[l].to))
+            }
+            return seen;
+        }
+    }
+}
 impl<'a> Frame<'a> {
     pub(super) async fn graph(
         &mut self,
@@ -129,6 +215,9 @@ impl<'a> Frame<'a> {
                             && (node.edges.is_empty()
                                 || node.edges.iter().any(|e| routes[e.from.0].passes(e, r)))
                     }));
+                    if let Some(walk) = g.walk.as_ref().filter(|w| w.gated[index]) {
+                        selected.retain(|&r| walk.reached(&g.nodes, &routes, r)[index])
+                    }
                     if let Some(join) = node.join.as_ref().filter(|_| !selected.is_empty()) {
                         let whole = !cx.mutable && !serial && all_rows.len() == n;
                         self.join(join, g, node, &routes, &selected, whole, cx)
@@ -143,6 +232,9 @@ impl<'a> Frame<'a> {
                 }
                 if !live.is_empty() {
                     self.receive(node, live, cx);
+                    if node.merges {
+                        self.data.retain(node.input)
+                    }
                     let view = history::Published {
                         graph: g,
                         routes: &routes,
@@ -178,7 +270,9 @@ impl<'a> Frame<'a> {
                             cx.observe(|d| d.records += active.len());
                             self.write(node.output, active, |data, r| {
                                 let value = match node.op {
-                                    Op::Call(_) => data.merged(node.value, r, None),
+                                    Op::Call(Child::Linked(ref g)) if !g.exports.is_empty() => {
+                                        data.merged(node.value, r, None)
+                                    }
                                     _ => data.at(node.value, r).materialize(),
                                 };
                                 node.transform(data, r, value).into()
@@ -380,11 +474,6 @@ impl<'a> Frame<'a> {
                 })
             }
         }
-        if !cx.mutable && node.op.assignments().is_some_and(|a| a.overlapping) {
-            self.write(node.input, live, |data, r| {
-                data.detached(node.input, r).into()
-            })
-        }
     }
     fn argument(&mut self, node: &Node, live: &[usize], cx: &mut Context) {
         let Some(select) = &node.select else { return };
@@ -414,8 +503,9 @@ impl<'a> Frame<'a> {
         {
             self.write(g.result, rows, |data, r| {
                 let mut result = Variable::empty_object();
+                let reached = g.walk.as_ref().map(|w| w.reached(&g.nodes, routes, r));
                 for id in &g.terminals {
-                    if routes[id.0].active(r) {
+                    if routes[id.0].active(r) && reached.as_ref().is_none_or(|seen| seen[id.0]) {
                         result = result.merge_clone(&data.at(g.nodes[id.0].output, r).materialize())
                     }
                 }
@@ -511,11 +601,18 @@ impl<'a> Frame<'a> {
                         || !(cx.mutable && self.data.column(s).is_some())
                             && self.data.flat(s, rows, None).len() == rows.len()
                 };
-                let normalize = g.exports.is_empty() && !settled(g.result);
-                if normalize {
-                    self.write(g.result, rows, |data, r| {
+                let whole = g.exports.is_empty();
+                if whole && !g.merged && !settled(g.result) {
+                    self.write(g.value, rows, |data, r| {
                         data.merged(g.result, r, None).into()
                     })
+                } else if whole && g.value != g.result {
+                    if !cx.mutable && self.data.forwards(g.value, g.result, rows) {
+                        self.data.forward(g.value, g.result);
+                        self.changed(g.value)
+                    } else {
+                        self.write(g.value, rows, |data, r| data.at(g.result, r))
+                    }
                 }
                 let present = |p: &Patch| !self.data.absent(p.value, rows);
                 if !g.exports.is_empty() && !g.exports.iter().any(present) {
@@ -711,26 +808,29 @@ impl<'a> Frame<'a> {
             self.changed(target);
         } else {
             cx.observe(|d| d.records += len);
-            let mut output = self.data.buffer();
-            let dst = output.values();
-            for (&r, range) in rows.iter().zip(offsets.windows(2)) {
-                if !self.live(r) {
-                    dst.push(Cell::Missing);
-                    continue;
-                }
-                let values = (range[0]..range[1]).map(|i| {
-                    let v = frame.data.at(node.value, i).materialize();
-                    if attrs.pass_through {
-                        frame.data.at(item, i).materialize().merge_clone(&v)
-                    } else {
-                        v
-                    }
-                });
-                let list = Variable::from_array(values.collect());
-                dst.push(node.transform(&self.data, r, list).into())
-            }
+            let lists: Vec<_> = (offsets.windows(2))
+                .map(|range| {
+                    let values = (range[0]..range[1]).map(|i| {
+                        let v = frame.data.at(node.value, i).materialize();
+                        if attrs.pass_through {
+                            frame.data.at(item, i).materialize().merge_clone(&v)
+                        } else {
+                            v
+                        }
+                    });
+                    Variable::from_array(values.collect())
+                })
+                .collect();
             if chained {
                 self.data.exchange_list(node.arg, &mut frame.data)
+            }
+            let mut output = self.data.buffer();
+            let dst = output.values();
+            for (&r, list) in rows.iter().zip(lists) {
+                dst.push(match self.live(r) {
+                    true => node.transform(&self.data, r, list).into(),
+                    false => Cell::Missing,
+                })
             }
             self.scatter(node.output, rows, output);
         }

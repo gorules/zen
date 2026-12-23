@@ -336,14 +336,7 @@ impl<'a> Frame<'a> {
                             matched[test_rows[k]] = false
                         }
                     }
-                    if cx.mutable {
-                        for k in 0..out.len() {
-                            let v = out.at(k);
-                            if v.is_record() || v.list_len().is_some() {
-                                out.replace(k, v.materialize().deep_clone().into())
-                            }
-                        }
-                    }
+                    out.detach(cx.mutable);
                     // Several fields normally share one active selection.
                     // Only a rejection or a first/collect transition changes it.
                     let subset = (test_rows.len() != rows.len()).then(|| {

@@ -268,17 +268,36 @@ pub(super) struct Visit {
     pub node: NodeId,
     pub after: Option<NodeId>,
 }
+pub(super) struct Link {
+    pub from: usize,
+    pub to: usize,
+    pub branch: Option<usize>,
+}
+pub(super) struct Walk {
+    pub links: Vec<Link>,
+    pub gated: Vec<bool>,
+}
 pub(super) struct Graph {
     pub span: Span,
     pub visits: Vec<Visit>,
+    pub walk: Option<Walk>,
     pub nodes: Vec<Node>,
     pub terminals: Vec<NodeId>,
+    pub merged: bool,
     pub result: Slot,
     pub value: Slot,
     pub exports: Vec<Patch>,
     pub straight: bool,
     pub history: bool,
     pub touched: Vec<Name>,
+}
+impl Graph {
+    pub fn output(&self, data: &Storage, row: usize, omit: Option<&[&str]>) -> Variable {
+        match self.merged {
+            true => data.read(self.result, row, omit).materialize(),
+            false => data.merged(self.result, row, omit),
+        }
+    }
 }
 impl Node {
     pub fn patched(&self) -> bool {
@@ -287,7 +306,10 @@ impl Node {
     pub fn carries(&self) -> bool {
         self.attrs.pass_through
             || matches!(&self.op, Op::Input(None) | Op::Output(None))
-            || matches!(&self.op, Op::Switch(s) if matches!(s.mode, Mode::Route | Mode::Routes))
+            || self.routes()
+    }
+    pub fn routes(&self) -> bool {
+        matches!(&self.op, Op::Switch(s) if matches!(s.mode, Mode::Route | Mode::Routes))
     }
     pub fn item_result(&self) -> Slot {
         if self.each.is_some() && self.patched() {
@@ -315,6 +337,7 @@ pub(super) struct Node {
     pub join: Option<Join>,
     pub publish: Publish,
     pub retain: bool,
+    pub merges: bool,
     pub changes: Option<Vec<Step>>,
     pub carried: bool,
     pub stepped: bool,

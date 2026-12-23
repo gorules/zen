@@ -273,6 +273,10 @@ impl<'a> ValueRef<'a> {
             _ => false,
         }
     }
+    pub(super) fn nullable(&self) -> bool {
+        let fields = self.fields();
+        fields.iter().any(|(_, v)| v.is_null() || v.nullable())
+    }
     pub fn merge(self, next: Self) -> Self {
         match next {
             Self::Missing => self,

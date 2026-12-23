@@ -447,13 +447,9 @@ impl<'a> Frame<'a> {
         let added = trail.absent.binary_search(&row).is_ok()
             && !field
                 .is_some_and(|path| matches!(Node::nested(input.clone(), path), Cell::Missing));
-        let overlapping = node.op.assignments().is_some_and(|list| list.overlapping);
         let passed = |i: usize| {
             let output = data.observe(g.nodes[i].output, row);
-            match overlapping {
-                true => output.equals(&input),
-                false => output.is_record() || output.list_len().is_some(),
-            }
+            output.is_record() || output.list_len().is_some()
         };
         if !rerouted
             && (consecutive
@@ -469,7 +465,7 @@ impl<'a> Frame<'a> {
             _ if added => false,
             [] => false,
             [only] => passed(*only),
-            many if !overlapping && many.iter().all(|&i| record(i)) => true,
+            many if many.iter().all(|&i| record(i)) => true,
             many => {
                 let outputs = many
                     .iter()

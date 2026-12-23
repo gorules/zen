@@ -496,7 +496,8 @@ impl<'a> Frame<'a> {
             let e = &node.edges[edge];
             routes[e.from.0].covers(e) || rows.iter().all(|&r| passes(edge, r))
         };
-        let shared = join.base.filter(|_| whole);
+        let free = |&base: &Slot| self.data.forwards(node.input, base, selected);
+        let shared = join.base.filter(|base| whole && free(base));
         if let Some(base) = shared {
             self.data.forward(node.input, base)
         }

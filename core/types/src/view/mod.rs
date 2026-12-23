@@ -385,7 +385,8 @@ impl<'a> ValueRef<'a> {
         }
     }
     /// Write one field of a result over this one. Null removes the field
-    /// and missing leaves it alone.
+    /// and missing leaves it alone. A record that nothing changes stays the
+    /// same object, and only that object keeps its nulls when merged again.
     pub fn merge(self, next: Self) -> Self {
         match next {
             Self::Missing => self,

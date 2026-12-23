@@ -1635,6 +1635,7 @@ impl<'a> Storage<'a> {
             .flat_map(|layer| &self.children[layer.index()])
             .filter(|c| self.active(**c, row) || self.patched[c.index()])
             .map(|&child| (child, &self.layout[child].step));
+        let mut kept = None;
         let mut fields = match base {
             Variable::Array(mut items) => {
                 let cells = Rc::make_mut(&mut items).get_mut();
@@ -1647,7 +1648,10 @@ impl<'a> Storage<'a> {
                 }
                 return Variable::Array(items).into();
             }
-            Variable::Object(fields) => Rc::unwrap_or_clone(fields).into_inner(),
+            Variable::Object(fields) => {
+                kept = (Rc::strong_count(&fields) > 1).then(|| fields.clone());
+                Rc::unwrap_or_clone(fields).into_inner()
+            }
             _ => VariableMap::with_capacity(self.children[s.index()].len()),
         };
         let mut present = !absent;
@@ -1660,6 +1664,7 @@ impl<'a> Storage<'a> {
             }
             match self.read(child, row, omit) {
                 ValueRef::Missing => {
+                    kept.take_if(|_| fields.get_str(key).is_some());
                     fields.remove_str(key);
                 }
                 v => {
@@ -1667,17 +1672,20 @@ impl<'a> Storage<'a> {
                     if hidden {
                         continue;
                     }
+                    let v = v.into();
+                    kept.take_if(|_| fields.get_str(key) != Some(&v));
                     if distinct {
-                        fields.append(key, v.into());
+                        fields.append(key, v);
                     } else {
-                        fields.insert_str(key, v.into());
+                        fields.insert_str(key, v);
                     }
                 }
             }
         }
-        match present {
-            true => Variable::from_object(fields).into(),
-            false => ValueRef::Missing,
+        match kept {
+            Some(same) => Variable::Object(same).into(),
+            None if present => Variable::from_object(fields).into(),
+            None => ValueRef::Missing,
         }
     }
 }

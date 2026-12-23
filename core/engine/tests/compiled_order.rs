@@ -278,7 +278,7 @@ impl Random {
     /// Nodes that write, wrap, repeat and join whatever the row holds. V1
     /// writes and ends in place, so nothing the row holds may reach a dotted
     /// key or two results more than once.
-    fn shapes(&mut self, joined: bool) -> Value {
+    fn shapes(&mut self, joined: bool, calls: Option<&[&str]>) -> Value {
         const VALUES: [&str; 14] = [
             "null",
             "1",
@@ -301,6 +301,7 @@ impl Random {
         let mut nodes = vec![Case::node("n0", "inputNode", json!({}))];
         let mut edges = vec![];
         for i in 1..size {
+            let call = calls.filter(|keys| !keys.is_empty() && self.below(2) == 0);
             let node = match self.below(6) {
                 0 => Case::switch(&id(i), "collect", &["type(a) == 'null'", "true"]),
                 1 if i > 2 && !joined => Case::node(&id(i), "outputNode", json!({})),
@@ -310,11 +311,11 @@ impl Random {
                             self.pick(&["a", "b", "k", "k.a", "b.k"][..if joined { 3 } else { 5 }]);
                         json!({"id": j.to_string(), "key": key, "value": self.pick(values)})
                     });
-                    // A node that changes nothing hands on the very object it got.
-                    let mark = json!({"id": "id", "key": id(i), "value": "1"});
-                    let fields: Value = fields.chain([mark]).collect();
+                    let fields: Value = fields.collect();
                     let looped = kind > 3;
                     let input = match (joined, looped) {
+                        _ if calls.is_some() && looped => "[{k: k}, {a: b, k: null}]",
+                        _ if calls.is_some() => self.pick(&["", "", "", "{k: b}"]),
                         (true, true) => {
                             self.pick(&["k", "k", "k", "[a, b]", "map(k ?? [], #)", "[k]"])
                         }
@@ -324,12 +325,18 @@ impl Random {
                     };
                     let output = self.pick(&["", "", "k", "k", "b.k"]);
                     let path = |path: &str| (!path.is_empty()).then(|| path.to_string());
-                    let content = json!({
-                        "expressions": fields, "passThrough": self.below(3) > 0,
+                    let mut content = json!({
+                        "passThrough": self.below(3) > 0,
                         "executionMode": if looped { "loop" } else { "single" },
                         "inputField": path(input), "outputPath": path(output),
                     });
-                    Case::node(&id(i), "expressionNode", content)
+                    if let Some(keys) = call {
+                        content["key"] = json!(self.pick(keys));
+                        Case::node(&id(i), "decisionNode", content)
+                    } else {
+                        content["expressions"] = fields;
+                        Case::node(&id(i), "expressionNode", content)
+                    }
                 }
             };
             nodes.push(node);
@@ -454,8 +461,95 @@ async fn random_shapes_repeat_and_merge_like_v1() {
     for seed in 1..4000u64 {
         let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let rows = [0; 3].map(|_| random.record(0));
-        Case::agrees(random.shapes(seed % 2 == 0), &rows).await
+        Case::agrees(random.shapes(seed % 2 == 0, None), &rows).await
     }
+}
+
+#[tokio::test]
+async fn random_nulls_cross_decisions_like_v1() {
+    for seed in 1..2000u64 {
+        let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let rows = [0; 3].map(|_| random.record(0));
+        let children =
+            json!({"c0": random.shapes(true, Some(&[])), "c1": random.shapes(true, Some(&[]))});
+        let main = random.shapes(true, Some(&["c0", "c1"]));
+        Case::calls_agree(main, &children, &rows).await
+    }
+}
+
+#[tokio::test]
+async fn steps_that_change_nothing_hand_on_what_they_got_like_v1() {
+    let table = json!({"passThrough": true, "hitPolicy": "first", "inputs": [], "rules": [],
+        "outputs": [{"id": "o", "field": "m"}]});
+    let steps = [
+        Case::node("s", "decisionTableNode", table),
+        Case::expression("s", "gone"),
+        Case::expression("s", "1"),
+    ];
+    let rows = [json!({"b": null}), json!({"b": 2, "q": null}), json!({})];
+    for step in steps {
+        let nodes = [
+            Case::node("i", "inputNode", json!({})),
+            step,
+            Case::expression("keys", "len(keys($root))"),
+        ];
+        let edges = [("i", "s"), ("i", "keys"), ("s", "keys")];
+        let joined = json!({"nodes": nodes, "edges": edges.map(|(a, b)| Case::edge(a, b, None))});
+        let call = json!({"key": "joined", "passThrough": true});
+        let nodes = [
+            Case::node("i", "inputNode", json!({})),
+            Case::node("c", "decisionNode", call),
+        ];
+        let main = json!({"nodes": nodes, "edges": [Case::edge("i", "c", None)]});
+        Case::agrees(joined.clone(), &rows).await;
+        Case::calls_agree(main, &json!({"joined": joined}), &rows).await
+    }
+}
+
+#[tokio::test]
+async fn rows_that_reach_a_join_later_leave_the_others_alone() {
+    let nodes = [
+        Case::node("i", "inputNode", json!({})),
+        Case::switch("s", "collect", &["a == null", "true"]),
+        Case::expression("b", "1"),
+        Case::expression("k", "$root"),
+        Case::expression("z", "2"),
+    ];
+    let edges = [
+        Case::edge("i", "s", None),
+        Case::edge("i", "b", None),
+        Case::edge("s", "k", Some(0)),
+        Case::edge("b", "k", None),
+        Case::edge("s", "z", Some(1)),
+    ];
+    let rows = [json!({"a": null}), json!({"a": 1})];
+    Case::agrees(json!({"nodes": nodes, "edges": edges}), &rows).await
+}
+
+#[tokio::test]
+async fn a_decision_adds_no_field_to_what_it_works_on() {
+    let source =
+        "export const handler = async (input) => { console.log(1); return { ...input, n: 1 }; };";
+    let call =
+        json!({"key": "split", "inputField": "none.x", "outputPath": "r", "passThrough": true});
+    let input = || Case::node("i", "inputNode", json!({}));
+    let main = json!({
+        "nodes": [input(), Case::expression("same", "a"), Case::node("c", "decisionNode", call),
+            Case::node("f", "functionNode", json!({"source": source}))],
+        "edges": [Case::edge("i", "same", None), Case::edge("same", "c", None), Case::edge("c", "f", None)],
+    });
+    let split = json!({
+        "nodes": [input(), Case::expression("x", "1"), Case::expression("y", "2"),
+            Case::node("end", "outputNode", json!({}))],
+        "edges": [Case::edge("i", "x", None), Case::edge("i", "y", None),
+            Case::edge("x", "end", None), Case::edge("y", "end", None)],
+    });
+    let rows = [
+        json!({"a": {"b": 1}}),
+        json!({"none": {"y": 1}}),
+        json!({"none": 3}),
+    ];
+    Case::calls_agree(main, &json!({"split": split}), &rows).await
 }
 
 #[tokio::test]

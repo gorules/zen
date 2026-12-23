@@ -179,6 +179,12 @@ impl Documents {
         let results = (0..rows.len()).map(|i| session.result(i).ok().map(|v| json!(v)));
         let untraced = self.results(graph.clone(), rows).await;
         assert_eq!(results.collect::<Vec<_>>(), untraced, "{graph}");
+        let mut alone = program.session();
+        for (row, expected) in rows.iter().zip(untraced) {
+            alone.run(row, Default::default()).await;
+            let result = alone.result(0).ok().map(|v| json!(v));
+            assert_eq!(result, expected, "{row} alone {graph}")
+        }
         let read = |(i, row): (usize, &Value)| {
             let text = session.trace(i).unwrap().as_str();
             let trace: Value = serde_json::from_str(text).unwrap();
@@ -206,8 +212,7 @@ fn bare(v: Value) -> Value {
 struct Random {
     state: u64,
     /// Whether decisions may hold JavaScript and call one that is only found
-    /// while they run. No sub-decision works on a missing field then, as that
-    /// adds the field to its input.
+    /// while they run.
     open: bool,
 }
 impl Random {
@@ -368,11 +373,7 @@ impl Random {
         };
         let mut content = own;
         if !matches!(kind, "switchNode" | "customNode" | "functionNode") {
-            let mut attributes = self.attributes();
-            let single = attributes["executionMode"] == "single";
-            if self.open && single && kind == "decisionNode" {
-                attributes["inputField"] = self.pick(&[None, Some("{a: b, r: r}")]).into()
-            }
+            let attributes = self.attributes();
             let fields = content.as_object_mut().unwrap();
             fields.extend(attributes.as_object().unwrap().clone())
         }

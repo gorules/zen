@@ -13,7 +13,7 @@ pub(super) struct Dates;
 impl Dates {
     pub fn date(value: &Arg, zone: Option<Tz>, env: &Env) -> VmDate {
         match value {
-            Arg::Absent => VmDate::at(env.now()),
+            Arg::Absent => VmDate::at(env.now(), env.timezone()),
             _ => Moment::of(value, zone, env),
         }
     }
@@ -74,13 +74,19 @@ impl Dates {
         date.0.map(|_| date.is_same(&day, Some(DurationUnit::Day)))
     }
     pub fn is_yesterday(date: &VmDate, env: &Env) -> Option<bool> {
-        Self::is_day(date, VmDate::at(env.now()).sub(Duration::day()))
+        Self::is_day(
+            date,
+            VmDate::at(env.now(), env.timezone()).sub(Duration::day()),
+        )
     }
     pub fn is_today(date: &VmDate, env: &Env) -> Option<bool> {
-        Self::is_day(date, VmDate::at(env.now()))
+        Self::is_day(date, VmDate::at(env.now(), env.timezone()))
     }
     pub fn is_tomorrow(date: &VmDate, env: &Env) -> Option<bool> {
-        Self::is_day(date, VmDate::at(env.now()).add(Duration::day()))
+        Self::is_day(
+            date,
+            VmDate::at(env.now(), env.timezone()).add(Duration::day()),
+        )
     }
 }
 

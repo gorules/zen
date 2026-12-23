@@ -54,7 +54,6 @@ impl Program {
             children: Cache::default(),
         });
         Ok(Self {
-            runtime: RuntimeOptions::default(),
             code: linker.code,
             sites: linker.sites,
             modules,

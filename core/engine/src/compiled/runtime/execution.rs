@@ -46,7 +46,10 @@ impl<'a> Frame<'a> {
                 let code = cx.code[e.id.0].as_ref().expect("linked code");
                 let whole = Default::default();
                 let records;
-                let mut bound = code.link(map, &self.data).with_context(cx.evaluation);
+                let mut bound = code
+                    .link(map, &self.data)
+                    .with_context(cx.evaluation)
+                    .with_origins(&self.origins);
                 if let Some(bindings) = &e.records {
                     records = history::Records {
                         bindings,

@@ -2,6 +2,7 @@ use crate::loader::{DynamicLoader, NoopLoader};
 use crate::nodes::custom::{DynamicCustomNode, NoopCustomNode};
 use crate::nodes::decision_table::index::TableIndex;
 use crate::nodes::function::http_handler::DynamicHttpHandler;
+use crate::nodes::function::replay::Evaluation;
 use crate::nodes::function::v2::function::{Function, FunctionConfig};
 use crate::nodes::function::v2::module::console::ConsoleListener;
 use crate::nodes::function::v2::module::http::listener::HttpListener;
@@ -10,6 +11,7 @@ use crate::nodes::validator_cache::ValidatorCache;
 use anyhow::Context;
 use std::cell::OnceCell;
 use std::sync::Arc;
+use zen_expression::context::{system_timezone, Timezone};
 use zen_expression::OpcodeCache;
 
 /// This is created on every graph evaluation
@@ -21,6 +23,7 @@ pub struct NodeHandlerExtensions {
     pub(crate) custom_node: DynamicCustomNode,
     pub(crate) http_handler: DynamicHttpHandler,
     pub(crate) limited: bool,
+    pub(crate) evaluation: Evaluation,
     pub(crate) compiled_cache: Option<Arc<OpcodeCache>>,
     pub(crate) stripped_functions: Option<Arc<ahash::HashMap<Arc<str>, Arc<str>>>>,
     pub(crate) dt_indexes: Option<Arc<ahash::HashMap<Arc<str>, TableIndex>>>,
@@ -39,6 +42,7 @@ impl Default for NodeHandlerExtensions {
             dt_indexes: None,
             http_handler: None,
             limited: false,
+            evaluation: None,
         }
     }
 }
@@ -65,6 +69,11 @@ impl NodeHandlerExtensions {
             })
             .await
             .context("Failed to create function")
+    }
+
+    pub(crate) fn timezone(&self) -> Timezone {
+        let evaluation = self.evaluation.as_ref();
+        evaluation.map_or_else(system_timezone, |e| e.timezone)
     }
 
     pub fn validator_cache(&self) -> &ValidatorCache {

@@ -315,11 +315,11 @@ impl<'a> Runner<'a> {
                 let id = reader.entry(b.physical(i));
                 if let Some(id) = id.filter(|&id| id < entries.len()) {
                     return *self.dictionary[id].get_or_insert_with(|| {
-                        Kernel::equal(&entries.at(id), &c.literal) ^ negate
+                        Kernel::equal(&entries.at(id), &c.literal, self.timezone) ^ negate
                     });
                 }
             }
-            Kernel::equal(&a.at(b, i), &c.at(b, i)) ^ negate
+            Kernel::equal(&a.at(b, i), &c.at(b, i), self.timezone) ^ negate
         }))
     }
     pub(super) fn columns(&mut self, b: &Bound<'_, 'a>, block: &Block) {
@@ -403,7 +403,15 @@ impl<'a> Runner<'a> {
                     let (dst, src) = self.vectors.split_at_mut(d + 1);
                     let nums = |r: Reg| src[r.index() - d - 1].numbers(b);
                     if let (Some(a), Some(c)) = (nums(*x), nums(*y)) {
-                        if Numbers::run(*kind, a, c, domain, &mut dst[d].output, &mut self.faults) {
+                        if Numbers::run(
+                            *kind,
+                            a,
+                            c,
+                            self.timezone,
+                            domain,
+                            &mut dst[d].output,
+                            &mut self.faults,
+                        ) {
                             continue;
                         }
                     }
@@ -458,10 +466,12 @@ impl<'a> Runner<'a> {
                     if let Some(stats) = &mut self.stats {
                         stats.scalar_cells += 1
                     }
-                    Kernel::binary(kind, &a.at(b, i), &c.at(b, i)).unwrap_or_else(|e| {
-                        self.faults.set(i, e);
-                        Cell::Missing
-                    })
+                    Kernel::binary(kind, &a.at(b, i), &c.at(b, i), self.timezone).unwrap_or_else(
+                        |e| {
+                            self.faults.set(i, e);
+                            Cell::Missing
+                        },
+                    )
                 });
                 self.vectors[d].output = output;
                 continue;

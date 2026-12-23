@@ -5,6 +5,7 @@ use zen_expression::functions::{
     MethodRegistry,
 };
 use zen_expression::lane::*;
+use zen_expression::context::system_timezone;
 use zen_expression::{compile_expression, DateValue, Variable};
 
 const VALUES: &[&str] = &[
@@ -104,7 +105,7 @@ impl Value {
         all.extend(Self::list(DATES));
         all.push(Self {
             source: None,
-            variable: DateValue::from_text("2024-05-05").unwrap(),
+            variable: DateValue::from_text("2024-05-05", system_timezone()).unwrap(),
             missing: false,
         });
         all.push(Self {

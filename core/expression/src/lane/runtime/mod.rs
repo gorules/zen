@@ -7,9 +7,11 @@ use super::compiler::{Block, Branch, Lookup, Op, Reg};
 use super::kernels::{Kernel, Result};
 use super::{Column, Mapping, Output, Program, Slot, ValueRef as Cell, View};
 use super::{EvaluationContext, RuntimeOptions, Selection};
+use crate::context::Timezone;
 use crate::lane::builtins::{Arg, Input, Items, Scratch};
 use crate::lexer::LogicalOperator as L;
 use crate::variable::VariableMap;
+use crate::vm::date::system_timezone;
 use crate::{IsolateError, Variable};
 pub use bind::{Bound, Projection, Records};
 pub(super) use columns::Vector;
@@ -103,6 +105,7 @@ struct Arm<'a> {
 #[derive(Default)]
 pub struct Runner<'a> {
     implicit: Option<EvaluationContext>,
+    timezone: Timezone,
     cells: Vec<Cell<'a>>,
     vectors: Vec<Vector<'a>>,
     locals: Vec<(bool, Vector<'a>)>,
@@ -138,6 +141,7 @@ impl<'a> Runner<'a> {
     fn begin_run(&mut self, b: &Bound<'_, 'a>) {
         self.implicit =
             (b.evaluation.is_none() && b.program.clock).then(|| RuntimeOptions::default().start());
+        self.timezone = b.evaluation.map_or_else(system_timezone, |e| e.timezone);
         self.cells.resize(b.program.count, Cell::Missing);
         self.faults.clear();
     }
@@ -268,6 +272,9 @@ impl<'a> Runner<'a> {
         i: usize,
     ) -> std::result::Result<Cell<'a>, IsolateError> {
         self.row.reset(b, i);
+        if let Some(evaluation) = b.evaluation.filter(|_| b.program.draws()) {
+            evaluation.enter(b.origin(i))
+        }
         if let Some(s) = b.program.dollar {
             if matches!(
                 self.row.read(b, s, super::compiler::Lookup::Env)?,
@@ -321,7 +328,7 @@ impl<'a> Runner<'a> {
                     .ok_or_else(|| Kernel::unsupported("Negate"))?,
             ),
             Op::Not(a) => Cell::Bool(!Kernel::boolean(get(*a), "Not")?),
-            Op::Binary(op, a, c) => Kernel::binary(*op, get(*a), get(*c))?,
+            Op::Binary(op, a, c) => Kernel::binary(*op, get(*a), get(*c), self.timezone)?,
             Op::Interval(l, r, a, c) => Kernel::interval(*l, *r, get(*a), get(*c))?,
             Op::LastIndex(a) => {
                 let len = Items::len(&Arg::Fixed(get(*a)));
@@ -358,7 +365,7 @@ impl<'a> Runner<'a> {
                     _ => call.row(&inputs, &env)?,
                 }
             }
-            Op::Within(a, test, op) => Kernel::within(*op, get(*a), test)?,
+            Op::Within(a, test, op) => Kernel::within(*op, get(*a), test, self.timezone)?,
             Op::Branch(test, branch) => {
                 let v = get(*test);
                 let chosen = match branch.as_ref() {

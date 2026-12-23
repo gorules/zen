@@ -325,7 +325,7 @@ impl From<&InternalFunction> for Rc<dyn FunctionDefinition> {
 
 pub(crate) mod imp {
     use crate::functions::arguments::Arguments;
-    use crate::vm::date::DynamicVariableExt;
+    use crate::vm::date::{system_timezone, utc_now, DynamicVariableExt};
     use crate::vm::VmDate;
     use crate::{Variable as V, Variable};
     use anyhow::{anyhow, Context};
@@ -629,7 +629,7 @@ pub(crate) mod imp {
             .filter(|n| *n >= 0)
             .context("Invalid upper range")?;
 
-        let random_number = args.draw(0..=upper_range);
+        let random_number = fastrand::i64(0..=upper_range);
         Ok(V::Number(Decimal::from(random_number)))
     }
 
@@ -846,9 +846,9 @@ pub(crate) mod imp {
                     (V::String(a), V::String(b)) => a == b,
                     (V::Bool(a), V::Bool(b)) => a == b,
                     (V::Null, V::Null) => true,
-                    (V::Dynamic(d), other) | (other, V::Dynamic(d)) => {
-                        d.as_date().is_some_and(|d| d.matches(other))
-                    }
+                    (V::Dynamic(d), other) | (other, V::Dynamic(d)) => d
+                        .as_date()
+                        .is_some_and(|d| d.matches(other, system_timezone())),
                     _ => false,
                 })
             }
@@ -943,8 +943,8 @@ pub(crate) mod imp {
             .transpose()?;
 
         let date_time = match provided {
-            Some(v) => VmDate::new_at(v.clone(), tz, || args.now()),
-            None => VmDate::at(args.now()),
+            Some(v) => VmDate::new_at(v.clone(), tz, utc_now),
+            None => VmDate::at(utc_now(), system_timezone()),
         };
 
         Ok(V::Dynamic(Rc::new(date_time)))

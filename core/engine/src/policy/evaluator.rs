@@ -118,7 +118,7 @@ impl EvalArtifact {
 
         let input = self
             .input_schema
-            .convert_dates(&req.input)
+            .convert_dates(&req.input, zen_expression::context::system_timezone())
             .unwrap_or_else(|| req.input.clone());
         self.validate_request(req, &input)?;
 

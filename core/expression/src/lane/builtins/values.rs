@@ -1,6 +1,7 @@
 use super::adapter::Lane;
 use super::argument::{Arg, Env, List};
 use super::Fail;
+use crate::context::Timezone;
 use crate::functions::internal::imp::NumberSum;
 use crate::lane::{kernels::Kernel, ValueRef as Cell};
 use crate::variable::Symbol;
@@ -224,19 +225,20 @@ impl Items {
         len.map(|n| n as i64)
             .ok_or_else(|| format!("Cannot determine len of type {}", value.type_name()).into())
     }
-    fn holds(item: &Arg, other: &Arg) -> bool {
+    fn holds(item: &Arg, other: &Arg, zone: Timezone) -> bool {
         for (value, against) in [(item, other), (other, item)] {
             if value.dynamic() {
                 return value
                     .date()
-                    .is_some_and(|date| date.matches(&against.variable()));
+                    .is_some_and(|date| date.matches(&against.variable(), zone));
             }
         }
-        matches!((item.cell(), other.cell()), (Some(a), Some(b)) if Kernel::equal(a, b))
+        matches!((item.cell(), other.cell()), (Some(a), Some(b)) if Kernel::equal(a, b, zone))
     }
-    pub(super) fn contains(value: &Arg, other: &Arg) -> Result<bool, Fail> {
+    pub(super) fn contains(value: &Arg, other: &Arg, env: &Env) -> Result<bool, Fail> {
         if let Some(items) = List::of(value) {
-            return Ok(items.iter().any(|item| Self::holds(&item, other)));
+            let zone = env.timezone();
+            return Ok(items.iter().any(|item| Self::holds(&item, other, zone)));
         }
         let (Some(text), Some(part)) = (value.text(), other.text()) else {
             let (a, b) = (value.type_name(), other.type_name());

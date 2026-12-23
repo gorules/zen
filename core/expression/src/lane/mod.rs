@@ -4,7 +4,7 @@ mod compiler;
 mod kernels;
 mod runtime;
 
-pub use crate::functions::arguments::{EvaluationContext, RuntimeOptions};
+pub use crate::context::{EvaluationContext, RuntimeOptions};
 pub use compiler::{
     Access, DecimalRange, Dependency, ExpressionStep, Facts, Literal, Program, Test,
 };

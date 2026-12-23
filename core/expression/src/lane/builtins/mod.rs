@@ -82,7 +82,7 @@ impl Call {
     fn internal(function: F) -> Box<dyn Builtin> {
         match function {
             F::Len => Typed::<(&Arg,), _, _>::new(Items::len),
-            F::Contains => Typed::<(&Arg, &Arg), _, _>::new(Items::contains),
+            F::Contains => Typed::<(&Arg, &Arg, &Env), _, _>::new(Items::contains),
             F::Flatten => Typed::<(List,), _, _>::new(Items::flatten),
             F::Merge => Typed::<(List,), _, _>::new(Items::merge),
             F::MergeDeep => Typed::<(List,), _, _>::new(Items::merge_deep),

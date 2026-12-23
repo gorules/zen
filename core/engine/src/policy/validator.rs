@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use ahash::{HashMap, HashMapExt, HashSet};
+use zen_expression::context::Timezone;
 use zen_expression::variable::Variable;
 use zen_types::view::ValueRef;
 
@@ -81,28 +82,51 @@ impl InputSchema {
     /// primitives. Irregular cells, dates and relationships use the validator.
     pub(crate) fn accepts_columns(&self, columns: &zen_types::view::Columns<'_>) -> bool {
         use zen_types::view::Column;
-        fn valid(schema:&InputSchema,c:&zen_types::view::Columns<'_>,p:&Property,depth:usize)->bool{
-            let Some(field)=c.get(&p.name) else{return true};
-            if depth>=MAX_RECURSION_DEPTH || field.len()!=c.len(){return false}
-            let field=match (p.array,field) {
-                (true,Column::List(o,items)) if o.first()==Some(&0) && o.last()==Some(&items.len()) && o.windows(2).all(|w|w[0]<=w[1])=>*items,
-                (true,_)=>return false,
-                (false,c)=>c,
+        fn valid(
+            schema: &InputSchema,
+            c: &zen_types::view::Columns<'_>,
+            p: &Property,
+            depth: usize,
+        ) -> bool {
+            let Some(field) = c.get(&p.name) else {
+                return true;
             };
-            match (&p.kind,field) {
-                (PropertyTypeIr::Boolean,Column::Bool(_))|(PropertyTypeIr::Number,Column::I64(_)|Column::Decimal(_))|(PropertyTypeIr::String,Column::Text(_))=>true,
-                (PropertyTypeIr::Relationship{target},Column::Struct(child))=>schema.entities.get(target).is_some_and(|m|m.properties.iter().all(|p|valid(schema,child,p,depth+1))),
-                _=>false
+            if depth >= MAX_RECURSION_DEPTH || field.len() != c.len() {
+                return false;
+            }
+            let field = match (p.array, field) {
+                (true, Column::List(o, items))
+                    if o.first() == Some(&0)
+                        && o.last() == Some(&items.len())
+                        && o.windows(2).all(|w| w[0] <= w[1]) =>
+                {
+                    *items
+                }
+                (true, _) => return false,
+                (false, c) => c,
+            };
+            match (&p.kind, field) {
+                (PropertyTypeIr::Boolean, Column::Bool(_))
+                | (PropertyTypeIr::Number, Column::I64(_) | Column::Decimal(_))
+                | (PropertyTypeIr::String, Column::Text(_)) => true,
+                (PropertyTypeIr::Relationship { target }, Column::Struct(child)) => {
+                    schema.entities.get(target).is_some_and(|m| {
+                        m.properties
+                            .iter()
+                            .all(|p| valid(schema, child, p, depth + 1))
+                    })
+                }
+                _ => false,
             }
         }
         self.ref_targets.is_empty()
-            && self.globals.values().all(|p| valid(self,columns, p,0))
+            && self.globals.values().all(|p| valid(self, columns, p, 0))
             && self.roots.iter().all(|name| match columns.get(name) {
                 None => true,
-                Some(Column::Struct(c)) if c.len()==columns.len() => self
+                Some(Column::Struct(c)) if c.len() == columns.len() => self
                     .entities
                     .get(name)
-                    .is_some_and(|m| m.properties.iter().all(|p| valid(self,c, p,1))),
+                    .is_some_and(|m| m.properties.iter().all(|p| valid(self, c, p, 1))),
                 _ => false,
             })
     }
@@ -223,26 +247,32 @@ impl InputSchema {
 }
 
 impl InputSchema {
-    pub(crate) fn convert_dates(&self, input: &Variable) -> Option<Variable> {
+    pub(crate) fn convert_dates(&self, input: &Variable, zone: Timezone) -> Option<Variable> {
         DeclaredDates::rewrite_fields(input, |key, value| {
             if self.ref_targets.contains(key) {
-                DeclaredDates::rewrite_items(value, |item| self.convert_entity(item, key, 0))
+                DeclaredDates::rewrite_items(value, |item| self.convert_entity(item, key, 0, zone))
             } else if self.roots.contains(key) {
-                self.convert_entity(value, key, 0)
+                self.convert_entity(value, key, 0, zone)
             } else {
-                self.convert_property(value, self.globals.get(key)?, 0)
+                self.convert_property(value, self.globals.get(key)?, 0, zone)
             }
         })
     }
 
-    fn convert_entity(&self, value: &Variable, entity: &str, depth: usize) -> Option<Variable> {
+    fn convert_entity(
+        &self,
+        value: &Variable,
+        entity: &str,
+        depth: usize,
+        zone: Timezone,
+    ) -> Option<Variable> {
         if depth >= MAX_RECURSION_DEPTH {
             return None;
         }
         let model = self.entities.get(entity)?;
         DeclaredDates::rewrite_fields(value, |key, child| {
             let property = model.properties.iter().find(|p| *p.name == *key)?;
-            self.convert_property(child, property, depth + 1)
+            self.convert_property(child, property, depth + 1, zone)
         })
     }
 
@@ -251,14 +281,15 @@ impl InputSchema {
         value: &Variable,
         property: &Property,
         depth: usize,
+        zone: Timezone,
     ) -> Option<Variable> {
         let convert_one = |item: &Variable| match &property.kind {
             PropertyTypeIr::Date => match item {
-                Variable::String(text) => zen_expression::DateValue::from_text(text),
+                Variable::String(text) => zen_expression::DateValue::from_text(text, zone),
                 _ => None,
             },
             PropertyTypeIr::Relationship { target } if self.entities.contains_key(target) => {
-                self.convert_entity(item, target, depth)
+                self.convert_entity(item, target, depth, zone)
             }
             _ => None,
         };

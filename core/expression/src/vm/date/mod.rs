@@ -80,25 +80,25 @@ impl From<Option<DateTime<Tz>>> for VmDate {
 }
 
 impl VmDate {
-    pub fn at(now: DateTime<Utc>) -> Self {
-        Self::from(Some(now.with_timezone(&helper::tz())))
+    pub fn at(now: DateTime<Utc>, zone: Tz) -> Self {
+        Self::from(Some(now.with_timezone(&zone)))
     }
 
-    pub fn from_text(text: &str) -> Option<Self> {
-        helper::parse_text(text)
+    pub fn from_text(text: &str, zone: Tz) -> Option<Self> {
+        helper::parse_text_in(text, zone)
             .map(|date_time| Self(Some(date_time), Some(Rc::from(text)), OnceCell::new()))
     }
 
-    pub fn coerce(value: &Variable) -> Option<Self> {
+    pub fn coerce(value: &Variable, zone: Tz) -> Option<Self> {
         match value {
             Variable::Dynamic(d) => d.as_date().cloned(),
-            Variable::String(text) => Self::from_text(text),
+            Variable::String(text) => Self::from_text(text, zone),
             _ => None,
         }
     }
 
     pub fn parses(text: &str) -> bool {
-        helper::parse_text(text).is_some()
+        helper::parse_text_in(text, system_timezone()).is_some()
     }
 
     pub fn source(&self) -> Option<&str> {
@@ -114,8 +114,8 @@ impl VmDate {
         value
     }
 
-    pub fn matches(&self, other: &Variable) -> bool {
-        self.0.is_some() && Self::coerce(other).is_some_and(|other| other == *self)
+    pub fn matches(&self, other: &Variable, zone: Tz) -> bool {
+        self.0.is_some() && Self::coerce(other, zone).is_some_and(|other| other == *self)
     }
 
     /// Create a new VmDate from the current time
@@ -263,7 +263,7 @@ mod helper {
     use std::str::FromStr;
     use std::sync::OnceLock;
 
-    pub(super) fn tz() -> Tz {
+    pub fn tz() -> Tz {
         static CACHED_TZ: OnceLock<Tz> = OnceLock::new();
 
         *CACHED_TZ.get_or_init(|| {
@@ -386,7 +386,7 @@ mod helper {
         }
     }
 
-    fn parse_text_in(value: &str, tz: Tz) -> Option<DateTime<Tz>> {
+    pub fn parse_text_in(value: &str, tz: Tz) -> Option<DateTime<Tz>> {
         parse_plain(value, tz).or_else(|| parse_formats(value, tz))
     }
 
@@ -416,10 +416,6 @@ mod helper {
                 (naive.year().abs() <= 9999).then(|| resolve_local(naive, tz))?
             }
         }
-    }
-
-    pub fn parse_text(value: &str) -> Option<DateTime<Tz>> {
-        parse_text_in(value, tz())
     }
 
     pub fn parse_date(
@@ -756,6 +752,8 @@ impl DynamicVariableExt for dyn DynamicVariable {
         self.as_any().downcast_ref::<VmDate>()
     }
 }
+
+pub use helper::tz as system_timezone;
 
 pub(crate) fn utc_now() -> DateTime<Utc> {
     static CURRENT_DATE_VALUE: OnceLock<Option<DateTime<Utc>>> = OnceLock::new();

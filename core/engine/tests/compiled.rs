@@ -2247,10 +2247,10 @@ async fn a_bare_loop_result_keeps_merge_precedence_in_both_edge_orders() {
 
 #[tokio::test]
 async fn frozen_instant_batches_nested_date_calls_and_preserves_ordered_draws() {
-    use zen_engine::compiled::RuntimeOptions;
-    let settings = RuntimeOptions {
+    let settings = EvaluationOptions {
         now: Some("2024-01-01T01:02:03Z".parse().unwrap()),
         seed: Some(41),
+        ..Default::default()
     };
     let loader = Arc::new(MemoryLoader::default());
     loader.add(
@@ -2281,8 +2281,9 @@ async fn frozen_instant_batches_nested_date_calls_and_preserves_ordered_draws() 
     let selected = View::from(&data[..]).select(&[1, 0, 0]);
     let mut session = plan.session();
     session.enable_diagnostics(true);
-    for opts in [traced(), Default::default()] {
-        session.run_with(selected, opts, settings).await;
+    for trace in [true, false] {
+        let opts = EvaluationOptions { trace, ..settings };
+        session.run(selected, opts).await;
         assert_eq!(session.diagnostics().unwrap().widths(), [4, 4]);
         assert_eq!(json!(session.result(0).unwrap()), json!({"groups":[]}));
         for i in 1..3 {
@@ -2300,15 +2301,20 @@ async fn frozen_instant_batches_nested_date_calls_and_preserves_ordered_draws() 
     ]}))).prepare().await.unwrap();
     let rows = vec![json!({}); 5];
     let mut run = p.session();
-    let sequence = zen_expression::lane::Program::standard("map(xs, rand(99999))")
-        .unwrap()
-        .evaluate_with(&json!({"xs":[1,2,3,4,5,6,7,8,9,10]}), settings)
-        .unwrap()
-        .to_value();
-    for opts in [Default::default(), traced(), traced()] {
-        run.run_with(&rows, opts, settings).await;
+    let draws = |row: u64| {
+        let options = zen_expression::lane::RuntimeOptions {
+            seed: Some(41 + row),
+            ..Default::default()
+        };
+        let pair = zen_expression::lane::Program::standard("[rand(99999), rand(99999)]").unwrap();
+        pair.evaluate_with(&json!({}), options).unwrap().to_value()
+    };
+    for trace in [false, true, true] {
+        let opts = EvaluationOptions { trace, ..settings };
+        run.run(&rows, opts).await;
         for i in 0..5 {
-            let expected = json!({"a":sequence[2*i],"b":sequence[2*i+1],"now":1704070923000i64});
+            let pair = draws(i as u64);
+            let expected = json!({"a":pair[0],"b":pair[1],"now":1704070923000i64});
             assert_eq!(json!(run.result(i).unwrap()), expected);
             if opts.trace {
                 assert_eq!(
@@ -2318,27 +2324,29 @@ async fn frozen_instant_batches_nested_date_calls_and_preserves_ordered_draws() 
             }
         }
     }
-    let other = RuntimeOptions {
+    let other = EvaluationOptions {
         now: Some("2025-01-01T00:00:00Z".parse().unwrap()),
         seed: Some(42),
+        ..Default::default()
     };
-    run.run_with(&rows, Default::default(), other).await;
+    run.run(&rows, other).await;
     let changed = json!(run.result(0).unwrap());
-    assert_ne!(changed["a"], sequence[0]);
+    assert_ne!(changed["a"], draws(0)[0]);
     assert_eq!(changed["now"], 1735689600000i64);
     let v = p
-        .evaluate_with(json!({}).into(), Default::default(), settings)
+        .evaluate(json!({}).into(), settings)
         .await
         .unwrap();
-    assert_eq!(json!(v.result)["a"], sequence[0]);
+    assert_eq!(json!(v.result)["a"], draws(0)[0]);
 }
 
 #[tokio::test]
 async fn replay_settings_survive_dynamic_child_and_policy_imports() {
-    use zen_engine::{compiled::RuntimeOptions, loader::ClosureLoader};
-    let opts = RuntimeOptions {
+    use zen_engine::loader::ClosureLoader;
+    let opts = EvaluationOptions {
         now: Some("2025-01-01T00:00:00Z".parse().unwrap()),
         seed: Some(71),
+        ..Default::default()
     };
     let child = Arc::new(DecisionContent::Graph(Arc::new(expression(
         "d().timestamp() + rand(99)",
@@ -2354,12 +2362,26 @@ async fn replay_settings_survive_dynamic_child_and_policy_imports() {
         .unwrap();
     let input = vec![json!({"person":{"age":1}}); 3];
     let mut run = p.session();
-    let seq = zen_expression::lane::Program::standard("map(xs, d().timestamp() + rand(99))")
-        .unwrap()
-        .evaluate_with(&json!({"xs":[1,2,3]}), opts)
-        .unwrap()
-        .to_value();
-    run.run_with(&input, traced(), opts).await;
+    let expression = zen_expression::lane::Program::standard("d().timestamp() + rand(99)").unwrap();
+    let seq = [71, 72, 73].map(|seed| {
+        let options = zen_expression::lane::RuntimeOptions {
+            now: opts.now,
+            seed: Some(seed),
+            ..Default::default()
+        };
+        expression
+            .evaluate_with(&json!({}), options)
+            .unwrap()
+            .to_value()
+    });
+    run.run(
+        &input,
+        EvaluationOptions {
+            trace: true,
+            ..opts
+        },
+    )
+    .await;
     for i in 0..3 {
         assert_eq!(json!(run.result(i).unwrap())["cost"], seq[i])
     }
@@ -2376,13 +2398,11 @@ async fn replay_settings_survive_dynamic_child_and_policy_imports() {
     ] {
         loader.add(key, serde_json::from_value::<DecisionContent>(doc).unwrap());
     }
-    let engine = DecisionEngine::default()
-        .with_loader(loader)
-        .with_runtime_options(opts);
+    let engine = DecisionEngine::default().with_loader(loader);
     let p = engine.prepare("main", &["person.b".into()]).await.unwrap();
     let mut run = p.session();
-    for evaluation in [traced(), Default::default()] {
-        run.run(&input, evaluation).await;
+    for trace in [true, false] {
+        run.run(&input, EvaluationOptions { trace, ..opts }).await;
         for i in 0..3 {
             assert_eq!(
                 json!(run.result(i).unwrap())["person"]["b"],
@@ -2390,60 +2410,6 @@ async fn replay_settings_survive_dynamic_child_and_policy_imports() {
             );
         }
     }
-}
-
-#[tokio::test]
-async fn engine_runtime_defaults_are_inherited_and_overrides_are_local() {
-    use zen_engine::RuntimeOptions;
-    let fixed = RuntimeOptions {
-        now: Some("2025-01-01T00:00:00Z".parse().unwrap()),
-        seed: Some(41),
-    };
-    let alternate = RuntimeOptions {
-        now: Some("2025-02-01T00:00:00Z".parse().unwrap()),
-        seed: Some(42),
-    };
-    let row = json!({});
-    let source = "d().timestamp() + rand(99)";
-    let expr = zen_expression::lane::Program::standard(source).unwrap();
-    let expected = expr.evaluate_with(&row, fixed).unwrap().to_value();
-    let other = expr.evaluate_with(&row, alternate).unwrap().to_value();
-    assert_ne!(expected, other);
-    let loader = Arc::new(MemoryLoader::default());
-    loader.add("price", expression(source));
-    let engine = DecisionEngine::default()
-        .with_runtime_options(fixed)
-        .with_loader(loader)
-        .with_version(Version::V2);
-    let response = engine.evaluate("price", (&row).into()).await.unwrap();
-    assert_eq!(json!(response.result)["cost"], expected);
-    let serialized = engine
-        .evaluate_serialized("price", (&row).into(), Default::default())
-        .await
-        .unwrap();
-    assert_eq!(serialized["result"]["cost"], expected);
-    let decision = engine.get_decision("price").await.unwrap().unwrap();
-    let plan = decision.prepare_with_steps().await.unwrap();
-    let mut session = plan.session();
-    session.run_with(&row, traced(), alternate).await;
-    assert_eq!(json!(session.result(0).unwrap())["cost"], other);
-    session.run(&row, Default::default()).await;
-    assert_eq!(json!(session.result(0).unwrap())["cost"], expected);
-    drop(session);
-    let response = plan
-        .with_runtime_options(alternate)
-        .evaluate((&row).into(), Default::default())
-        .await
-        .unwrap();
-    assert_eq!(json!(response.result)["cost"], other);
-    let response = decision
-        .with_runtime_options(alternate)
-        .evaluate((&row).into())
-        .await
-        .unwrap();
-    assert_eq!(json!(response.result)["cost"], other);
-    let response = engine.evaluate("price", row.into()).await.unwrap();
-    assert_eq!(json!(response.result)["cost"], expected);
 }
 
 async fn agrees_with_v1(decision: &Decision, rows: &[Value]) {

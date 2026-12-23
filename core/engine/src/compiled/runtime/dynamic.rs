@@ -187,8 +187,8 @@ impl Frame<'_> {
         };
         let mut out = self.data.buffer();
         let mut f = Frame::new(&plan.slots);
-        f.reset(rows.len(), cx.options.trace);
-        f.instrument(cx);
+        f.start_child(rows.len(), cx);
+        f.descend(self, rows.iter().copied(), cx);
         let from = node.each.map_or(node.arg, |e| e.item);
         // Resolved plans borrow the caller's live view until this invocation
         // returns. Resolve mutable aliases before crossing a host boundary.
@@ -228,7 +228,7 @@ impl Frame<'_> {
                 plan.host
                     .as_ref()
                     .expect("child extensions")
-                    .extensions(req.function_runtime.clone())
+                    .extensions(req.function_runtime.clone(), cx.evaluation)
             }),
             options: cx.options,
             realm: &mut realm,

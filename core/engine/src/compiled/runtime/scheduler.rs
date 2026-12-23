@@ -565,9 +565,11 @@ impl<'a> Frame<'a> {
                     let Cell::Owned(v) = self.data.at(node.value, r) else {
                         continue;
                     };
-                    if let Some(value) =
-                        crate::nodes::input::dates::DeclaredDates::prepare(&v, None)
-                    {
+                    if let Some(value) = crate::nodes::input::dates::DeclaredDates::prepare(
+                        &v,
+                        None,
+                        cx.evaluation.timezone,
+                    ) {
                         changes.push(r);
                         values.push(value.into())
                     }
@@ -708,13 +710,14 @@ impl<'a> Frame<'a> {
                 offsets.push(values.len());
             }
         }
-        if node.needs_history {
+        if node.needs_history || cx.options.seed.is_some() {
             for (&r, &end) in rows.iter().zip(&offsets[1..]) {
                 parents.resize(end, r)
             }
         }
         let len = offsets[rows.len()];
         frame.start_child(len, cx);
+        frame.descend(self, parents.iter().copied(), cx);
         if chained {
             self.data.exchange_list(node.arg, &mut frame.data);
         } else if let Some(child) = shared {

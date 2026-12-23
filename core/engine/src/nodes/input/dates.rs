@@ -1,4 +1,5 @@
 use serde_json::{Map, Value};
+use zen_expression::context::Timezone;
 use zen_expression::DateValue;
 use zen_types::variable::Variable;
 
@@ -43,10 +44,14 @@ impl DeclaredDates {
             && variants.iter().any(|v| !is_null(v) && Self::declared(v))
     }
 
-    pub(crate) fn prepare(value: &Variable, schema: Option<&Value>) -> Option<Variable> {
+    pub(crate) fn prepare(
+        value: &Variable,
+        schema: Option<&Value>,
+        zone: Timezone,
+    ) -> Option<Variable> {
         if schema.is_some_and(Self::declared) {
             return match value {
-                Variable::String(text) => DateValue::from_text(text),
+                Variable::String(text) => DateValue::from_text(text, zone),
                 _ => None,
             };
         }
@@ -58,12 +63,12 @@ impl DeclaredDates {
                     .and_then(|o| Self::structure(o, "properties"))
                     .and_then(Value::as_object);
                 Self::rewrite_fields(value, |key, child| {
-                    Self::prepare(child, properties.and_then(|p| p.get(key)))
+                    Self::prepare(child, properties.and_then(|p| p.get(key)), zone)
                 })
             }
             Variable::Array(_) => {
                 let items = object.and_then(|o| Self::structure(o, "items"));
-                Self::rewrite_items(value, |item| Self::prepare(item, items))
+                Self::rewrite_items(value, |item| Self::prepare(item, items, zone))
             }
             _ => None,
         }

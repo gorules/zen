@@ -1,3 +1,4 @@
+use crate::nodes::function::replay::Replay;
 use crate::nodes::function::v2::error::FunctionResult;
 use crate::nodes::function::v2::function::{Bytecode, Function, FunctionConfig, HandlerResponse};
 use crate::nodes::function::v2::module::console::ConsoleListener;
@@ -72,6 +73,7 @@ impl Sharing {
 struct SharedRealm {
     function: Option<Function>,
     http: bool,
+    pinned: bool,
     used: Cell<usize>,
     watch: Rc<Watch>,
 }
@@ -92,10 +94,12 @@ impl SharedRealm {
 
     async fn take(ctx: &Context) -> Option<Self> {
         let http = ctx.extensions.http_handler.is_some();
+        let pinned = Replay::pinned(&ctx.extensions.evaluation);
         let mut realm = REALM.take();
-        if realm.used.get() >= Self::MODULES || realm.http != http {
+        if realm.used.get() >= Self::MODULES || (realm.http, realm.pinned) != (http, pinned) {
             realm = Self {
                 http,
+                pinned,
                 ..Default::default()
             };
         }

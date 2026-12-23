@@ -1,12 +1,11 @@
 use super::Fail;
-use crate::functions::arguments::Arguments;
+use crate::context::{Instant, Timezone};
 use crate::lane::{Column, EvaluationContext, Slot, Storage, ValueRef as Cell};
 use crate::variable::DynamicVariable;
 use crate::variable::Symbol;
-use crate::vm::date::{utc_now, Duration, DurationUnit, VmDate};
+use crate::vm::date::{system_timezone, utc_now, Duration, DurationUnit, VmDate};
 use crate::Variable;
 use chrono::format::{Item, StrftimeItems};
-use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 #[cfg(not(feature = "regex-lite"))]
 use regex::Regex;
@@ -28,16 +27,16 @@ pub(in crate::lane) struct Env<'v> {
     pub scratch: &'v Scratch,
 }
 impl Env<'_> {
-    pub fn now(&self) -> DateTime<Utc> {
+    pub fn now(&self) -> Instant {
         self.evaluation.map_or_else(utc_now, |e| e.now)
     }
+    pub fn timezone(&self) -> Timezone {
+        self.evaluation.map_or_else(system_timezone, |e| e.timezone)
+    }
     pub fn draw(&self, limit: i64) -> i64 {
-        let evaluation = self.evaluation;
-        Arguments {
-            values: &[],
-            evaluation,
-        }
-        .draw(0..=limit)
+        self.evaluation
+            .and_then(|e| e.draw(|stream| stream.i64(0..=limit)))
+            .unwrap_or_else(|| fastrand::i64(0..=limit))
     }
     pub fn text<E>(&self, build: impl FnOnce(&mut String) -> Result<(), E>) -> Result<Symbol, E> {
         let mut text = self.scratch.text.borrow_mut();
@@ -355,7 +354,10 @@ impl Moment {
     pub fn of(arg: &Arg, zone: Option<Tz>, env: &Env) -> VmDate {
         match (arg.date(), zone) {
             (Some(date), None) => date.0.into(),
-            _ => VmDate::new_at(arg.variable(), zone, || env.now()),
+            _ => {
+                let zone = zone.unwrap_or_else(|| env.timezone());
+                VmDate::new_at(arg.variable(), Some(zone), || env.now())
+            }
         }
     }
 }

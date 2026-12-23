@@ -311,7 +311,6 @@ impl Program {
             references,
         });
         Ok(Self {
-            runtime: RuntimeOptions::default(),
             body,
             code: compiler.code,
             sites: compiler.sites,

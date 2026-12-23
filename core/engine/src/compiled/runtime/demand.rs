@@ -18,7 +18,7 @@ impl<'a> Frame<'a> {
             }
             cx.observe(|d| d.records += 1);
             let input = raw.materialize();
-            let dates = schema.convert_dates(&input);
+            let dates = schema.convert_dates(&input, cx.evaluation.timezone);
             let errors = schema.validate(dates.as_ref().unwrap_or(&input));
             if !errors.is_empty() {
                 self.fail(
@@ -402,6 +402,7 @@ impl<'a> Frame<'a> {
         for (r, (span, _)) in spans.iter().enumerate() {
             parents[span.clone()].fill(r)
         }
+        frame.descend(self, parents.iter().copied(), cx);
         let id = (self.data).publish_list(table.source, offsets, &mut frame.data, table.item);
         self.data.list_exceptions(table.source, absent);
         self.members.push(Members {

@@ -1,4 +1,5 @@
 use super::{Test, ValueRef as Cell};
+use crate::context::Timezone;
 use crate::lexer::{ArithmeticOperator as A, Bracket, ComparisonOperator as C, Operator};
 use crate::vm::{
     date::DynamicVariableExt,
@@ -106,7 +107,7 @@ impl Kernel {
         }))
         .into())
     }
-    pub fn within<'a>(op: Operator, v: &Cell, test: &Test) -> Result<Cell<'a>> {
+    pub fn within<'a>(op: Operator, v: &Cell, test: &Test, zone: Timezone) -> Result<Cell<'a>> {
         if let Some(found) = test.check(v) {
             return Ok(Cell::Bool(found ^ (op == Operator::Comparison(C::NotIn))));
         }
@@ -127,15 +128,15 @@ impl Kernel {
             }
             _ => unreachable!(),
         };
-        Self::binary(op, v, &members)
+        Self::binary(op, v, &members, zone)
     }
-    pub fn binary<'a>(op: Operator, a: &Cell, b: &Cell) -> Result<Cell<'a>> {
+    pub fn binary<'a>(op: Operator, a: &Cell, b: &Cell, zone: Timezone) -> Result<Cell<'a>> {
         match op {
             Operator::Comparison(C::Equal | C::NotEqual) => Ok(Cell::Bool(
-                Self::equal(a, b) ^ (op == Operator::Comparison(C::NotEqual)),
+                Self::equal(a, b, zone) ^ (op == Operator::Comparison(C::NotEqual)),
             )),
             Operator::Comparison(C::In | C::NotIn) => Ok(Cell::Bool(
-                Self::includes(a, b)? ^ (op == Operator::Comparison(C::NotIn)),
+                Self::includes(a, b, zone)? ^ (op == Operator::Comparison(C::NotIn)),
             )),
             Operator::Comparison(c) => {
                 let order = match (a, b) {
@@ -148,7 +149,7 @@ impl Kernel {
                     }
                     (Cell::Owned(V::Dynamic(_)), _) | (_, Cell::Owned(V::Dynamic(_))) => {
                         let date = |v: &Cell| {
-                            VmDate::coerce(&v.materialize())
+                            VmDate::coerce(&v.materialize(), zone)
                                 .filter(VmDate::is_valid)
                                 .ok_or_else(|| Self::unsupported("Compare"))
                         };
@@ -190,7 +191,7 @@ impl Kernel {
             _ => unreachable!(),
         }
     }
-    pub(in crate::lane) fn equal(a: &Cell, b: &Cell) -> bool {
+    pub(in crate::lane) fn equal(a: &Cell, b: &Cell, zone: Timezone) -> bool {
         match (a, b) {
             (Cell::Number(x), Cell::Number(y)) => x == y,
             (Cell::Bool(x), Cell::Bool(y)) => x == y,
@@ -198,12 +199,14 @@ impl Kernel {
                 x.as_date().is_some() && x.as_date() == y.as_date()
             }
             (Cell::Owned(V::Dynamic(x)), v) | (v, Cell::Owned(V::Dynamic(x))) => {
-                v.text().is_some() && x.as_date().is_some_and(|d| d.matches(&v.materialize()))
+                v.text().is_some()
+                    && x.as_date()
+                        .is_some_and(|d| d.matches(&v.materialize(), zone))
             }
             _ => a.is_null() && b.is_null() || a.text().is_some() && a.text() == b.text(),
         }
     }
-    fn includes(a: &Cell, b: &Cell) -> Result<bool> {
+    fn includes(a: &Cell, b: &Cell, zone: Timezone) -> Result<bool> {
         let err = || Self::unsupported("In");
         if b.is_record() {
             let key = Self::textual(a).ok_or_else(err)?;
@@ -226,12 +229,12 @@ impl Kernel {
         let len = b.list_len().ok_or_else(err)?;
         if let Cell::Owned(V::Dynamic(d)) = a {
             let date = d.as_date().ok_or_else(err)?;
-            return Ok((0..len).any(|i| date.matches(&b.element(i).materialize())));
+            return Ok((0..len).any(|i| date.matches(&b.element(i).materialize(), zone)));
         }
         if a.is_record() || a.list_len().is_some() {
             return Err(err());
         }
-        Ok((0..len).any(|i| Self::equal(a, &b.element(i))))
+        Ok((0..len).any(|i| Self::equal(a, &b.element(i), zone)))
     }
     pub fn name(kind: A) -> &'static str {
         match kind {

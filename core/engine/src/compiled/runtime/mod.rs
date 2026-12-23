@@ -16,7 +16,9 @@ use crate::nodes::NodeHandlerExtensions;
 use crate::policy::EvaluationError as PolicyError;
 use matching::Pick;
 use record::{Executions, Items, Note, Notes, Trail};
+use std::rc::Rc;
 use std::time::Instant;
+use zen_expression::context::{EvaluationContext, RuntimeOptions};
 
 pub struct Session<'a> {
     pub(super) plan: &'a Program,
@@ -27,7 +29,7 @@ pub struct Session<'a> {
 }
 
 struct Context<'s> {
-    evaluation: &'s lane::EvaluationContext,
+    evaluation: &'s Rc<EvaluationContext>,
     history: Option<&'s dyn history::History>,
     code: &'s [Result<lane::Program, IsolateError>],
     mutable: bool,
@@ -50,7 +52,7 @@ pub(super) struct Frame<'a> {
     children: Vec<Box<Frame<'a>>>,
     indices: Vec<usize>,
     visited: Vec<Vec<bool>>,
-
+    origins: Vec<usize>,
     failed: usize,
 }
 
@@ -71,17 +73,12 @@ impl<'a> Session<'a> {
         self.diagnostics.as_ref()
     }
     pub async fn run(&mut self, input: impl Into<View<'a>>, options: EvaluationOptions) {
-        self.run_with(input, options, self.plan.runtime).await
-    }
-    /// Replace the program defaults for this invocation only. The frozen
-    /// instant and draw stream are shared across all rows and nested calls.
-    pub async fn run_with(
-        &mut self,
-        input: impl Into<View<'a>>,
-        options: EvaluationOptions,
-        settings: RuntimeOptions,
-    ) {
-        let evaluation = settings.start();
+        let evaluation = RuntimeOptions {
+            now: options.now,
+            timezone: options.timezone,
+            seed: options.seed,
+        };
+        let evaluation = Rc::new(evaluation.start());
         let input = input.into();
         let n = input.len();
         let mut cx = Context {
@@ -138,7 +135,7 @@ impl Context<'_> {
     fn fresh(&self) -> NodeHandlerExtensions {
         self.host
             .expect("graph extensions")
-            .extensions(Default::default())
+            .extensions(Default::default(), self.evaluation)
     }
     // An enclosing ordered phase already owns the extension state in
     // nested calls. Otherwise open it for exactly one logical request.
@@ -169,6 +166,7 @@ impl<'a> Frame<'a> {
             children: vec![],
             indices: vec![],
             visited: vec![],
+            origins: vec![],
             failed: 0,
         }
     }
@@ -180,6 +178,7 @@ impl<'a> Frame<'a> {
         self.errors.clear();
         self.errors.resize_with(n, || None);
 
+        self.origins.clear();
         self.notes.take();
         self.traces.truncate(if trace { n } else { 0 });
         if trace {
@@ -203,6 +202,14 @@ impl<'a> Frame<'a> {
     fn start_child(&mut self, n: usize, cx: &mut Context) {
         self.reset(n, cx.options.trace);
         self.instrument(cx);
+    }
+    fn origin(&self, row: usize) -> usize {
+        self.origins.get(row).copied().unwrap_or(row)
+    }
+    fn descend(&mut self, parent: &Frame<'_>, rows: impl Iterator<Item = usize>, cx: &Context) {
+        if cx.options.seed.is_some() {
+            self.origins.extend(rows.map(|r| parent.origin(r)))
+        }
     }
     fn live(&self, row: usize) -> bool {
         self.errors[row].is_none()

@@ -137,7 +137,6 @@ pub mod workspace;
 
 pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-pub use compiled::RuntimeOptions;
 pub use config::ZEN_CONFIG;
 pub use decision::Decision;
 pub use decision_graph::{
@@ -148,4 +147,5 @@ pub use engine::{
 };
 pub use error::{CompileFailure, ContentKindError, EvaluationError};
 pub use workspace::Workspace;
+pub use zen_expression::context;
 pub use zen_expression::Variable;

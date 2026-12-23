@@ -172,13 +172,14 @@ In a separate alternating 512-row record probe, the mixed batch median fell from
 
 ## Replaying time and random draws
 
-A single evaluation, including any number of rows, uses one UTC instant. Set the instant and seed with `RuntimeOptions`. Call `start()` to create an `EvaluationContext`. Share that context across bindings to continue a draw sequence, or start again to reproduce it. Selection order, duplicate rows and conditional evaluation determine which draws occur. Invalid bounds fail before consuming a draw.
+A single evaluation, including any number of rows, uses one UTC instant. Set the instant, time zone and seed with `RuntimeOptions`. Call `start()` to create an `EvaluationContext`. Share that context across bindings to continue its draws, or start again to reproduce them. Every row draws from its own stream: row `i` uses the seed `seed + i`, so evaluating that row alone with `seed + i` repeats its draws. Invalid bounds fail before consuming a draw.
 
 ```rust
 use zen_expression::lane::{RuntimeOptions, Program, Runner, Output};
 
 let settings = RuntimeOptions {
     now: Some("2025-01-01T00:00:00Z".parse().unwrap()),
+    timezone: Some("Europe/Berlin".parse().unwrap()),
     seed: Some(42),
 };
 let expr = Program::standard("d().timestamp() + rand(99)").unwrap();
@@ -191,6 +192,6 @@ let mut out = Output::new();
 runner.run(&expr.bind(&rows).with_context(&evaluation), &mut out);
 ```
 
-The compiled engine exposes the same type as `zen_engine::RuntimeOptions`. Use `with_runtime_options(settings)` on a V2 engine, decision or prepared program. Each evaluation uses those defaults to start a fresh context shared by all rows, child decisions, loop items and imported policies. To replace the defaults for one invocation, call `session.run_with(input, evaluation_options, settings).await` or `program.evaluate_with(row, evaluation_options, settings).await`.
+The engine takes the same three values as `now`, `timezone` and `seed` in `EvaluationOptions`. They reach child decisions, loop items, policies and declared input dates. Draws in a child belong to the row that called it. In function nodes `now` also fixes `Date` and dayjs, and `seed` fixes `Math.random`.
 
-Omitting the seed preserves the usual random source. These settings govern Lane expressions. Host clocks, JavaScript randomness and measured trace durations remain independent.
+Omitting an option preserves the usual source. V1 ignores all three. Local-time functions of JavaScript use the zone of the host, `zen.evaluate` inside a function runs without these options, and custom nodes, HTTP and measured trace durations remain independent.

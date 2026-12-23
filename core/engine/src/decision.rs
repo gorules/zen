@@ -1,11 +1,11 @@
 use crate::decision_graph::graph::{DecisionGraph, DecisionGraphConfig, DecisionGraphResponse};
-use crate::engine::{EvaluationOptions, EvaluationSerializedOptions, EvaluationTraceKind};
+use crate::engine::{EvaluationOptions, EvaluationSerializedOptions};
 use crate::loader::{DynamicLoader, NoopLoader};
 use crate::model::{DecisionContent, GraphContent};
 use crate::nodes::custom::{DynamicCustomNode, NoopCustomNode};
 use crate::nodes::function::http_handler::DynamicHttpHandler;
 use crate::nodes::NodeHandlerExtensions;
-use crate::{DecisionGraphValidationError, EvaluationError, RuntimeOptions};
+use crate::{DecisionGraphValidationError, EvaluationError};
 use serde_json::Value;
 use std::cell::OnceCell;
 use std::sync::Arc;
@@ -19,7 +19,6 @@ pub struct Decision {
     adapter: DynamicCustomNode,
     http_handler: DynamicHttpHandler,
     version: crate::compiled::Version,
-    runtime: RuntimeOptions,
     programs: crate::compiled::Cache,
 }
 
@@ -37,19 +36,12 @@ impl From<Arc<GraphContent>> for Decision {
             adapter: Arc::new(NoopCustomNode::default()),
             http_handler: None,
             version: Default::default(),
-            runtime: RuntimeOptions::default(),
             programs: Default::default(),
         }
     }
 }
 
 impl Decision {
-    /// Set expression defaults for V2 evaluation and preparation.
-    pub fn with_runtime_options(mut self, options: RuntimeOptions) -> Self {
-        self.runtime = options;
-        self
-    }
-
     pub fn with_version(mut self, version: crate::compiled::Version) -> Self {
         self.version = version;
         self
@@ -93,7 +85,7 @@ impl Decision {
                 .programs
                 .get("", &content, &self.loader, self.prepare())
                 .await?
-                .evaluate_with(context, options, self.runtime)
+                .evaluate(context, options)
                 .await;
         }
         let mut decision_graph = DecisionGraph::try_new(DecisionGraphConfig {
@@ -123,15 +115,7 @@ impl Decision {
         context: Variable,
         options: EvaluationSerializedOptions,
     ) -> Result<Value, Value> {
-        let response = self
-            .evaluate_with_opts(
-                context,
-                EvaluationOptions {
-                    trace: options.trace != EvaluationTraceKind::None,
-                    max_depth: options.max_depth,
-                },
-            )
-            .await;
+        let response = self.evaluate_with_opts(context, options.into()).await;
 
         match response {
             Ok(ok) => Ok(ok
@@ -166,7 +150,6 @@ impl Decision {
             steps,
         )
         .await
-        .map(|program| program.with_runtime_options(self.runtime))
     }
 
     pub fn validate(&self) -> Result<(), DecisionGraphValidationError> {

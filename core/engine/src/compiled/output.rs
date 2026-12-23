@@ -9,18 +9,9 @@ impl Program {
         input: Variable,
         options: EvaluationOptions,
     ) -> Result<DecisionGraphResponse, Failure> {
-        self.evaluate_with(input, options, self.runtime).await
-    }
-    /// Replace the program defaults for this evaluation only.
-    pub async fn evaluate_with(
-        &self,
-        input: Variable,
-        options: EvaluationOptions,
-        settings: RuntimeOptions,
-    ) -> Result<DecisionGraphResponse, Failure> {
         let start = Instant::now();
         let mut session = self.session();
-        session.run_with(&input, options, settings).await;
+        session.run(&input, options).await;
         let trace = session.frame.traces.pop();
         if let Some(mut error) = session.frame.errors.pop().flatten() {
             if let EvaluationError::NodeError { trace: slot, .. } = &mut *error {

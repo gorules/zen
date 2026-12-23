@@ -423,7 +423,7 @@ fn borrowed_aggregates_match_scalar_errors_and_dates() {
 fn frozen_batch_reaches_date_builtins_and_selected_items() {
     let settings = RuntimeOptions {
         now: Some("2024-01-01T01:02:03Z".parse().unwrap()),
-        seed: None,
+        ..Default::default()
     };
     let evaluation = settings.start();
     let row = json!({"zone":"America/New_York"});
@@ -474,8 +474,8 @@ fn frozen_batch_reaches_date_builtins_and_selected_items() {
 #[test]
 fn seeded_stream_is_local_and_consumed_only_by_valid_draws() {
     let options = RuntimeOptions {
-        now: None,
         seed: Some(73),
+        ..Default::default()
     };
     let evaluation = options.start();
     let p = Program::standard("take ? rand(limit) : 0").unwrap();
@@ -487,7 +487,7 @@ fn seeded_stream_is_local_and_consumed_only_by_valid_draws() {
     let mut runner = Runner::new();
     let mut out = Output::new();
     let before = fastrand::get_seed();
-    let mut expected = fastrand::Rng::with_seed(73);
+    let mut streams = [73, 76].map(|seed| fastrand::Rng::with_seed(seed).fork());
     for _ in 0..2 {
         runner.run(
             &p.bind(View::from(&data[..]).select(&[0, 2, 1, 0]))
@@ -495,9 +495,28 @@ fn seeded_stream_is_local_and_consumed_only_by_valid_draws() {
             &mut out,
         );
         assert_eq!(runner.failed_rows(), &[1]);
-        assert_eq!(out.at(0).number(), Some(expected.i64(0..=99).into()));
+        let [first, last] = streams.each_mut().map(|s| Some(s.i64(0..=99).into()));
+        assert_eq!(out.at(0).number(), first);
         assert_eq!(out.at(2).number(), Some(0.into()));
-        assert_eq!(out.at(3).number(), Some(expected.i64(0..=99).into()));
+        assert_eq!(out.at(3).number(), last);
     }
     assert_eq!(before, fastrand::get_seed());
+}
+
+#[test]
+fn neighbouring_rows_draw_independently() {
+    let rows = vec![json!({}); 20_000];
+    let options = RuntimeOptions {
+        seed: Some(41),
+        ..Default::default()
+    };
+    let evaluation = options.start();
+    let p = Program::standard("rand(1000000)").unwrap();
+    let mut out = Output::new();
+    Runner::new().run(&p.bind(&rows).with_context(&evaluation), &mut out);
+    let draw = |i| f64::try_from(out.at(i).number().unwrap()).unwrap() / 1e6 - 0.5;
+    let draws: Vec<_> = (0..rows.len()).map(draw).collect();
+    let product: f64 = draws.windows(2).map(|pair| pair[0] * pair[1]).sum();
+    let correlation = product / rows.len() as f64 * 12.0;
+    assert!(correlation.abs() < 0.03, "{correlation}");
 }

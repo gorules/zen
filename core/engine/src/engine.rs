@@ -6,13 +6,14 @@ use crate::model::{DecisionContent, GraphContent};
 use crate::nodes::custom::{DynamicCustomNode, NoopCustomNode};
 use crate::nodes::function::http_handler::DynamicHttpHandler;
 use crate::policy::runtime::{CompiledEntry, CompiledSet};
-use crate::{CompileFailure, EvaluationError, RuntimeOptions};
+use crate::{CompileFailure, EvaluationError};
 use arc_swap::ArcSwapOption;
 use serde_json::Value;
 use std::fmt::Debug;
 use std::future::Future;
 use std::sync::Arc;
 use strum::{EnumString, IntoStaticStr};
+use zen_expression::context::{Instant, Timezone};
 use zen_expression::variable::Variable;
 
 /// Structure used for generating and evaluating JDM decisions
@@ -22,7 +23,6 @@ pub struct DecisionEngine {
     adapter: DynamicCustomNode,
     http_handler: DynamicHttpHandler,
     version: crate::compiled::Version,
-    runtime: RuntimeOptions,
     compiled: Arc<ArcSwapOption<CompiledSet>>,
     programs: crate::compiled::Cache,
 }
@@ -41,6 +41,9 @@ impl Debug for DecisionEngine {
 pub struct EvaluationOptions {
     pub trace: bool,
     pub max_depth: u8,
+    pub now: Option<Instant>,
+    pub timezone: Option<Timezone>,
+    pub seed: Option<u64>,
 }
 
 impl Default for EvaluationOptions {
@@ -48,6 +51,21 @@ impl Default for EvaluationOptions {
         Self {
             trace: false,
             max_depth: 10,
+            now: None,
+            timezone: None,
+            seed: None,
+        }
+    }
+}
+
+impl From<EvaluationSerializedOptions> for EvaluationOptions {
+    fn from(options: EvaluationSerializedOptions) -> Self {
+        Self {
+            trace: options.trace != EvaluationTraceKind::None,
+            max_depth: options.max_depth,
+            now: options.now,
+            timezone: options.timezone,
+            seed: options.seed,
         }
     }
 }
@@ -56,6 +74,9 @@ impl Default for EvaluationOptions {
 pub struct EvaluationSerializedOptions {
     pub trace: EvaluationTraceKind,
     pub max_depth: u8,
+    pub now: Option<Instant>,
+    pub timezone: Option<Timezone>,
+    pub seed: Option<u64>,
 }
 
 impl Default for EvaluationSerializedOptions {
@@ -63,6 +84,9 @@ impl Default for EvaluationSerializedOptions {
         Self {
             trace: EvaluationTraceKind::None,
             max_depth: 10,
+            now: None,
+            timezone: None,
+            seed: None,
         }
     }
 }
@@ -112,7 +136,6 @@ impl DecisionEngine {
             adapter,
             http_handler: None,
             version: Default::default(),
-            runtime: RuntimeOptions::default(),
             compiled: Arc::new(ArcSwapOption::empty()),
             programs: Default::default(),
         }
@@ -122,13 +145,6 @@ impl DecisionEngine {
         self.adapter = adapter;
         self.compiled = Arc::new(ArcSwapOption::empty());
         self.programs = Default::default();
-        self
-    }
-
-    /// Set defaults for V2 decisions and programs prepared by this engine.
-    /// Each top-level evaluation starts an independent clock and random stream.
-    pub fn with_runtime_options(mut self, options: RuntimeOptions) -> Self {
-        self.runtime = options;
         self
     }
 
@@ -180,9 +196,7 @@ impl DecisionEngine {
         match content.as_ref() {
             DecisionContent::Graph(g) => self.decision_from_graph(g.clone()).prepare().await,
             DecisionContent::Policy(_) => {
-                crate::compiled::Program::policy(self.loader.clone(), key, content, goals)
-                    .await
-                    .map(|program| program.with_runtime_options(self.runtime))
+                crate::compiled::Program::policy(self.loader.clone(), key, content, goals).await
             }
         }
     }
@@ -237,7 +251,7 @@ impl DecisionEngine {
                 .programs
                 .get(key_str, &content, &self.loader, prepare)
                 .await?
-                .evaluate_with(context, options, self.runtime)
+                .evaluate(context, options)
                 .await;
         }
         if let Some(set) = self.compiled.load_full() {
@@ -289,12 +303,8 @@ impl DecisionEngine {
     {
         let key_str = key.as_ref();
         if self.version == crate::compiled::Version::V2 {
-            let opts = EvaluationOptions {
-                trace: options.trace != EvaluationTraceKind::None,
-                max_depth: options.max_depth,
-            };
             return self
-                .evaluate_with_opts(key_str, context, opts)
+                .evaluate_with_opts(key_str, context, options.into())
                 .await
                 .map(|r| {
                     r.serialize_with_mode(serde_json::value::Serializer, options.trace)
@@ -351,17 +361,13 @@ impl DecisionEngine {
                 decision.evaluate_serialized(context, options).await
             }
             DecisionContent::Policy(_) => {
-                let inner_opts = EvaluationOptions {
-                    trace: options.trace != EvaluationTraceKind::None,
-                    max_depth: options.max_depth,
-                };
                 let trace_mode = options.trace;
                 let response = crate::policy::runtime::evaluate_policy(
                     &self.loader,
                     key_str,
                     content,
                     context,
-                    inner_opts,
+                    options.into(),
                 )
                 .await;
                 match response {
@@ -395,7 +401,6 @@ impl DecisionEngine {
     fn decision_from_graph(&self, graph: Arc<GraphContent>) -> Decision {
         Decision::from(graph)
             .with_version(self.version)
-            .with_runtime_options(self.runtime)
             .with_loader(self.loader.clone())
             .with_adapter(self.adapter.clone())
             .with_http_handler(self.http_handler.clone())

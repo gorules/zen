@@ -45,6 +45,7 @@ impl<'a> Frame<'a> {
         let dst = out.values();
 
         for &r in rows {
+            cx.evaluation.enter(self.origin(r));
             let arg = node.each.map_or(node.arg, |e| e.item);
             let detach = matches!(node.op, Op::Custom);
             let input = if detach {

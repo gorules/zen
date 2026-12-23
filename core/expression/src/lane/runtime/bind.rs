@@ -53,6 +53,7 @@ impl Outer<'_, '_> {
 pub struct Bound<'p, 'a> {
     pub(super) program: &'p Program,
     pub(super) evaluation: Option<&'p EvaluationContext>,
+    origins: &'p [usize],
     source: Source<'p, 'a>,
     pub(super) records: Option<&'p dyn Records>,
     pub(super) root: Slot,
@@ -102,6 +103,7 @@ impl<'p, 'a> Bound<'p, 'a> {
             program,
             root,
             evaluation,
+            origins: &[],
             records: None,
             outer: None,
             source,
@@ -144,7 +146,14 @@ impl<'p, 'a> Bound<'p, 'a> {
             }
         })
     }
-    /// Bind one run's frozen time and draw stream to this expression.
+    pub fn with_origins(mut self, origins: &'p [usize]) -> Self {
+        self.origins = origins;
+        self
+    }
+    pub(super) fn origin(&self, row: usize) -> usize {
+        let row = self.physical(row);
+        self.origins.get(row).copied().unwrap_or(row)
+    }
     pub fn with_context(mut self, evaluation: &'p EvaluationContext) -> Self {
         self.evaluation = Some(evaluation);
         self

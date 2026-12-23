@@ -2,6 +2,7 @@ use std::ops::Deref;
 use std::time::{Duration, Instant};
 
 use crate::nodes::definition::NodeHandler;
+use crate::nodes::function::replay::Replay;
 use crate::nodes::function::v2::error::{FunctionError, FunctionResult};
 use crate::nodes::function::v2::function::Function;
 use crate::nodes::function::v2::module::console::Log;
@@ -105,6 +106,7 @@ impl FunctionV2NodeHandler {
         node_ctx: &NodeContext<FunctionContent, FunctionV2Trace>,
     ) -> FunctionResult {
         async_with!(function.context() => |ctx| {
+            Replay::attach(&ctx, &node_ctx.extensions.evaluation).catch(&ctx)?;
             let config = Object::new(ctx.clone()).catch(&ctx)?;
 
             config.prop("iteration", node_ctx.iteration).catch(&ctx)?;

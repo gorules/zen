@@ -36,6 +36,7 @@ impl From<PyZenEvaluateOptions> for EvaluationOptions {
         Self {
             max_depth: value.max_depth.unwrap_or(5),
             trace: value.trace.unwrap_or_default(),
+            ..Default::default()
         }
     }
 }

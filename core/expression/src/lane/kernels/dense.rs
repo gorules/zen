@@ -1,4 +1,4 @@
-use super::{Cell, Decimal, Kernel, Operator, A, C};
+use super::{Cell, Decimal, Kernel, Operator, Timezone, A, C};
 use crate::lane::{
     runtime::{Domain, Faults},
     Column, Output,
@@ -151,6 +151,7 @@ impl<'a> Numbers<'a> {
         op: Operator,
         a: Self,
         b: Self,
+        zone: Timezone,
         domain: Domain,
         out: &mut Output,
         faults: &mut Faults,
@@ -174,7 +175,7 @@ impl<'a> Numbers<'a> {
                         if let (Some(x), Some(y)) = (a.decimal(i), b.decimal(i)) {
                             return Kernel::compare(c, x.cmp(&y));
                         }
-                        match Kernel::binary(op, &a.cell(i), &b.cell(i)) {
+                        match Kernel::binary(op, &a.cell(i), &b.cell(i), zone) {
                             Ok(Cell::Bool(v)) => v,
                             Err(e) => {
                                 faults.set(i, e);

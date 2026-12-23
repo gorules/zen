@@ -8,13 +8,14 @@ use crate::nodes::{
     NodeHandlerExtensions,
 };
 use crate::policy::{evaluator::EvalArtifact, BlockRef};
+use std::rc::Rc;
+use zen_expression::context::EvaluationContext;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
 pub struct ExprId(pub usize);
 
 /// Prepared snapshot. Re-prepare after replacing a document or loader.
 pub struct Program {
-    pub(super) runtime: RuntimeOptions,
     pub(super) code: Vec<Result<lane::Program, IsolateError>>,
     pub(super) sites: usize,
     pub(super) modules: usize,
@@ -37,9 +38,11 @@ impl Host {
     pub fn extensions(
         &self,
         function_runtime: Arc<tokio::sync::OnceCell<Function>>,
+        evaluation: &Rc<EvaluationContext>,
     ) -> NodeHandlerExtensions {
         NodeHandlerExtensions {
             function_runtime,
+            evaluation: Some(evaluation.clone()),
             validator_cache: Arc::new(self.validators.clone().into()),
             loader: self.loader.clone(),
             custom_node: self.custom_node.clone(),
@@ -56,11 +59,6 @@ pub(super) enum Body {
     Policy(Policy),
 }
 impl Program {
-    /// Set defaults for single evaluations and sessions without recompiling.
-    pub fn with_runtime_options(mut self, options: RuntimeOptions) -> Self {
-        self.runtime = options;
-        self
-    }
     /// Distinct JS sources compiled successfully at preparation.
     pub fn compiled_modules(&self) -> usize {
         self.modules

@@ -1,3 +1,4 @@
+use crate::nodes::function::replay::{Evaluation, Replay};
 use crate::nodes::function::v2::serde::JsValue;
 use anyhow::Context as _;
 use rquickjs::{Context, Ctx, Error as QError, FromJs, Module, Runtime};
@@ -15,11 +16,15 @@ pub struct EvaluateResponse {
 
 pub struct Script {
     runtime: Runtime,
+    evaluation: Evaluation,
 }
 
 impl Script {
-    pub fn new(runtime: Runtime) -> Self {
-        Self { runtime }
+    pub fn new(runtime: Runtime, evaluation: Evaluation) -> Self {
+        Self {
+            runtime,
+            evaluation,
+        }
     }
 
     pub async fn call<P>(&mut self, source: &str, args: &P) -> anyhow::Result<EvaluateResponse>
@@ -33,6 +38,7 @@ impl Script {
             serde_json::to_string(args).context("Failed to serialize function arguments")?;
 
         let json_response = context.with(|ctx| -> anyhow::Result<String> {
+            Replay::attach(&ctx, &self.evaluation).map_err(|e| map_js_error(&ctx, e))?;
             Module::evaluate(
                 ctx.clone(),
                 "main",

@@ -116,7 +116,7 @@ impl From<&DeprecatedFunction> for Rc<dyn FunctionDefinition> {
 
 mod imp {
     use super::*;
-    use crate::vm::date::DynamicVariableExt;
+    use crate::vm::date::{utc_now, DynamicVariableExt};
     use crate::vm::helpers::DateUnit;
     use crate::vm::VMError;
     use zen_types::variable::Variable;
@@ -131,7 +131,7 @@ mod imp {
             _ => None,
         };
         match (timestamp.as_str(), timestamp) {
-            (Some(text), _) => date_time(text, || args.now()).or_else(|error| instant.ok_or(error)),
+            (Some(text), _) => date_time(text, utc_now).or_else(|error| instant.ok_or(error)),
             (None, Variable::Dynamic(_)) => instant.ok_or_else(|| VMError::OpcodeErr {
                 opcode: "DateManipulation".into(),
                 message: "Invalid date".into(),
@@ -160,7 +160,7 @@ mod imp {
 
         let ts = match a {
             V::String(a) => {
-                let dt = date_time(a.as_ref(), || args.now())?;
+                let dt = date_time(a.as_ref(), utc_now)?;
                 #[allow(deprecated)]
                 dt.timestamp()
             }
@@ -182,8 +182,8 @@ mod imp {
 
         let ts = match (a, a.as_str()) {
             (V::Number(a), _) => a.to_u32().context("Number overflow")?,
-            (V::String(_), Some(text)) => time(text, || args.now())?.num_seconds_from_midnight(),
-            (V::Dynamic(_), text) => match text.map(|t| time(t, || args.now())) {
+            (V::String(_), Some(text)) => time(text, utc_now)?.num_seconds_from_midnight(),
+            (V::Dynamic(_), text) => match text.map(|t| time(t, utc_now)) {
                 Some(Ok(time)) => time.num_seconds_from_midnight(),
                 _ => datetime(&args)?.time().num_seconds_from_midnight(),
             },

@@ -220,5 +220,51 @@ async fn an_effectful_child_is_kept_until_it_or_its_links_change() {
     let log = std::mem::take(&mut *loader.log.lock().unwrap());
     let calls: Vec<_> = log.iter().filter(|k| *k == "late").collect();
     assert_eq!(calls.len(), 6);
-    assert_eq!(log.len(), 6 + 6 + 1);
+    assert_eq!(log.len(), 6 + 6 + 2);
+}
+
+#[tokio::test]
+async fn a_child_called_from_everywhere_is_compiled_a_bounded_number_of_times() {
+    let loader = Arc::new(MemoryLoader::default());
+    let fork = |next: &str| {
+        let call = |id: usize| json!({"id":id.to_string(),"name":id.to_string(),"type":"decisionNode","content":{"key":next,"outputPath":format!("c{id}")}});
+        let nodes: Vec<_> = (0..6).map(call).collect();
+        let ends = [
+            json!({"id":"i","name":"i","type":"inputNode"}),
+            json!({"id":"o","name":"o","type":"outputNode"}),
+        ];
+        let edges: Vec<_> = (0..6)
+            .flat_map(|id| {
+                [
+                    ("i".to_owned(), id.to_string()),
+                    (id.to_string(), "o".to_owned()),
+                ]
+            })
+            .enumerate()
+            .map(|(k, (a, b))| json!({"id":k.to_string(),"sourceId":a,"targetId":b}))
+            .collect();
+        let nodes = [ends.to_vec(), nodes].concat();
+        serde_json::from_value::<DecisionContent>(json!({"nodes":nodes,"edges":edges})).unwrap()
+    };
+    loader.add("f0", expression("price+1"));
+    for depth in 1..5 {
+        loader.add(format!("f{depth}"), fork(&format!("f{}", depth - 1)));
+    }
+    let DecisionContent::Graph(root) = fork("f4") else {
+        unreachable!()
+    };
+    let decision = Decision::from(root).with_loader(loader);
+    let plan = decision.prepare().await.unwrap();
+    assert!(plan.expression_sites() < 6_000);
+    let rows = [json!({"price":1}), json!({"price":2})];
+    let mut run = plan.session();
+    run.enable_diagnostics(true);
+    run.run(&rows[..], EvaluationOptions::default()).await;
+    for (i, row) in rows.iter().enumerate() {
+        let result = json!(run.result(i).unwrap());
+        let expected = json!(decision.evaluate(row.into()).await.unwrap().result);
+        assert_eq!(result, expected);
+        assert_eq!(result["c5"]["c0"]["c3"]["c1"]["c2"], json!({"cost":i + 2}));
+    }
+    assert!(run.diagnostics().unwrap().child_preparations <= 5);
 }

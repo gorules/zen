@@ -242,6 +242,7 @@ impl Context<'_> {
             mutable: self.mutable,
             options: self.options,
             host: self.host,
+            children: self.children,
             request: self.request,
             realm: self.realm,
             metrics: self.metrics.as_deref_mut(),

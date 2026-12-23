@@ -31,6 +31,7 @@ pub(super) struct Host {
     pub http_handler: DynamicHttpHandler,
     pub validators: ValidatorCache,
     pub stripped_functions: Option<Arc<ahash::HashMap<Name, Name>>>,
+    pub children: Cache,
 }
 impl Host {
     pub fn extensions(

@@ -1,11 +1,11 @@
 use super::*;
-use crate::model::GraphContent;
+use crate::model::{DecisionContent, GraphContent};
 
 // The loader is observable. Coalesce a run only after each logical call
 // returned the same immutable graph. No key cache crosses loader calls.
 struct Resolved {
     source: Arc<GraphContent>,
-    plan: Program,
+    plan: Arc<Program>,
     pure: bool,
     projections: bool,
 }
@@ -16,17 +16,25 @@ impl Resolved {
         cx: &mut Context<'_>,
     ) -> Result<Self, String> {
         let host = cx.host.expect("graph extensions");
-        cx.observe(|d| d.child_preparations += 1);
-        let plan = Program::link_graph(
-            source.clone(),
-            host.loader.clone(),
-            host.custom_node.clone(),
-            host.http_handler.clone(),
-            cx.code.iter().flatten().any(lane::Program::has_steps),
-            Some(key.clone()),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
+        let children = cx.children.expect("graph extensions");
+        let steps = cx.code.iter().flatten().any(lane::Program::has_steps);
+        let prepare = async {
+            cx.observe(|d| d.child_preparations += 1);
+            Program::link_graph(
+                source.clone(),
+                host.loader.clone(),
+                host.custom_node.clone(),
+                host.http_handler.clone(),
+                steps,
+                Some(key.clone()),
+            )
+            .await
+        };
+        let content = DecisionContent::Graph(source.clone());
+        let plan = children
+            .get(key, &content, &host.loader, prepare)
+            .await
+            .map_err(|e| e.to_string())?;
         let Body::Graph(g) = &plan.body else {
             unreachable!()
         };
@@ -215,6 +223,7 @@ impl Frame<'_> {
             code: &plan.code,
             mutable: plan.isolate,
             host: plan.host.as_ref(),
+            children: cx.children,
             request: &mut cx.request.as_ref().map(|req| {
                 plan.host
                     .as_ref()

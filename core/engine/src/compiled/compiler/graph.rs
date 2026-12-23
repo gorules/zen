@@ -51,6 +51,7 @@ impl Program {
             http_handler,
             validators: linker.validators,
             stripped_functions,
+            children: Cache::default(),
         });
         Ok(Self {
             runtime: RuntimeOptions::default(),
@@ -67,6 +68,10 @@ impl Program {
 }
 
 impl Compiler {
+    /// Beyond this many nodes a sub-decision is compiled once and shared
+    /// by its calls instead of being compiled into each of them.
+    const INLINED: usize = 4096;
+
     // Resolve ties in edge insertion order, visiting unresolved predecessors
     // before the node that needs them. The route bitmap is per invocation.
     fn topology(model: &GraphContent) -> (Vec<usize>, Vec<(usize, usize)>) {
@@ -183,7 +188,8 @@ impl Compiler {
         input: Slot,
         stack: &mut Vec<Name>,
     ) -> Child {
-        let child = if stack.contains(key) || stack.len() >= 32 {
+        let full = self.nodes >= Self::INLINED;
+        let child = if full || stack.contains(key) || stack.len() >= 32 {
             None
         } else {
             loader.load_sync(key)
@@ -355,6 +361,7 @@ impl Compiler {
         stack: &mut Vec<Name>,
     ) -> Result<Graph, Failure> {
         use DecisionNodeKind::*;
+        self.nodes += model.nodes.len();
         Decision::from(model.clone()).validate()?;
         let schema_error = if model.nodes.iter().any(|n| {
             matches!(&n.kind,InputNode{content} if content.schema.is_some())

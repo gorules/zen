@@ -34,6 +34,7 @@ struct Compiler {
     shared_state: bool,
     isolate: bool,
     aliased: bool,
+    nodes: usize,
 }
 
 #[derive(Clone, Copy)]

@@ -123,8 +123,8 @@ impl<'a> Frame<'a> {
                 out.resolve_missing();
                 // The expression result may be patched by a later assignment
                 // or passed to a mutable consumer. Do not mutate a scoped alias.
-                let detach = a.source.reads_context
-                    && (record.is_some() || cx.mutable && matches!(site, Site::Node(_)));
+                let detach = record.is_some()
+                    || a.source.reads_context && cx.mutable && matches!(site, Site::Node(_));
                 let stepped = |p: &lane::Program| p.has_steps();
                 let stepped = traced && cx.code[a.source.id.0].as_ref().is_ok_and(stepped);
                 let position = || op.iter().position(|other| std::ptr::eq(other, a));

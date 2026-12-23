@@ -119,7 +119,7 @@ async fn overlapping_writes_stay_in_their_branch() {
         assign("t", false, &[("hazard", "[copy.x, inp.x]")]),
         sibling(),
     ];
-    check(decision(nodes, &FORK), |_| json!([99, 99]), 3).await;
+    check(decision(nodes, &FORK), |x| json!([99, x]), 3).await;
 }
 
 #[tokio::test]

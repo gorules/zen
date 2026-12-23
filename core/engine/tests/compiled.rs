@@ -908,15 +908,16 @@ async fn policy_dispatch_observes_failed_cells_after_first_hit() {
 }
 
 #[tokio::test]
-async fn mutable_aliases_are_shared_only_within_each_selected_request() {
+async fn writes_stay_within_their_key_and_selected_request() {
     let plan=Decision::from(graph("expressionNode",json!({"passThrough":true,"expressions":[{"id":"a","key":"copy","value":"inp"},{"id":"b","key":"copy.extra","value":"1"}]}))).prepare().await.unwrap();
     let rows = vec![json!({"inp":{"x":2}})];
     let mut run = plan.session();
     run.run(View::from(&rows).select(&[0, 0]), traced()).await;
     let v = run.result(0).unwrap();
-    assert_eq!(json!(v)["inp"]["extra"], 1);
+    let expected = json!({"inp":{"x":2},"copy":{"x":2,"extra":1}});
+    assert_eq!(json!(v), expected);
     v.dot_insert("copy.extra", Variable::from(json!(42)));
-    assert_eq!(json!(run.result(1).unwrap())["inp"]["extra"], 1);
+    assert_eq!(json!(run.result(1).unwrap()), expected);
     assert_eq!(rows[0], json!({"inp":{"x":2}}));
     let decision = chain(
         vec![
@@ -2840,5 +2841,30 @@ async fn nested_forks_pass_columns_through_every_level() {
         let d = engine.get_decision("main").await.unwrap().unwrap();
         agrees_with_v1(&d, &rows).await;
         agrees_with_v1(&d, &[clean(1), clean(2)]).await;
+    }
+}
+
+#[tokio::test]
+async fn a_field_written_under_a_copy_leaves_its_source_alone() {
+    let content = json!({"passThrough":true,"expressions":[
+        {"id":"copy","key":"r","value":"b"},
+        {"id":"field","key":"r.a","value":"b"},
+        {"id":"other","key":"r.x","value":"1"}
+    ]});
+    let decision = Decision::from(graph("expressionNode", content));
+    let plan = decision.prepare().await.unwrap();
+    let rows = [json!({"b":{"a":1}}), json!({"b":{"a":2}})];
+    let mut run = plan.session();
+    for trace in [false, true] {
+        let options = EvaluationOptions {
+            trace,
+            ..Default::default()
+        };
+        run.run(&rows[..], options).await;
+        for (i, row) in rows.iter().enumerate() {
+            let b = &row["b"];
+            let expected = json!({"b":b,"r":{"a":b,"x":1}});
+            assert_eq!(run.result(i).unwrap().to_value(), expected);
+        }
     }
 }

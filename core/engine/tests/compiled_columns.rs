@@ -238,3 +238,34 @@ async fn a_policy_reports_its_blocks() {
         assert_eq!(entry.rows, live);
     }
 }
+
+#[tokio::test]
+async fn rules_belong_to_the_policy_table_that_matched_them() {
+    let table = |id: &str, field: &str, output: &str, rules: [(&str, &str); 2]| {
+        let rules = rules.map(|(test, value)| json!({"_id": test, "in": test, "out": value}));
+        json!({"id": id, "type": "decisionTable", "props": {"data": {
+            "hitPolicy": "first", "rules": rules,
+            "inputs": [{"id": "in", "name": "in", "field": field}],
+            "outputs": [{"id": "out", "name": "out", "field": output}],
+        }}})
+    };
+    let policy = json!({"blocks": [
+        {"id": "m", "type": "dataModel", "props": {"data": {"name": "order", "scope": "entity", "properties": [
+            {"id": "x", "name": "x", "type": "number"}, {"id": "y", "name": "y", "type": "number"}]}}},
+        table("outer", "order.x", "order.fee", [("> 5", "1"), ("", "order.rate")]),
+        table("inner", "order.y", "order.rate", [("> 5", "10"), ("", "20")]),
+    ]});
+    let program = Case::prepare(&[("main", policy)], &["order.fee".into()]).await;
+    let rows = [(9, 1), (1, 9), (1, 1)].map(|(x, y)| json!({"order": {"x": x, "y": y}}));
+    let mut session = program.session();
+    session.enable_journal(true);
+    session.run(&rows[..], Default::default()).await;
+    Tree::check(&session).unwrap();
+    let outer = Case::entry(&session, &["outer"]);
+    assert_eq!(
+        (&*outer.matched, &*outer.rules),
+        (&[0, 1, 2][..], &[0, 1, 1][..])
+    );
+    let inner = Case::entry(&session, &["inner"]);
+    assert_eq!((&*inner.matched, &*inner.rules), (&[1, 2][..], &[0, 1][..]));
+}

@@ -112,7 +112,7 @@ impl<'a> ValueRef<'a> {
     pub fn kind(&self) -> Kinds {
         match self {
             Self::Missing => Kinds::MISSING,
-            Self::Null => Kinds::NULL,
+            Self::Null | Self::Owned(Variable::Null) => Kinds::NULL,
             Self::EmptyRecord
             | Self::Record(..)
             | Self::Json(Value::Object(_))
@@ -127,7 +127,10 @@ impl<'a> ValueRef<'a> {
         }
     }
     pub fn is_null(&self) -> bool {
-        matches!(self, Self::Null | Self::Missing)
+        matches!(
+            self,
+            Self::Null | Self::Missing | Self::Owned(Variable::Null)
+        )
     }
     pub fn is_record(&self) -> bool {
         self.kind() == Kinds::RECORD
@@ -141,7 +144,7 @@ impl<'a> ValueRef<'a> {
     }
     pub fn number(&self) -> Option<Decimal> {
         match self {
-            Self::Number(n) => Some(*n),
+            Self::Number(n) | Self::Owned(Variable::Number(n)) => Some(*n),
             _ => None,
         }
     }

@@ -283,3 +283,31 @@ fn wrapped_scalars_read_like_plain_ones() {
         }
     }
 }
+
+#[tokio::test]
+async fn wrapped_scalars_compute_like_plain_ones() {
+    let plain = [3, 4, 5].map(|n| Variable::Number(n.into()));
+    let wrapped = plain.clone().map(ValueRef::Owned);
+    let expressions = ["a * 2", "a + a", "a % 2", "-a", "a > 3", "round(a)"];
+    let expressions =
+        expressions.map(|e| json!({"id": e, "key": format!("k{}", e.len()), "value": e}));
+    let program = Case::prepare(json!({
+        "nodes": [
+            {"id": "i", "name": "i", "type": "inputNode", "content": {}},
+            {"id": "e", "name": "e", "type": "expressionNode", "content": {"expressions": expressions}},
+        ],
+        "edges": [{"id": "x", "sourceId": "i", "targetId": "e"}],
+    }))
+    .await;
+    let columns = [Column::Refs(&wrapped), Column::Any(&plain)];
+    let [a, b] = columns.map(|column| Columns::new(3).with("a", column));
+    let (mut left, mut right) = (program.session(), program.session());
+    left.run(&a, Default::default()).await;
+    right.run(&b, Default::default()).await;
+    for i in 0..3 {
+        assert_eq!(
+            json!(left.result(i).unwrap()),
+            json!(right.result(i).unwrap())
+        )
+    }
+}

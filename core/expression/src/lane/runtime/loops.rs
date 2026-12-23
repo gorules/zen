@@ -134,7 +134,12 @@ impl<'a> Runner<'a> {
         let mut selected = std::mem::take(&mut self.offsets);
         let (offsets, chosen) = match &picked {
             Some(picked) if whole => (&picked.offsets[..], Selection::Indices(&picked.rows)),
-            None if whole && matches!(selection, Selection::All) => (offsets, Selection::All),
+            None if whole
+                && matches!(selection, Selection::All)
+                && offsets.last() == Some(&child.len()) =>
+            {
+                (offsets, Selection::All)
+            }
             _ => {
                 rows.clear();
                 selected.clear();

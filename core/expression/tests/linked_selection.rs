@@ -520,3 +520,21 @@ fn neighbouring_rows_draw_independently() {
     let correlation = product / rows.len() as f64 * 12.0;
     assert!(correlation.abs() < 0.03, "{correlation}");
 }
+
+#[test]
+fn nested_loops_ignore_unused_items_of_a_longer_buffer() {
+    let code = Program::standard("map(items, sum(map(items, #.n)))").unwrap();
+    let mut slots = Slots::new();
+    let map = slots.link(code.slots());
+    let items = slots.intern("items");
+    let item = slots.scope();
+    let number = slots.field(item, "n");
+    let mut child = Storage::new(&slots, 5);
+    child.bind(number, Column::I64(&[1, 2, 3, 4, 5]));
+    let mut data = Storage::new(&slots, 2);
+    data.publish_list(items, vec![0, 1, 3], &mut child, item);
+    let mut out = Output::new();
+    Runner::new().run(&code.link(&map, &data), &mut out);
+    let rows = [0, 1].map(|i| out.at(i).materialize().to_string());
+    assert_eq!(rows, ["[1]", "[5,5]"]);
+}

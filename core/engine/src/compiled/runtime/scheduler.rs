@@ -752,7 +752,8 @@ impl<'a> Frame<'a> {
                     self.fail(r, node.error(message.clone()))
                 }
             }
-            Op::Input(_) | Op::Output(_) | Op::Function(_) | Op::Custom => {
+            Op::Function(script) => self.javascript(node, script, rows, depth, cx).await,
+            Op::Input(_) | Op::Output(_) | Op::Legacy | Op::Custom => {
                 self.host(node, rows, depth, cx).await
             }
             Op::Assert(..) => unreachable!(),
@@ -812,13 +813,10 @@ impl<'a> Frame<'a> {
                 (offsets, Some(items))
             }
         };
-        let mut parents = vec![];
-        if node.needs_history || cx.options.seed.is_some() || cx.journal.is_some() {
-            parents = Column::parents(&offsets, rows.iter().copied())
-        }
+        let parents = Column::parents(&offsets, rows.iter().copied());
         let len = offsets[rows.len()];
         frame.start_child(len, cx);
-        frame.descend(self, parents.iter().copied(), cx);
+        frame.descend(self, parents.iter().copied());
         match items {
             Some(items) => frame.data.adopt(item, items),
             None => self.data.exchange_list(node.arg, &mut frame.data),

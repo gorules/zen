@@ -1,218 +1,281 @@
 use super::*;
 use crate::nodes::function::v2::strip::TypeStripper;
 use rquickjs::context::intrinsic;
-use std::sync::atomic::{AtomicU32, Ordering};
-use swc_common::{input::StringInput, source_map::SmallPos, BytePos};
+use std::collections::HashSet;
+use swc_common::{Mark, SyntaxContext, GLOBALS};
 use swc_ecma_ast as ast;
-use swc_ecma_parser::{lexer::Lexer, Parser, Syntax};
+use swc_ecma_transforms_base::resolver;
+use swc_ecma_visit::{Visit, VisitMutWith, VisitWith};
 
-static MODULES: AtomicU32 = AtomicU32::new(0);
+const LIBRARIES: [&str; 2] = ["dayjs", "big.js"];
 
-pub(super) struct Script {
-    pub source: Name,
-    pub code: Option<Arc<Bytecode>>,
-    pub handler: Option<Handler>,
-    pub stateless: Option<u32>,
-}
-#[derive(Clone)]
-pub(in crate::compiled) struct Handler {
-    pub name: String,
-    pub fields: Vec<Name>,
-    pub inputs: Vec<Slot>,
-}
 impl Compiler {
-    pub(super) fn script(&mut self, id: &str, source: &Name) -> &Script {
-        let next = self.scripts.len();
-        self.scripts.entry(source.clone()).or_insert_with(|| {
-            let source = TypeStripper::strip(source);
-            let code = (|| {
-                if self.js_compiler.is_none() {
-                    let rt = rquickjs::Runtime::new().ok()?;
-                    let loader = crate::nodes::function::v2::module::ModuleLoader::new();
-                    rt.set_loader(loader.clone(), loader);
-                    self.js_compiler = rquickjs::Context::custom::<(
-                        intrinsic::Eval,
-                        intrinsic::RegExpCompiler,
-                    )>(&rt)
-                    .ok();
-                }
-                Bytecode::compile(self.js_compiler.as_ref()?, id, &source)
-            })();
-            let module = code.as_ref().and_then(|_| Self::parse(&source));
-            let export = module
-                .as_ref()
-                .and_then(|module| match module.body.as_slice() {
-                    [ast::ModuleItem::ModuleDecl(ast::ModuleDecl::ExportDecl(e))] => Some(&e.decl),
-                    _ => None,
-                });
+    pub(super) fn script(&mut self, id: &Name, source: &Name) -> Script {
+        let key = (id.clone(), source.clone());
+        if let Some(script) = self.scripts.get(&key) {
+            return script.clone();
+        }
+        let source = TypeStripper::strip(source);
+        let mut script = TypeStripper::parse(&source).map_or_else(Script::default, Facts::read);
+        let parts = script.parts.join(", ");
+        let code = match script.sharing {
+            Sharing::Module => &format!("{source}\nexport const $parts = () => [{parts}];"),
+            _ => source.as_ref(),
+        };
+        script.code = self.bytecode(id, code);
+        if script.code.is_none() {
+            script.sharing = Sharing::Nothing
+        }
+        script.source = source;
+        self.scripts.insert(key, script.clone());
+        script
+    }
+
+    fn bytecode(&mut self, id: &str, source: &str) -> Option<Arc<Bytecode>> {
+        if self.js_compiler.is_none() {
+            let rt = rquickjs::Runtime::new().ok()?;
+            let loader = crate::nodes::function::v2::module::ModuleLoader::new();
+            rt.set_loader(loader.clone(), loader);
+            type Parsing = (intrinsic::Eval, intrinsic::RegExpCompiler);
+            self.js_compiler = rquickjs::Context::custom::<Parsing>(&rt).ok();
+        }
+        Bytecode::compile(self.js_compiler.as_ref()?, id, source)
+    }
+}
+
+/// What the syntax of a module tells about the state its rows could share.
+/// A doubt costs only speed, as the seal of a realm has the last word.
+#[derive(Default)]
+struct Facts {
+    script: Script,
+    /// The context of names which the module does not declare.
+    globals: SyntaxContext,
+    input: Option<ast::Id>,
+    fields: Vec<(Name, Slot)>,
+    /// It uses its input other than by reading fields.
+    whole: bool,
+    imported: HashSet<ast::Id>,
+    locals: HashSet<ast::Id>,
+    written: HashSet<ast::Id>,
+    writing: bool,
+    functions: usize,
+    /// It can reach around the seal of a shared realm.
+    open: bool,
+    /// Its top level holds more than values which can be frozen.
+    state: bool,
+}
+impl Facts {
+    fn read(mut module: ast::Module) -> Script {
+        GLOBALS.set(&Default::default(), || {
+            let unresolved = Mark::new();
+            module.visit_mut_with(&mut resolver(unresolved, Mark::new(), false));
+            let mut facts = Self {
+                globals: SyntaxContext::empty().apply_mark(unresolved),
+                input: module.body.iter().find_map(Self::input),
+                ..Self::default()
+            };
+            module.visit_with(&mut facts);
+            let state = facts.state || !facts.written.is_subset(&facts.locals);
             Script {
-                stateless: export
-                    .filter(|decl| Self::stateless(decl, &source))
-                    .map(|_| MODULES.fetch_add(1, Ordering::Relaxed)),
-                handler: export.and_then(|decl| Handler::admit(decl, next)),
-                source,
-                code,
+                sharing: match (facts.open, state) {
+                    (true, _) => Sharing::Nothing,
+                    (_, true) => Sharing::Realm,
+                    _ => Sharing::Module,
+                },
+                fields: (facts.input.is_some() && !facts.whole).then_some(facts.fields),
+                ..facts.script
             }
         })
     }
 
-    fn parse(source: &str) -> Option<ast::Module> {
-        let lexer = Lexer::new(
-            Syntax::Es(Default::default()),
-            Default::default(),
-            StringInput::new(source, BytePos(0), BytePos::from_usize(source.len())),
-            None,
-        );
-        let mut parser = Parser::new_from(lexer);
-        let module = parser.parse_module().ok()?;
-        parser.take_errors().is_empty().then_some(module)
-    }
-
-    fn stateless(decl: &ast::Decl, source: &str) -> bool {
-        use ast::*;
-        match decl {
-            Decl::Fn(_) => source.matches("handler").count() == 1 && !source.contains("\\u"),
-            Decl::Var(v) if v.kind == VarDeclKind::Const => {
-                let [var] = v.decls.as_slice() else {
-                    return false;
-                };
-                matches!(var.name, Pat::Ident(_))
-                    && matches!(var.init.as_deref(), Some(Expr::Arrow(_) | Expr::Fn(_)))
-            }
-            _ => false,
-        }
-    }
-}
-impl Handler {
-    fn admit(decl: &ast::Decl, index: usize) -> Option<Self> {
-        use ast::*;
-        let mut handler = Self {
-            name: format!("lane{index}"),
-            fields: vec![],
-            inputs: vec![],
-        };
-        let mut scope = Scope {
-            input: "",
-            locals: vec![],
-            fields: &mut handler.fields,
-        };
-        let ok = match decl {
-            Decl::Fn(f) if f.ident.sym == "handler" && !f.function.is_generator => {
-                let [p] = f.function.params.as_slice() else {
-                    return None;
-                };
-                scope.input = Scope::param(&p.pat)?;
-                scope.statements(&f.function.body.as_ref()?.stmts)
-            }
-            Decl::Var(v) if v.kind == VarDeclKind::Const => {
-                let [var] = v.decls.as_slice() else {
-                    return None;
-                };
-                if !matches!(&var.name,Pat::Ident(id) if id.sym=="handler") {
-                    return None;
-                }
-                let ast::Expr::Arrow(f) = var.init.as_deref()? else {
-                    return None;
-                };
-                let [p] = f.params.as_slice() else {
-                    return None;
-                };
-                scope.input = Scope::param(p)?;
-                match f.body.as_ref() {
-                    BlockStmtOrExpr::BlockStmt(b) => scope.statements(&b.stmts),
-                    BlockStmtOrExpr::Expr(e) => scope.check(e),
+    /// The name of the first parameter of the handler.
+    fn input(item: &ast::ModuleItem) -> Option<ast::Id> {
+        let decl = &item.as_module_decl()?.as_export_decl()?.decl;
+        let pat = match decl {
+            ast::Decl::Fn(f) if f.ident.sym == "handler" => &f.function.params.first()?.pat,
+            ast::Decl::Var(v) => {
+                let var = v.decls.first()?;
+                var.name.as_ident().filter(|name| name.sym == "handler")?;
+                match var.init.as_deref()? {
+                    ast::Expr::Arrow(f) => f.params.first()?,
+                    ast::Expr::Fn(f) => &f.function.params.first()?.pat,
+                    _ => return None,
                 }
             }
             _ => return None,
         };
-        ok.then_some(handler)
+        pat.as_ident().map(|name| name.to_id())
+    }
+
+    fn is_global(&self, name: &ast::Ident) -> bool {
+        name.ctxt == self.globals
+    }
+    fn declare(&mut self, name: &ast::Ident) {
+        match self.functions {
+            0 => self.script.parts.push(name.sym.to_string()),
+            _ => _ = self.locals.insert(name.to_id()),
+        }
+    }
+    fn write(&mut self, writing: bool, visit: impl FnOnce(&mut Self)) {
+        let outer = std::mem::replace(&mut self.writing, writing);
+        visit(self);
+        self.writing = outer
+    }
+    fn nested(&mut self, visit: impl FnOnce(&mut Self)) {
+        self.functions += 1;
+        self.write(false, visit);
+        self.functions -= 1
+    }
+    /// Only a function may do this without leaving state in the module.
+    fn acts(&mut self, visit: impl FnOnce(&mut Self)) {
+        self.state |= self.functions == 0;
+        visit(self)
+    }
+    fn opens(&mut self, _: impl FnOnce(&mut Self)) {
+        self.open = true
     }
 }
 
-// Whitelist the entire module, not just its result expression. Bindings
-// cannot escape, and only own primitive input fields reach this realm.
-struct Scope<'a> {
-    input: &'a str,
-    locals: Vec<&'a str>,
-    fields: &'a mut Vec<Name>,
+macro_rules! visits {
+    ($($visit:ident($node:ident) => $how:ident,)*) => {
+        $(fn $visit(&mut self, n: &ast::$node) {
+            self.$how(|this| n.visit_children_with(this))
+        })*
+    };
 }
-impl<'a> Scope<'a> {
-    fn param(p: &'a ast::Pat) -> Option<&'a str> {
-        match p {
-            ast::Pat::Ident(i) => Some(i.sym.as_ref()),
-            _ => None,
+
+impl Visit for Facts {
+    visits! {
+        visit_function(Function) => nested,
+        visit_constructor(Constructor) => nested,
+        visit_arrow_expr(ArrowExpr) => nested,
+        visit_opt_call(OptCall) => acts,
+        visit_new_expr(NewExpr) => acts,
+        visit_tagged_tpl(TaggedTpl) => acts,
+        visit_computed_prop_name(ComputedPropName) => acts,
+        visit_export_default_decl(ExportDefaultDecl) => acts,
+        visit_export_all(ExportAll) => opens,
+        visit_import(Import) => opens,
+        visit_meta_prop_expr(MetaPropExpr) => opens,
+        visit_static_block(StaticBlock) => opens,
+    }
+    fn visit_ident(&mut self, name: &ast::Ident) {
+        #[rustfmt::skip]
+        let hidden = name.sym.starts_with("__") || matches!(
+            &*name.sym, "globalThis" | "eval" | "Function" | "Reflect" | "Proxy" | "WeakRef"
+                | "FinalizationRegistry" | "performance"
+        );
+        let own = matches!(&*name.sym, "config" | "console");
+        let (id, global) = (name.to_id(), self.is_global(name));
+        self.script.console |= global && own;
+        self.whole |= self.input.as_ref() == Some(&id) || global && name.sym == "arguments";
+        self.open |= global && hidden;
+        if self.writing {
+            self.open |= global && !own || self.imported.contains(&id);
+            self.written.insert(id);
         }
     }
-    fn statements(&mut self, stmts: &'a [ast::Stmt]) -> bool {
-        use ast::{Decl, Stmt, VarDeclKind};
-        for (i, s) in stmts.iter().enumerate() {
-            match s {
-                Stmt::Decl(Decl::Var(v))
-                    if matches!(v.kind, VarDeclKind::Const | VarDeclKind::Let) =>
-                {
-                    for d in &v.decls {
-                        let Some(name) = Self::param(&d.name) else {
-                            return false;
-                        };
-                        if name == self.input || !d.init.as_ref().is_some_and(|e| self.check(e)) {
-                            return false;
-                        }
-                        self.locals.push(name);
-                    }
-                }
-                Stmt::Return(r) => {
-                    return i + 1 == stmts.len() && r.arg.as_ref().is_some_and(|e| self.check(e))
-                }
-                Stmt::If(stmt) => {
-                    if !self.check(&stmt.test) || !self.returns(&stmt.cons) {
-                        return false;
-                    }
-                    if let Some(alt) = &stmt.alt {
-                        return i + 1 == stmts.len() && self.returns(alt);
-                    }
-                }
-                _ => return false,
+    fn visit_ident_name(&mut self, name: &ast::IdentName) {
+        self.script.draws |= name.sym == "random"
+    }
+    fn visit_str(&mut self, text: &ast::Str) {
+        self.script.draws |= text.value == *"random"
+    }
+    fn visit_binding_ident(&mut self, name: &ast::BindingIdent) {
+        self.script.draws |= name.sym == "random";
+        match self.writing {
+            true => self.visit_ident(name),
+            false => self.declare(name),
+        }
+    }
+    fn visit_member_expr(&mut self, e: &ast::MemberExpr) {
+        let name = e.prop.as_ident().map_or("", |name| name.sym.as_ref());
+        #[rustfmt::skip]
+        let writing = self.writing || matches!(
+            name, "extend" | "fill" | "locale" | "pop" | "push" | "reverse" | "shift" | "sort"
+                | "splice" | "unshift"
+        );
+        self.open |= writing && name == "prototype";
+        let input = (e.obj.as_ident()).is_some_and(|o| self.input == Some(o.to_id()));
+        #[rustfmt::skip]
+        let own = !name.starts_with("__") && !matches!(
+            name, "" | "$nodes" | "hasOwnProperty" | "isPrototypeOf" | "propertyIsEnumerable"
+                | "toLocaleString" | "toString" | "valueOf"
+        );
+        if input && own {
+            if !self.fields.iter().any(|(field, _)| **field == *name) {
+                self.fields.push((name.into(), Slot::ROOT))
             }
+            return;
         }
-        false
+        self.write(writing, |this| e.obj.visit_with(this));
+        self.write(false, |this| e.prop.visit_with(this))
     }
-    fn returns(&mut self, s: &'a ast::Stmt) -> bool {
-        let len = self.locals.len();
-        let ok = match s {
-            ast::Stmt::Block(b) => self.statements(&b.stmts),
-            _ => self.statements(std::slice::from_ref(s)),
+    fn visit_assign_target(&mut self, target: &ast::AssignTarget) {
+        self.acts(|this| this.write(true, |this| target.visit_children_with(this)))
+    }
+    fn visit_update_expr(&mut self, e: &ast::UpdateExpr) {
+        self.acts(|this| this.write(true, |this| e.visit_children_with(this)))
+    }
+    fn visit_unary_expr(&mut self, e: &ast::UnaryExpr) {
+        let delete = e.op == ast::UnaryOp::Delete;
+        self.write(delete, |this| e.visit_children_with(this))
+    }
+    fn visit_for_head(&mut self, head: &ast::ForHead) {
+        self.write(head.is_pat(), |this| head.visit_children_with(this))
+    }
+
+    fn visit_import_decl(&mut self, import: &ast::ImportDecl) {
+        let library = LIBRARIES.iter().find(|name| import.src.value == **name);
+        self.open |= library.is_none();
+        self.script.libraries.extend(library);
+        let names = import.specifiers.iter().map(|s| s.local().to_id());
+        self.imported.extend(names)
+    }
+    fn visit_named_export(&mut self, export: &ast::NamedExport) {
+        self.open |= export.src.is_some()
+    }
+    fn visit_await_expr(&mut self, e: &ast::AwaitExpr) {
+        self.open |= self.functions == 0;
+        e.visit_children_with(self)
+    }
+
+    fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
+        self.declare(&f.ident);
+        f.function.visit_with(self)
+    }
+    fn visit_class_decl(&mut self, c: &ast::ClassDecl) {
+        self.declare(&c.ident);
+        c.class.visit_with(self)
+    }
+
+    fn visit_stmt(&mut self, s: &ast::Stmt) {
+        self.state |= self.functions == 0 && !s.is_decl() && !s.is_empty();
+        s.visit_children_with(self)
+    }
+    fn visit_regex(&mut self, r: &ast::Regex) {
+        self.state |= self.functions == 0 && r.flags.contains(['g', 'y'])
+    }
+    fn visit_call_expr(&mut self, e: &ast::CallExpr) {
+        let freeze = |callee: &ast::Expr| {
+            let member = callee.as_member()?;
+            let names = (member.obj.as_ident()?, member.prop.as_ident()?);
+            Some(names.0.sym == "Object" && self.is_global(names.0) && names.1.sym == "freeze")
         };
-        self.locals.truncate(len);
-        ok
+        let frozen = e.callee.as_expr().and_then(|callee| freeze(callee));
+        self.state |= self.functions == 0 && frozen != Some(true);
+        self.write(false, |this| e.visit_children_with(this))
     }
-    fn check(&mut self, e: &ast::Expr) -> bool {
-        use ast::{BinaryOp::*, Expr as E, Lit, MemberProp, Prop, PropName, PropOrSpread, UnaryOp};
-        match e{
-            E::Ident(id)=>self.locals.contains(&id.sym.as_ref()),
-            E::Paren(p)=>self.check(&p.expr),
-            E::Await(a)=>self.check(&a.arg),
-            E::Cond(c)=>self.check(&c.test)&&self.check(&c.cons)&&self.check(&c.alt),
-            E::Unary(u) if matches!(u.op,UnaryOp::Plus|UnaryOp::Minus|UnaryOp::Bang|UnaryOp::TypeOf)=>self.check(&u.arg),
-            E::Object(obj)=>obj.props.iter().all(|p|{
-                let PropOrSpread::Prop(p)=p else{return false};
-                match p.as_ref(){
-                    Prop::Shorthand(k)=>self.locals.contains(&k.sym.as_ref()) && !matches!(k.sym.as_ref(),"then"|"__proto__"),
-                    Prop::KeyValue(kv)=>matches!(&kv.key,PropName::Ident(key) if !matches!(key.sym.as_ref(),"then"|"__proto__")) && self.check(&kv.value),
-                    _=>false,
-                }
-            }),
-            E::Lit(Lit::Num(_)|Lit::Bool(_)|Lit::Null(_)|Lit::Str(_))=>true,
-            E::Bin(b) if matches!(b.op,Add|Sub|Mul|Div|Mod|Lt|LtEq|Gt|GtEq|EqEqEq|NotEqEq|EqEq|NotEq|LogicalAnd|LogicalOr|NullishCoalescing)=>{
-                self.check(&b.left) && self.check(&b.right)
-            }
-            E::Member(m) if matches!(m.obj.as_ref(),E::Ident(id) if id.sym==self.input)=>{
-                let MemberProp::Ident(field)=&m.prop else{return false};
-                let key:&str=field.sym.as_ref();
-                if matches!(key,"$nodes"|"__proto__"|"constructor"|"prototype"){return false}
-                if !self.fields.iter().any(|k|k.as_ref()==key){self.fields.push(key.into())}
-                true
-            }
-            _=>false
-        }
+    fn visit_class_method(&mut self, m: &ast::ClassMethod) {
+        self.state |= m.is_static && m.kind == ast::MethodKind::Getter;
+        m.visit_children_with(self)
+    }
+    fn visit_class_prop(&mut self, p: &ast::ClassProp) {
+        self.state |= p.is_static;
+        p.visit_children_with(self)
+    }
+    fn visit_private_prop(&mut self, p: &ast::PrivateProp) {
+        self.state |= p.is_static;
+        p.visit_children_with(self)
     }
 }

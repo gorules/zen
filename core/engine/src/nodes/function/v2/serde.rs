@@ -132,7 +132,7 @@ impl<'js> IntoJs<'js> for JsValueWithNodes {
 }
 
 #[derive(JsLifetime)]
-pub(super) struct NodesProxy<'js>(Function<'js>);
+pub(crate) struct NodesProxy<'js>(Function<'js>);
 
 impl<'js> NodesProxy<'js> {
     fn get(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
@@ -148,7 +148,7 @@ impl<'js> NodesProxy<'js> {
     }
 }
 
-pub(super) const NODES_PROXY: &str = r#"
+pub(crate) const NODES_PROXY: &str = r#"
             (() => {
               const _data = { loaded: false, inner: null };
               const data = () => {

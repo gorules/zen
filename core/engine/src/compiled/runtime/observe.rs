@@ -16,9 +16,8 @@ pub struct Diagnostics {
     pub lookups: usize,
     pub validation_fallbacks: usize,
     pub child_preparations: usize,
+    /// Realms made for a single request.
     pub runtimes: usize,
-    pub wrappers: usize,
-    pub bytecode_loads: usize,
 }
 impl Diagnostics {
     pub fn widths(&self) -> Vec<usize> {

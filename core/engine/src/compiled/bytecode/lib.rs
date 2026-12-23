@@ -39,24 +39,24 @@ impl Bytecode {
 
 pub struct Heap {
     usage: Rc<Usage>,
-    limit: usize,
     kept: Vec<*mut u8>,
 }
 #[derive(Default)]
 pub struct Usage {
     pub bytes: Cell<usize>,
+    pub limit: Cell<usize>,
     pub keep_freed: Cell<bool>,
 }
 impl Heap {
     const SMALL: usize = 4096;
 
-    pub fn new(usage: Rc<Usage>, limit: usize) -> Self {
+    pub fn new(usage: Rc<Usage>) -> Self {
         let kept = Vec::new();
-        Self { usage, limit, kept }
+        Self { usage, kept }
     }
 
     fn admits(&self, size: usize) -> bool {
-        size <= Self::SMALL || self.usage.bytes.get().saturating_add(size) <= self.limit
+        size <= Self::SMALL || self.usage.bytes.get().saturating_add(size) <= self.usage.limit.get()
     }
 
     fn track(&self, ptr: *mut u8, held: usize) -> *mut u8 {

@@ -12,7 +12,7 @@ pub(crate) mod console;
 pub(crate) mod http;
 pub(crate) mod zen;
 
-static JS_BUNDLE: Bundle = embed! {
+pub(crate) static JS_BUNDLE: Bundle = embed! {
     "dayjs": "js/dayjs.mjs",
     "big.js": "js/big.mjs",
     "zod": "js/zod.mjs"

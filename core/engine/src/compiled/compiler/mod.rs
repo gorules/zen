@@ -1,7 +1,6 @@
 mod dispatch;
 mod graph;
 mod javascript;
-pub(super) use javascript::Handler;
 mod link;
 mod policy;
 mod schedule;
@@ -29,7 +28,7 @@ struct Compiler {
     effects: usize,
     slots: Slots,
     local_effects: usize,
-    scripts: HashMap<Name, javascript::Script>,
+    scripts: HashMap<(Name, Name), Script>,
     js_compiler: Option<rquickjs::Context>,
     shared_state: bool,
     isolate: bool,

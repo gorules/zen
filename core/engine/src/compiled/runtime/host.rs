@@ -2,11 +2,8 @@ use super::*;
 use crate::decision_graph::cleaner::ZEN_RESERVED_PROPERTIES;
 use crate::decision_graph::graph::handle_node;
 use crate::nodes::{
-    custom::CustomNodeHandler,
-    function::{v2::FunctionV2NodeHandler, FunctionNodeHandler},
-    input::InputNodeHandler,
-    output::OutputNodeHandler,
-    NodeContext, NodeContextBase, NodeContextConfig,
+    custom::CustomNodeHandler, function::FunctionNodeHandler, input::InputNodeHandler,
+    output::OutputNodeHandler, NodeContextBase, NodeContextConfig,
 };
 use std::cell::RefCell;
 
@@ -18,12 +15,11 @@ impl<'a> Frame<'a> {
         depth: u8,
         cx: &mut Context<'_>,
     ) {
-        let (schema, script) = match &node.op {
-            Op::Input(schema) | Op::Output(schema) => (schema.as_ref(), None),
-            Op::Function(script) => (None, Some(script)),
-            _ => (None, None),
+        let schema = match &node.op {
+            Op::Input(schema) | Op::Output(schema) => schema.as_ref(),
+            _ => None,
         };
-        let exceptions = if let Some(plan) = schema.and_then(|s| s.validation.as_ref()) {
+        let exceptions = schema.and_then(|s| s.validation.as_ref()).map(|plan| {
             let input = matches!(node.op, Op::Input(_));
             let fallback = plan.exceptions(&self.data, node.input, input, rows);
             if input && fallback.len() != rows.len() {
@@ -33,10 +29,8 @@ impl<'a> Frame<'a> {
                     self.write(node.value, rows, |data, r| data.at(node.input, r))
                 }
             }
-            Some(fallback)
-        } else {
-            script.and_then(|s| self.javascript(node, s, rows, cx))
-        };
+            fallback
+        });
         let rows = exceptions.as_deref().unwrap_or(rows);
         if rows.is_empty() {
             return;
@@ -90,29 +84,6 @@ impl<'a> Frame<'a> {
             let error = schema.and_then(|s| s.error.clone());
             let response = match &node.model.kind {
                 _ if error.is_some() => ctx.error(error.unwrap_or_default()),
-                Kind::FunctionNode {
-                    content: crate::model::FunctionNodeContent::Version2(content),
-                } => {
-                    let ctx = NodeContext::from_base(ctx, content.clone());
-                    let code = script.and_then(|s| s.bytecode.as_deref());
-                    let shared = match script.zip(code) {
-                        Some((script, code)) if cx.request.is_none() => {
-                            script.sharing.attempt(&ctx, code).await
-                        }
-                        _ => None,
-                    };
-                    if let Some(response) = shared {
-                        ctx.trace(|t| t.log = response.logs);
-                        ctx.success(response.data)
-                    } else {
-                        let mut loaded = false;
-                        let created = !ctx.extensions.function_runtime.initialized();
-                        cx.observe(|d| d.runtimes += usize::from(created));
-                        let result = FunctionV2NodeHandler.execute(ctx, code, &mut loaded).await;
-                        cx.observe(|d| d.bytecode_loads += usize::from(loaded));
-                        result
-                    }
-                }
                 Kind::FunctionNode { content } => {
                     handle_node(ctx, content.clone(), FunctionNodeHandler).await
                 }

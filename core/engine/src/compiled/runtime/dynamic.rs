@@ -192,7 +192,7 @@ impl Frame<'_> {
         let mut out = self.data.buffer();
         let mut f = Frame::new(&plan.slots);
         f.start_child(rows.len(), cx);
-        f.descend(self, rows.iter().copied(), cx);
+        f.descend(self, rows.iter().copied());
         let from = node.each.map_or(node.arg, |e| e.item);
         // Resolved plans borrow the caller's live view until this invocation
         // returns. Resolve mutable aliases before crossing a host boundary.
@@ -220,7 +220,6 @@ impl Frame<'_> {
         }
         let domain: Vec<_> = (0..rows.len()).collect();
         let opened = cx.enter(!child.pure);
-        let mut realm = None;
         let mut inner = Context {
             evaluation: cx.evaluation,
             history: parent.as_ref().map(|h| h as &dyn history::History),
@@ -236,7 +235,6 @@ impl Frame<'_> {
                     .extensions(req.function_runtime.clone(), cx.evaluation)
             }),
             options: cx.options,
-            realm: &mut realm,
             metrics: cx.metrics.as_deref_mut(),
             journal: cx.journal.as_deref_mut(),
         };

@@ -1,11 +1,8 @@
 use super::*;
 use crate::model::TransformAttributes;
 use crate::nodes::{
-    custom::DynamicCustomNode,
-    function::v2::{function::Function, shared::Sharing},
-    http_handler::DynamicHttpHandler,
-    validator_cache::ValidatorCache,
-    NodeHandlerExtensions,
+    custom::DynamicCustomNode, function::v2::function::Function, http_handler::DynamicHttpHandler,
+    validator_cache::ValidatorCache, NodeHandlerExtensions,
 };
 use crate::policy::{evaluator::EvalArtifact, BlockRef};
 use std::rc::Rc;
@@ -33,7 +30,6 @@ pub(super) struct Host {
     pub custom_node: DynamicCustomNode,
     pub http_handler: DynamicHttpHandler,
     pub validators: ValidatorCache,
-    pub stripped_functions: Option<Arc<ahash::HashMap<Name, Name>>>,
     pub children: Cache,
 }
 impl Host {
@@ -49,7 +45,6 @@ impl Host {
             loader: self.loader.clone(),
             custom_node: self.custom_node.clone(),
             http_handler: self.http_handler.clone(),
-            stripped_functions: self.stripped_functions.clone(),
             limited: true,
             ..Default::default()
         }
@@ -162,6 +157,7 @@ pub(super) enum Op {
     Assert(Target, Vec<Condition>),
     Call(Child),
     Function(Script),
+    Legacy,
     Custom,
 }
 #[derive(Default)]
@@ -182,11 +178,29 @@ pub(super) struct Schema {
     pub salt: u64,
     pub error: Option<String>,
 }
-#[derive(Default)]
+/// How much of a realm the rows of a script share.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum Sharing {
+    /// Each request has a realm of its own.
+    #[default]
+    Nothing,
+    /// Each row evaluates the module again in one sealed realm.
+    Realm,
+    /// Rows call the same handler, as the module keeps no state.
+    Module,
+}
+#[derive(Clone, Default)]
 pub(super) struct Script {
-    pub handler: Option<compiler::Handler>,
-    pub bytecode: Option<Arc<Bytecode>>,
+    pub source: Name,
+    pub code: Option<Arc<Bytecode>>,
     pub sharing: Sharing,
+    pub libraries: Vec<&'static str>,
+    /// The top-level values of a module which can be shared once frozen.
+    pub parts: Vec<String>,
+    /// The input fields it reads, unless it uses the input whole.
+    pub fields: Option<Vec<(Name, Slot)>>,
+    pub console: bool,
+    pub draws: bool,
 }
 impl Op {
     pub fn assignments(&self) -> Option<&Assign> {

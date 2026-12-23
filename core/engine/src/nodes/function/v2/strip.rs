@@ -5,6 +5,7 @@ use swc_common::input::StringInput;
 use swc_common::source_map::SmallPos;
 use swc_common::sync::Lrc;
 use swc_common::{BytePos, SourceMap, GLOBALS};
+use swc_ecma_ast::Module;
 use swc_ecma_parser::{lexer::Lexer, EsSyntax, Parser, Syntax};
 use swc_ts_fast_strip::{operate, Mode, Options};
 
@@ -19,8 +20,8 @@ impl Emitter for SilentEmitter {
 impl TypeStripper {
     pub fn strip(source: &str) -> Arc<str> {
         GLOBALS.set(&Default::default(), || {
-            if let Some(stripped) =
-                Self::operate_with(source, Mode::StripOnly).filter(|code| Self::parses_as_js(code))
+            if let Some(stripped) = Self::operate_with(source, Mode::StripOnly)
+                .filter(|code| Self::parse(code).is_some())
             {
                 return Arc::from(stripped);
             }
@@ -30,7 +31,7 @@ impl TypeStripper {
         })
     }
 
-    fn parses_as_js(source: &str) -> bool {
+    pub fn parse(source: &str) -> Option<Module> {
         let lexer = Lexer::new(
             Syntax::Es(EsSyntax::default()),
             Default::default(),
@@ -42,8 +43,8 @@ impl TypeStripper {
             None,
         );
         let mut parser = Parser::new_from(lexer);
-        let parsed = parser.parse_module();
-        parsed.is_ok() && parser.take_errors().is_empty()
+        let module = parser.parse_module().ok()?;
+        parser.take_errors().is_empty().then_some(module)
     }
 
     fn operate_with(source: &str, mode: Mode) -> Option<String> {

@@ -20,10 +20,18 @@ impl Replay {
             return Ok(());
         };
         let attached = Self::of(ctx).is_some();
-        let _ = ctx.store_userdata(Self(current.clone()));
+        Self::store(ctx, current);
         if attached || !Self::pinned(evaluation) {
             return Ok(());
         }
+        Self::install(ctx)
+    }
+
+    pub fn store(ctx: &Ctx, evaluation: &Rc<EvaluationContext>) {
+        let _ = ctx.store_userdata(Self(evaluation.clone()));
+    }
+
+    pub fn install(ctx: &Ctx) -> rquickjs::Result<()> {
         let install: Function = ctx.eval(include_str!("../../../js/replay.js"))?;
         install.call((Func::from(Self::now), Func::from(Self::random)))
     }

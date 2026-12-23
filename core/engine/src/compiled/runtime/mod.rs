@@ -25,7 +25,6 @@ pub struct Session<'a> {
     pub(super) plan: &'a Program,
     pub(super) frame: Frame<'a>,
     rows: Vec<usize>,
-    realm: Option<javascript::Realm>,
     pub(super) diagnostics: Option<Diagnostics>,
     journal: Option<Journal>,
 }
@@ -40,7 +39,6 @@ struct Context<'s> {
     host: Option<&'s Host>,
     children: Option<&'s Cache>,
     request: &'s mut Option<NodeHandlerExtensions>,
-    realm: &'s mut Option<javascript::Realm>,
     metrics: Option<&'s mut Diagnostics>,
     journal: Option<&'s mut Journal>,
 }
@@ -66,7 +64,6 @@ impl<'a> Session<'a> {
             plan,
             frame: Frame::new(&plan.slots),
             rows: Vec::new(),
-            realm: None,
             diagnostics: None,
             journal: None,
         }
@@ -105,7 +102,6 @@ impl<'a> Session<'a> {
             host: self.plan.host.as_ref(),
             children: self.plan.host.as_ref().map(|h| &h.children),
             request: &mut None,
-            realm: &mut self.realm,
             metrics: self.diagnostics.as_mut(),
             journal: self.journal.as_mut(),
         };
@@ -225,10 +221,8 @@ impl<'a> Frame<'a> {
     fn origin(&self, row: usize) -> usize {
         self.origins.get(row).copied().unwrap_or(row)
     }
-    fn descend(&mut self, parent: &Frame<'_>, rows: impl Iterator<Item = usize>, cx: &Context) {
-        if cx.options.seed.is_some() || cx.journal.is_some() {
-            self.origins.extend(rows.map(|r| parent.origin(r)))
-        }
+    fn descend(&mut self, parent: &Frame<'_>, rows: impl Iterator<Item = usize>) {
+        self.origins.extend(rows.map(|r| parent.origin(r)))
     }
     fn live(&self, row: usize) -> bool {
         self.errors[row].is_none()

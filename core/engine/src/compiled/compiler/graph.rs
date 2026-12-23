@@ -1,8 +1,6 @@
 use super::*;
 use crate::compiled::wire::Json;
-use crate::nodes::{
-    custom::DynamicCustomNode, function::v2::shared::Sharing, http_handler::DynamicHttpHandler,
-};
+use crate::nodes::{custom::DynamicCustomNode, http_handler::DynamicHttpHandler};
 use crate::{decision_graph::schema_dict, Decision};
 
 impl Program {
@@ -39,21 +37,11 @@ impl Program {
         // prototype, even in an earlier invocation of a linked function.
         linker.specialize(&mut graph);
         let modules = linker.scripts.values().filter(|s| s.code.is_some()).count();
-        let stripped_functions = (!linker.scripts.is_empty()).then(|| {
-            Arc::new(
-                linker
-                    .scripts
-                    .into_iter()
-                    .map(|(k, v)| (k, v.source))
-                    .collect(),
-            )
-        });
         let host = Some(Host {
             loader,
             custom_node,
             http_handler,
             validators: linker.validators,
-            stripped_functions,
             children: Cache::default(),
         });
         Ok(Self {
@@ -645,17 +633,18 @@ impl Compiler {
                 }
                 FunctionNode { content } => {
                     self.effects += 1;
-                    let mut script = Script::default();
-                    if let FunctionNodeContent::Version2(content) = content {
-                        let compiled = self.script(&node.id, &content.source);
-                        script.handler = compiled.handler.clone();
-                        script.bytecode = compiled.code.clone();
-                        script.sharing = Sharing::new(compiled.stateless);
-                        let handler = script.handler.as_ref();
-                        self.shared_state |= handler.is_none();
-                        self.isolate |= received && handler.is_none_or(|s| s.fields.len() > 1);
+                    match content {
+                        FunctionNodeContent::Version1(_) => Op::Legacy,
+                        FunctionNodeContent::Version2(content) => {
+                            let script = self.script(&node.id, &content.source);
+                            let again = looped || !stack.is_empty();
+                            self.shared_state |= script.sharing == Sharing::Nothing
+                                || script.sharing == Sharing::Realm && again;
+                            let single = script.fields.as_ref().is_some_and(|f| f.len() < 2);
+                            self.isolate |= received && !single;
+                            Op::Function(script)
+                        }
                     }
-                    Op::Function(script)
                 }
                 CustomNode { .. } => {
                     self.effects += 1;
@@ -815,10 +804,13 @@ impl Compiler {
                 self.widen(list, n.item_result())
             }
             if let Op::Function(script) = &mut n.op {
-                script.handler.take_if(|_| self.shared_state);
-                if let Some(handler) = &mut script.handler {
-                    let inputs = handler.fields.iter();
-                    handler.inputs = inputs.map(|k| self.slots.field(n.arg, k)).collect();
+                if self.shared_state {
+                    script.sharing = Sharing::Nothing
+                }
+                for (name, slot) in script.fields.iter_mut().flatten() {
+                    *slot = self.slots.field(n.arg, name)
+                }
+                if script.sharing != Sharing::Nothing && !script.draws {
                     n.effects -= 1;
                     n.ordered_items = false
                 }
@@ -833,8 +825,8 @@ impl Compiler {
                 || match &n.op {
                     Op::Call(Child::Linked(child)) => child.history,
                     Op::Call(Child::Dynamic(_)) => true,
-                    Op::Function(script) => script.handler.is_none(),
-                    Op::Custom => true,
+                    Op::Function(script) => script.fields.is_none(),
+                    Op::Custom | Op::Legacy => true,
                     op => op.expressions().any(scoped),
                 };
             removed += effects - n.effects;

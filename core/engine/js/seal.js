@@ -1,9 +1,11 @@
-(refuse) => {
+(refuse, guard) => {
   const { defineProperty, freeze, getOwnPropertyDescriptor, getPrototypeOf } = Object;
   const { ownKeys } = Reflect;
+  const { parse } = JSON;
   const trap = { get: refuse, set: refuse };
   const kinds = [() => {}, function* () {}, async () => {}, async function* () {}];
   const live = new Set(['config', 'console', '__getNodesData']);
+  const inherited = new Set(['constructor', 'message', 'name', 'toString', 'valueOf']);
   const hidden = new Set([
     eval,
     ...kinds.map((kind) => kind.constructor),
@@ -34,21 +36,44 @@
     Iterator.from({ next: refuse }),
     Iterator.concat(),
   ];
-  Error.prepareStackTrace = refuse;
+  const here = 'eval_script';
+  const usual = /^(cannot (read|set) property|not a function|value is not iterable|cannot convert undefined)/i;
+  const frame = (site) => {
+    const place = [site.getFileName(), site.getLineNumber(), site.getColumnNumber()];
+    return `    at ${site.getFunctionName() || '<anonymous>'} (${site.isNative() ? 'native' : place.join(':')})\n`;
+  };
+  const judge = (error, sites) => {
+    if (shared.has(error)) return;
+    if (getPrototypeOf(error) !== TypeError.prototype || usual.test(error.message)) {
+      return sites.filter((site) => site.getFileName() !== here).map(frame).join('');
+    }
+  };
+  Error.prepareStackTrace = guard;
   defineProperty(Error, 'prepareStackTrace', trap);
+  JSON.parse = { parse: (text, reviver) => parse(text, reviver && refuse()) }.parse;
   for (const key of Object.keys(globalThis)) {
     let value = globalThis[key];
     const set = (next) => refuse() || (value = next);
     defineProperty(globalThis, key, live.has(key) ? { get: () => value, set } : trap);
   }
-  const share = (roots) => {
-    const found = new Set(roots);
+  const inherit = (object, key, value) => {
+    const set = function (value) {
+      if (this === object) return refuse();
+      defineProperty(this, key, { value, writable: true, enumerable: true, configurable: true });
+    };
+    defineProperty(object, key, { get: () => value, set });
+  };
+  const share = (object, library) => {
+    if (library?.locale) hidden.add(library.locale);
+    const found = new Set();
     const visit = (value) => Object(value) === value && !shared.has(value) && found.add(value);
+    [object].flat().forEach(visit);
     for (const object of found) {
       shared.add(object);
       visit(getPrototypeOf(object));
+      const heirs = object === Object.prototype || object instanceof Error || object === Error.prototype;
       for (const key of ownKeys(object)) {
-        const { value, get, set, enumerable, configurable } = getOwnPropertyDescriptor(object, key);
+        const { value, get, set } = getOwnPropertyDescriptor(object, key);
         if (hidden.has(value)) {
           defineProperty(object, key, trap);
           continue;
@@ -57,23 +82,11 @@
         visit(get);
         if (object === globalThis) continue;
         if (set) defineProperty(object, key, { set: refuse });
-        if (enumerable && configurable && !get) {
-          const read = function () {
-            return this === object ? refuse() : value;
-          };
-          defineProperty(object, key, { get: read, set: refuse });
-        }
+        if (heirs && inherited.has(key)) inherit(object, key, value);
       }
       freeze(object);
     }
   };
   share(roots);
-  const handlers = new Map();
-  return (id, handler) => {
-    if (handler) {
-      share([handler]);
-      handlers.set(id, handler);
-    }
-    return handlers.get(id);
-  };
+  return [share, judge];
 }

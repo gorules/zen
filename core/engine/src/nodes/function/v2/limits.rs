@@ -12,7 +12,6 @@ use zen_engine_bytecode::{Heap, Usage};
 pub(crate) struct Limits {
     time: Cell<Duration>,
     running: Cell<Option<Instant>>,
-    memory: usize,
     heap: Rc<Usage>,
     imports: Cell<usize>,
     converted: Cell<usize>,
@@ -28,16 +27,27 @@ impl Limits {
     const CONTAINER: usize = 64;
 
     pub fn new() -> Rc<Self> {
-        Rc::new(Self {
+        let limits = Rc::new(Self {
             time: Cell::default(),
             running: Cell::default(),
-            memory: ZEN_CONFIG.function_memory_bytes.load(Ordering::Relaxed),
             heap: Rc::default(),
             imports: Cell::default(),
             converted: Cell::default(),
             depth: Cell::default(),
             exceeded: Cell::default(),
-        })
+        });
+        limits.allow(0);
+        limits
+    }
+
+    /// Let the heap grow by the configured limit beyond what it holds.
+    pub fn allow(&self, held: usize) {
+        let memory = ZEN_CONFIG.function_memory_bytes.load(Ordering::Relaxed);
+        self.heap.limit.set(memory.saturating_add(held))
+    }
+
+    pub fn held(&self) -> usize {
+        self.heap.bytes.get()
     }
 
     pub fn runtime(self: &Rc<Self>) -> rquickjs::Result<Runtime> {
@@ -48,7 +58,7 @@ impl Limits {
     }
 
     pub fn heap(&self) -> Heap {
-        Heap::new(self.heap.clone(), self.memory)
+        Heap::new(self.heap.clone())
     }
 
     pub fn import_started(&self) {
@@ -100,7 +110,7 @@ impl Limits {
     fn spend(&self, size: usize) -> Option<&'static str> {
         let converted = self.converted.get().saturating_add(size);
         self.converted.set(converted);
-        if self.heap.bytes.get().saturating_add(converted) > self.memory {
+        if self.heap.bytes.get().saturating_add(converted) > self.heap.limit.get() {
             let reason = "interrupted: memory limit exceeded";
             self.exceeded.set(self.exceeded.get().or(Some(reason)));
         }

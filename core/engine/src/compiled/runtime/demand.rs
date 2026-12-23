@@ -414,7 +414,7 @@ impl<'a> Frame<'a> {
             spans[*r] = (i..i + 1, true);
             parents.push(*r)
         }
-        frame.descend(self, parents.iter().copied(), cx);
+        frame.descend(self, parents.iter().copied());
         let id = (self.data).publish_list(list.source, offsets, &mut frame.data, list.item);
         self.data.list_exceptions(list.source, absent);
         self.members.push(Members {

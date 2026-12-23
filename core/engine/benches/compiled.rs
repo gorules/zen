@@ -412,7 +412,17 @@ fn switches(rt: &tokio::runtime::Runtime) {
                     }
                 });
                 let denom = n as f64;
-                println!("{shape},{len},{load},{n},{prep:.0},{:.2},{:.2},{:.2},{allocs},{},{},{},{},{}",warm/denom,emit/denom,e2e/denom,widths.len(),widths.iter().sum::<usize>(),widths.iter().min().unwrap_or(&0),widths.iter().max().unwrap_or(&0),d.lookups);
+                println!(
+                    "{shape},{len},{load},{n},{prep:.0},{:.2},{:.2},{:.2},{allocs},{},{},{},{},{}",
+                    warm / denom,
+                    emit / denom,
+                    e2e / denom,
+                    widths.len(),
+                    widths.iter().sum::<usize>(),
+                    widths.iter().min().unwrap_or(&0),
+                    widths.iter().max().unwrap_or(&0),
+                    d.lookups
+                );
             }
         }
     }
@@ -440,7 +450,7 @@ fn host_bench(rt: &tokio::runtime::Runtime, js: bool) {
     } else {
         &["one", "two"]
     };
-    println!("mode,rows,trace,prepare_ns,run_ns_row,emit_ns_row,e2e_ns_row,allocs,submissions,min_width,max_width,records,histories,runtimes,wrappers,fresh_ns_row,bytecode_loads");
+    println!("mode,rows,trace,prepare_ns,run_ns_row,emit_ns_row,e2e_ns_row,allocs,submissions,min_width,max_width,records,histories,runtimes,fresh_ns_row");
     for &mode in modes {
         let source = match mode {
             "locals"=>"export const handler = async input => { const unit = input.v ?? 0; return { v: unit > 1 ? unit + 1 : 0 }; };",
@@ -565,7 +575,7 @@ fn host_bench(rt: &tokio::runtime::Runtime, js: bool) {
                     emit(&run)
                 });
                 let denom = n as f64;
-                println!("{mode},{n},{trace},{prep:.0},{:.2},{:.2},{:.2},{allocs},{},{},{},{},{},{},{},{:.2},{}",warm/denom,mat/denom,all/denom,widths.len(),widths.iter().min().unwrap_or(&0),widths.iter().max().unwrap_or(&0),d.records,d.histories,d.runtimes,d.wrappers,fresh/denom,d.bytecode_loads)
+                println!("{mode},{n},{trace},{prep:.0},{:.2},{:.2},{:.2},{allocs},{},{},{},{},{},{},{:.2}",warm/denom,mat/denom,all/denom,widths.len(),widths.iter().min().unwrap_or(&0),widths.iter().max().unwrap_or(&0),d.records,d.histories,d.runtimes,fresh/denom)
             }
         }
     }

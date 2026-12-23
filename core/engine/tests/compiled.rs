@@ -646,7 +646,7 @@ async fn js_state_is_scoped_to_the_request_across_calls_and_loop_items() {
 }
 
 #[tokio::test]
-async fn stateless_js_uses_one_wrapper_and_reuses_only_the_module() {
+async fn stateless_js_runs_in_the_shared_realm() {
     for source in [
         "export const handler = (input: {x:number}) => ({cost: input.x + 1});",
         "export async function handler(input){return {cost:input.x+1}}",
@@ -658,16 +658,12 @@ async fn stateless_js_uses_one_wrapper_and_reuses_only_the_module() {
         let data = Columns::new(3).with("x", Column::I64(&[5, 8, 7]));
         let mut run = plan.session();
         run.enable_diagnostics(true);
-        for (i, opts) in [traced(), Default::default()].into_iter().enumerate() {
+        for opts in [traced(), Default::default()] {
             run.run(View::from(&data).select(&[2, 0, 2]), opts).await;
             assert_eq!(json!(run.result(0).unwrap()), json!({"cost":8}));
             assert_eq!(json!(run.result(1).unwrap()), json!({"cost":6}));
             let d = run.diagnostics().unwrap();
-            assert_eq!(
-                (d.runtimes, d.bytecode_loads, d.wrappers, d.histories),
-                (1 - i, 1 - i, 1, 0),
-                "{d:?}"
-            );
+            assert_eq!((d.runtimes, d.histories), (0, 0), "{d:?}");
         }
     }
 }
@@ -697,7 +693,7 @@ async fn js_log_config_history_and_prototypes_are_request_local() {
     for opts in [traced(), Default::default()] {
         run.run(&data, opts).await;
         let d = run.diagnostics().unwrap();
-        assert_eq!((d.wrappers, d.runtimes), (0, 3));
+        assert_eq!(d.runtimes, 3);
         assert_eq!(
             json!(run.result(2).unwrap()),
             json!({"count":1,"trace":opts.trace,"cost":9})
@@ -720,7 +716,7 @@ async fn stateless_conversion_failures_are_per_row() {
     let mut run = plan.session();
     run.enable_diagnostics(true);
     run.run(&batch, traced()).await;
-    assert_eq!(run.diagnostics().unwrap().wrappers, 1);
+    assert_eq!(run.diagnostics().unwrap().runtimes, 0);
     for (i, item) in batch.iter().enumerate() {
         let v1 = d
             .evaluate(item.into())
@@ -973,7 +969,7 @@ async fn prepared_modules_are_lazy_and_respect_skipped_routes() {
     }
 }
 #[tokio::test]
-async fn scalar_js_batches_booleans_strings_and_nulls_but_isolates_objects() {
+async fn js_batches_scalars_and_objects_alike() {
     let source = r#"export const handler = async (i) => {
         const text = i.text ?? 'none';
         if (!i.enabled) return {label:'off'};
@@ -999,7 +995,7 @@ async fn scalar_js_batches_booleans_strings_and_nulls_but_isolates_objects() {
             assert_eq!(json!(run.result(r).unwrap()), json!(expected.result));
         }
         let m = run.diagnostics().unwrap();
-        assert_eq!((m.wrappers, m.bytecode_loads,), (1, 2), "{m:?}");
+        assert_eq!((m.runtimes, m.histories), (0, 0), "{m:?}");
     }
 }
 #[tokio::test]
@@ -1039,7 +1035,7 @@ async fn mixed_loop_uses_one_bytecode_image_and_stable_positions() {
         json!([{"value":16}])
     );
     let m = run.diagnostics().unwrap();
-    assert_eq!((m.wrappers, m.runtimes), (1, 2));
+    assert_eq!(m.runtimes, 0);
 }
 
 #[tokio::test]

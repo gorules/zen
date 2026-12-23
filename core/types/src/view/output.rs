@@ -1095,7 +1095,7 @@ impl<'a> Storage<'a> {
     pub fn forwards(&self, target: Slot, source: Slot, rows: &[usize]) -> bool {
         rows.len() == self.rows || self.vacant(target) || self.follows(target, source)
     }
-    fn origin(&self, s: Slot) -> Slot {
+    pub(super) fn origin(&self, s: Slot) -> Slot {
         match self.place(s, false) {
             Some((s, steps)) if steps.is_empty() => s,
             _ => s,

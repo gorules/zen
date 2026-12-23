@@ -1,4 +1,4 @@
-use super::Cell;
+use super::{Cell, Kinds};
 use crate::Variable;
 use rust_decimal::Decimal;
 use smallvec::SmallVec;
@@ -121,36 +121,6 @@ impl Json {
         }
         self.0.push(']')
     }
-    pub fn column<T>(
-        &mut self,
-        items: impl IntoIterator<Item = T>,
-        mut write: impl FnMut(&mut Self, T),
-    ) {
-        let mut starts = SmallVec::<[usize; 32]>::new();
-        let open = self.0.len();
-        self.0.push('[');
-        for item in items {
-            self.item();
-            starts.push(self.0.len());
-            write(self, item)
-        }
-        let shorter = (starts.len() > 2).then(|| {
-            let ends = starts.iter().skip(1).map(|next| next - 1);
-            let ends = ends.chain([self.0.len()]);
-            let values: SmallVec<[&str; 32]> = (starts.iter().zip(ends))
-                .map(|(&start, end)| &self.0[start..end])
-                .collect();
-            Column(&values).shorten(self.0.len() + 1 - open)
-        });
-        match shorter.flatten() {
-            Some(text) => {
-                self.0.truncate(open);
-                self.0.push_str(&text)
-            }
-            None => self.0.push(']'),
-        }
-    }
-
     pub fn value(&mut self, v: &Cell) {
         self.cell(v, false)
     }
@@ -166,13 +136,7 @@ impl Json {
             Cell::String(text) => self.string(text),
             Cell::Owned(v) => self.variable(v, encode),
             v => match v.list_len() {
-                Some(len) => {
-                    let write = |json: &mut Self, i| json.cell(&v.element(i), encode);
-                    match encode {
-                        true => self.column(0..len, write),
-                        false => self.list(0..len, write),
-                    }
-                }
+                Some(len) => self.list(0..len, |json, i| json.cell(&v.element(i), encode)),
                 None => {
                     let fields = v.entries();
                     let fields = fields.iter().map(|(k, v)| (k.as_str(), v));
@@ -189,10 +153,7 @@ impl Json {
             Variable::Number(n) => self.number(*n),
             Variable::String(text) => self.string(text),
             Variable::Dynamic(d) => self.string(&d.to_string()),
-            Variable::Array(items) => match encode {
-                true => self.column(items.borrow().iter(), write),
-                false => self.list(items.borrow().iter(), write),
-            },
+            Variable::Array(items) => self.list(items.borrow().iter(), write),
             Variable::Object(fields) => {
                 let fields = fields.borrow();
                 let mut sorted: SmallVec<[(&str, &Variable); 16]> =
@@ -228,24 +189,6 @@ impl Json {
             self.0.push('}')
         }
     }
-    pub fn exceeds(&mut self, v: &Cell, limit: usize) -> bool {
-        let start = self.0.len();
-        let over = if v.is_record() {
-            let mut marked = false;
-            self.0.push('{');
-            v.any_field(|k, v| {
-                marked |= k.starts_with('$');
-                self.key(k).encoded(v);
-                self.0.len() - start >= limit
-            }) || self.0.len() - start + if marked { 14 } else { 1 } > limit
-        } else {
-            self.encoded(v);
-            self.0.len() - start > limit
-        };
-        self.0.truncate(start);
-        over
-    }
-
     pub fn change(&mut self, from: &Cell, to: &Cell) -> bool {
         if !from.is_record() || !to.is_record() {
             let changed = !from.equals(to);
@@ -254,25 +197,16 @@ impl Json {
             }
             return changed;
         }
-        let fields = to.entries();
-        let shorter = fields.iter().any(|(k, v)| {
-            v.is_record() || v.list_len().is_some() || {
+        let shorter = to.any_field(|k, v| {
+            v.kind().has(Kinds::NESTED) || {
                 let prior = from.field(k);
                 !matches!(prior, Cell::Missing) && prior.equals(v)
             }
         });
-        let start = self.0.len();
-        if fields.is_empty() || shorter {
+        if shorter || !to.any_field(|_, _| true) {
             let mut delta = Delta::new(self);
             delta.record(from, to);
-            if delta.finish().is_none() {
-                self.0.truncate(start);
-                return false;
-            }
-            if self.exceeds(to, self.0.len() - start) {
-                return true;
-            }
-            self.0.truncate(start)
+            return delta.finish();
         }
         self.encoded(to);
         true
@@ -283,8 +217,6 @@ pub(super) struct Delta<'j> {
     json: &'j mut Json,
     start: usize,
     set: usize,
-    shared: usize,
-    listed: bool,
     path: String,
     deleted: Vec<String>,
 }
@@ -296,8 +228,6 @@ impl<'j> Delta<'j> {
             set: json.len(),
             json,
             start,
-            shared: 0,
-            listed: false,
             path: String::new(),
             deleted: vec![],
         }
@@ -322,12 +252,7 @@ impl<'j> Delta<'j> {
         self.path.truncate(depth)
     }
     fn write(&mut self, v: &Cell) {
-        self.json.key(&self.path);
-        let start = self.json.len();
-        self.json.encoded(v);
-        if !self.listed {
-            self.shared += self.json.len() - start
-        }
+        self.json.key(&self.path).encoded(v)
     }
     fn value(&mut self, from: &Cell, to: &Cell) {
         if from.is_record() && to.is_record() {
@@ -336,13 +261,11 @@ impl<'j> Delta<'j> {
         if let (Some(a), Some(b)) = (from.list_len(), to.list_len()) {
             if a == b {
                 let depth = self.path.len();
-                let listed = std::mem::replace(&mut self.listed, true);
                 for i in 0..a {
                     write!(self.path, "/{i}").expect("text");
                     self.value(&from.element(i), &to.element(i));
                     self.path.truncate(depth)
                 }
-                self.listed = listed;
                 return;
             }
         }
@@ -354,17 +277,14 @@ impl<'j> Delta<'j> {
         if from.same_source(to) {
             return;
         }
-        let fields = to.entries();
-        for (k, v) in &from.entries() {
-            if fields.binary_search_by(|(f, _)| f.cmp(k)).is_err() {
-                self.field(k, v, &Cell::Missing)
-            }
-        }
-        for (k, v) in &fields {
-            self.field(k, &from.field(k), v)
+        let pairs = from.pairs(to);
+        let missing = |v: &Cell| matches!(v, Cell::Missing);
+        let gone = pairs.iter().filter(|p| missing(&p.2));
+        for (k, v, w) in gone.chain(pairs.iter().filter(|p| !missing(&p.2))) {
+            self.field(k, v, w)
         }
     }
-    pub fn finish(self) -> Option<usize> {
+    pub fn finish(self) -> bool {
         let Self { json, deleted, .. } = self;
         let set = json.len() > self.set;
         if set {
@@ -377,201 +297,6 @@ impl<'j> Delta<'j> {
                 .list(&deleted, |json, path| json.string(path))
         }
         json.push('}');
-        (set || !deleted.is_empty()).then_some(self.shared)
-    }
-}
-
-struct Members<'t>(&'t str);
-impl<'t> Members<'t> {
-    fn take(&mut self) -> &'t str {
-        let bytes = self.0.as_bytes();
-        let (mut depth, mut quoted, mut i) = (0, false, 0);
-        while let Some(&b) = bytes.get(i) {
-            match b {
-                b'\\' if quoted => i += 1,
-                b'"' => quoted = !quoted,
-                _ if quoted => {}
-                b'{' | b'[' => depth += 1,
-                b',' | b':' | b'}' | b']' if depth == 0 => break,
-                b'}' | b']' => depth -= 1,
-                _ => {}
-            }
-            i += 1
-        }
-        let (value, rest) = self.0.split_at(i);
-        self.0 = rest;
-        value
-    }
-}
-impl<'t> Iterator for Members<'t> {
-    type Item = (&'t str, &'t str);
-    fn next(&mut self) -> Option<Self::Item> {
-        self.0 = self.0.strip_prefix(['{', ','])?;
-        let key = self.take();
-        self.0 = self.0.strip_prefix(':')?;
-        Some((key, self.take()))
-    }
-}
-
-struct Column<'c, 't>(&'c [&'t str]);
-impl Column<'_, '_> {
-    fn list_size(items: impl Iterator<Item = usize>) -> usize {
-        items.map(|n| n + 1).sum::<usize>().max(1) + 1
-    }
-    fn offset(start: i64, step: i64, i: usize) -> Option<i64> {
-        i64::try_from(i128::from(start) + i as i128 * i128::from(step)).ok()
-    }
-    fn number(text: &str) -> bool {
-        text.starts_with(|c: char| c == '-' || c.is_ascii_digit())
-    }
-    fn integer(text: &str) -> Option<i64> {
-        Self::number(text).then(|| text.parse().ok())?
-    }
-    fn step(a: &str, b: &str) -> Option<i64> {
-        Self::integer(b)?.checked_sub(Self::integer(a)?)
-    }
-    fn follows(start: &str, step: Option<i64>, i: usize, value: &str) -> bool {
-        match step.zip(Self::integer(start)) {
-            None => value == start,
-            Some((step, start)) => {
-                let value = Self::integer(value);
-                value.is_some() && value == Self::offset(start, step, i)
-            }
-        }
-    }
-    fn aligned(mut a: &str, mut b: &str) -> bool {
-        let digits = |c: char| c.is_ascii_digit() || c == '-';
-        while a != b {
-            let same = a.bytes().zip(b.bytes()).take_while(|(a, b)| a == b);
-            let Some((before, rest)) = b.split_at_checked(same.count()) else {
-                return false;
-            };
-            if !before.trim_end_matches(digits).ends_with(':') {
-                return false;
-            }
-            a = a[before.len()..].trim_start_matches(digits);
-            b = rest.trim_start_matches(digits)
-        }
-        true
-    }
-    fn sequence(values: &[&str]) -> Option<(usize, String)> {
-        if !values[0].starts_with('{') || !values[1].starts_with('{') {
-            return None;
-        }
-        if !Self::aligned(values[0], values[1]) {
-            return None;
-        }
-        let mut next = Members(values[1]);
-        let mut fields = SmallVec::<[_; 8]>::new();
-        for (key, start) in Members(values[0]) {
-            let (_, other) = next.next().filter(|(k, _)| *k == key)?;
-            let step = match start == other {
-                true => None,
-                false => Some(Self::step(start, other)?),
-            };
-            fields.push((key, start, step))
-        }
-        if next.next().is_some() {
-            return None;
-        }
-        let follows = |(i, value): &(usize, &&str)| {
-            let mut members = Members(value);
-            value.starts_with('{')
-                && fields.iter().all(|&(key, start, step)| {
-                    let field = members.next().filter(|(k, _)| *k == key);
-                    field.is_some_and(|(_, v)| Self::follows(start, step, *i, v))
-                })
-                && members.next().is_none()
-        };
-        let len = values.iter().enumerate().take_while(follows).count();
-        (len > 2).then(|| {
-            let mut steps = Json::default();
-            steps.push('{');
-            for (key, _, step) in fields {
-                if let Some(step) = step {
-                    write!(steps.item(), "{key}:{step}").expect("text")
-                }
-            }
-            steps.push('}');
-            (len, steps.0)
-        })
-    }
-    fn run(values: &[&str]) -> (usize, Option<String>) {
-        let same = values.iter().take_while(|v| **v == values[0]).count();
-        if same > 1 || values.len() < 3 {
-            return (same, None);
-        }
-        if let Some((len, step)) = Self::sequence(values) {
-            return (len, Some(step));
-        }
-        if let Some(step) = Self::step(values[0], values[1]) {
-            let follows = |(i, v): &(usize, &&str)| Self::follows(values[0], Some(step), *i, v);
-            let len = values.iter().enumerate().take_while(follows).count();
-            if len > 2 {
-                return (len, Some(step.to_string()));
-            }
-        }
-        (1, None)
-    }
-    fn shorten(&self, mut size: usize) -> Option<String> {
-        let values = self.0;
-        let mut runs = SmallVec::<[_; 32]>::new();
-        let mut at = 0;
-        while at < values.len() {
-            let (len, step) = Self::run(&values[at..]);
-            let tail = match step {
-                _ if len == 1 => String::new(),
-                None => format!(",{len}"),
-                Some(step) => format!(",{len},{step}"),
-            };
-            runs.push((at, tail));
-            at += len
-        }
-        let mut unique = SmallVec::<[&str; 32]>::new();
-        let mut picks = SmallVec::<[usize; 32]>::new();
-        for v in values {
-            picks.push(unique.iter().position(|u| u == v).unwrap_or_else(|| {
-                unique.push(v);
-                unique.len() - 1
-            }));
-            if unique.len() > 128 {
-                break;
-            }
-        }
-        let mut best = None;
-        if runs.len() < values.len() {
-            let entries = runs
-                .iter()
-                .map(|(at, tail)| values[*at].len() + tail.len() + 2);
-            let bytes = 10 + Self::list_size(entries);
-            if bytes + 4 < size {
-                (size, best) = (bytes, Some(true))
-            }
-        }
-        if picks.len() == values.len()
-            && unique.len() < values.len()
-            && (unique.len() < 10 || !Self::number(values[0]))
-        {
-            let digits = |i: &usize| i.checked_ilog10().unwrap_or(0) as usize + 1;
-            let bytes = 16
-                + Self::list_size(unique.iter().map(|v| v.len()))
-                + Self::list_size(picks.iter().map(digits));
-            if bytes + 4 < size {
-                best = Some(false)
-            }
-        }
-        let mut json = Json::default();
-        json.push('{');
-        if best? {
-            let run = |json: &mut Json, (at, tail): (usize, String)| {
-                write!(json, "[{}{tail}]", values[at]).expect("text")
-            };
-            json.key("$runs").list(runs, run)
-        } else {
-            json.key("$pick").list(unique, |json, v| json.push_str(v));
-            json.key("at").integers(picks)
-        }
-        json.push('}');
-        Some(json.0)
+        set || !deleted.is_empty()
     }
 }

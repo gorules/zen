@@ -352,7 +352,6 @@ impl Compiler {
         let mut nodes: Vec<Node> = Vec::new();
         let mut links = Vec::new();
         let mut shapes = Vec::new();
-        let mut touched: Vec<Name> = Vec::new();
         let mut ids = HashMap::default();
         let mut terminals = Vec::new();
         let mut straight = true;
@@ -731,19 +730,10 @@ impl Compiler {
                 join,
                 publish,
                 changes: None,
-                carried: false,
                 stepped: false,
             });
             let last = &nodes[id.0];
             let changes = self.changed(last);
-            let carried = match last.edges.as_slice() {
-                [] => id.0 == 0,
-                edges => {
-                    last.carries()
-                        && changes.is_some()
-                        && edges.iter().all(|e| nodes[e.from.0].carried)
-                }
-            };
             let stepped = |a: &Assignment| {
                 let code = self.code[a.source.id.0].as_ref();
                 code.is_ok_and(lane::Program::has_steps)
@@ -751,9 +741,8 @@ impl Compiler {
             let stepped = (last.op.assignments()).is_some_and(|list| list.iter().any(stepped));
             let step = |k: &Name| Step::Field(k.as_ref().into());
             let last = &mut nodes[id.0];
-            (last.carried, last.stepped) = (carried, stepped);
+            last.stepped = stepped;
             last.changes = changes.as_ref().map(|keys| keys.iter().map(step).collect());
-            touched.extend(changes.into_iter().flatten().filter(|_| carried));
             shapes.push(self.shape(&nodes[id.0], &shapes));
         }
         self.aliased = terminals.iter().any(|(_, id)| aliased[id.0]);
@@ -809,7 +798,6 @@ impl Compiler {
             exports,
             straight,
             history: false,
-            touched,
         })
     }
 

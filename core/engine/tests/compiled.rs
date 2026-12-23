@@ -2738,7 +2738,7 @@ async fn traces_of_a_batch_equal_those_of_single_rows() {
     assert_eq!(nodes[2]["resultColumns"]["total"], json!([2, 4, 6]));
     assert_eq!(
         nodes[3]["results"]["copy"],
-        json!({"$ref":"nodes/e/output/lines"})
+        json!([{"qty":1,"same":2,"total":2},{"qty":2,"same":4,"total":4},{"qty":3,"same":6,"total":6}])
     );
     let failed = many.trace(3).unwrap().document(false)["nodes"].clone();
     assert_eq!(failed.as_array().unwrap().len(), 3);

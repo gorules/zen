@@ -155,15 +155,15 @@ impl<'s, 'a> Reader<'s, 'a> {
             _ => None,
         }
     }
-    pub(super) fn fields(&self) -> Option<Fields<'s>>
+    pub(super) fn patches(&self) -> Option<(Column<'s>, Fields<'s>)>
     where
         'a: 's,
     {
         match self.source {
             _ if !self.steps.is_empty() => None,
-            Source::Missing => Some(vec![]),
-            Source::Slot(data, s) => data.columns(s),
-            _ => self.direct()?.fields(),
+            Source::Missing => Some((Column::Refs(&[]), vec![])),
+            Source::Slot(data, s) => data.patches(s),
+            _ => Some((self.direct()?, vec![])),
         }
     }
     pub fn column(&self) -> Option<Column<'_>> {

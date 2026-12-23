@@ -117,6 +117,7 @@ impl Trace {
 
     fn settle(&self, out: &mut Json, times: Option<&mut Vec<u64>>) {
         let end = self.text.len();
+        out.reserve(end);
         Self::splice(&self.text, 0..end, &self.marks, out, times)
     }
     fn splice(
@@ -183,6 +184,7 @@ impl Trace {
         let path = |sub: &Trace, times: Option<&mut Vec<u64>>| {
             let mut path = Json::default();
             let range = Self::CALL.len() - 1..sub.text.len();
+            path.reserve(range.len());
             let marks = &sub.marks[1..sub.marks.len() - 1];
             Self::splice(&sub.text, range, marks, &mut path, times);
             path
@@ -224,9 +226,9 @@ impl Trace {
         } else if nested && paths.len() == indices.len() {
             out.key("iterationPaths").list(&paths, raw)
         } else {
-            out.key("paths").column(&paths, raw);
+            out.key("paths").list(&paths, raw);
             let index = |out: &mut Json, i| out.integer(i as u64);
-            out.key("iterationPaths").column(indices, index)
+            out.key("iterationPaths").list(indices, index)
         }
         out.push('}')
     }
@@ -237,7 +239,7 @@ impl Trace {
             let mut values = values.into_iter().map(Cell::from);
             match values.len() {
                 1 => json.literal(&values.next().expect("result")),
-                _ => json.column(values, |json, v| json.literal(&v)),
+                _ => json.list(values, |json, v| json.literal(&v)),
             }
             self.text.insert_str(at, &json);
             let later = self.marks.iter_mut().filter(|(position, _)| *position > at);

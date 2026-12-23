@@ -447,3 +447,85 @@ fn cells_convert_back_to_the_native_value() {
     assert_eq!(ValueRef::Text("no date").date(), None);
     assert_eq!(ValueRef::Number(1.into()).timestamp(TimeUnit::Second), None);
 }
+
+#[test]
+fn a_scan_reads_what_the_storage_reads() {
+    let mut slots = Slots::new();
+    let first = slots.scope();
+    let changed = slots.field(first, "a");
+    let nested = slots.field(first, "n");
+    let inner = slots.field(nested, "x");
+    let last = slots.scope();
+    let added = slots.field(last, "b");
+    let input = [
+        json!({"a":1,"n":{"x":1,"y":null},"z":[1,{"q":2}]}),
+        json!({"a":null,"c":"text"}),
+        json!({}),
+    ];
+    let mut data = Storage::new(&slots, 3);
+    data.bind(Slot::ROOT, Column::Json(&input));
+    data.forward(first, Slot::ROOT);
+    data.write(changed, &[2, 0], |_, r| ValueRef::Number((10 + r).into()));
+    data.write(inner, &[0], |_, _| ValueRef::Null);
+    data.forward(last, first);
+    data.write(added, &[1], |_, _| ValueRef::Bool(true));
+    let versions = [Slot::ROOT, first, nested, last];
+    for rows in [&[0, 1, 2][..], &[1], &[]] {
+        let scan = Scan::default();
+        for slot in versions {
+            let column = scan.column(data.view(slot).column(), rows);
+            for &row in rows {
+                let (read, direct) = (column.at(row), data.observe(slot, row));
+                assert_eq!(read.kind(), direct.kind());
+                assert!(read.equals(&direct) && direct.equals(&read));
+                let text = |v: &ValueRef| {
+                    let fields = v.entries().into_iter();
+                    let fields = fields.map(|(k, v)| (k.to_string(), v.materialize().to_value()));
+                    fields.collect::<Vec<_>>()
+                };
+                assert_eq!(text(&read), text(&direct));
+                assert_eq!(read.materialize(), direct.materialize());
+                let mut keys = vec![];
+                read.any_field(|k, v| {
+                    assert!(v.equals(&direct.field(k)));
+                    keys.push(k.to_owned());
+                    false
+                });
+                assert_eq!(keys.len(), direct.entries().len());
+            }
+        }
+    }
+}
+
+#[test]
+fn pairs_hold_every_difference_in_key_order() {
+    let mut slots = Slots::new();
+    let next = slots.scope();
+    let (b, a) = (slots.field(next, "b"), slots.field(next, "a"));
+    let input = [json!({"b":1,"c":2,"d":null}), json!({"a":5,"b":1})];
+    let mut data = Storage::new(&slots, 2);
+    data.bind(Slot::ROOT, Column::Json(&input));
+    data.forward(next, Slot::ROOT);
+    data.write(b, &[0, 1], |_, _| ValueRef::Null);
+    data.write(a, &[0], |_, _| ValueRef::Bool(true));
+    let scan = Scan::default();
+    let read = |slot| scan.column(data.view(slot).column(), &[0, 1]);
+    let owned = |v: &ValueRef| ValueRef::from(v.materialize());
+    let present = |v: &ValueRef| !matches!(v, ValueRef::Missing);
+    let expected = [&["a", "b"][..], &["b"]];
+    for (row, expected) in expected.into_iter().enumerate() {
+        let (v, w) = (read(Slot::ROOT).at(row), read(next).at(row));
+        for (v, w) in [
+            (v.clone(), w.clone()),
+            (owned(&v), owned(&w)),
+            (v.clone(), owned(&w)),
+            (w, v),
+        ] {
+            let pairs = v.pairs(&w).into_iter();
+            let changed = pairs.filter(|(_, v, w)| present(v) != present(w) || !v.equals(w));
+            let keys: Vec<_> = changed.map(|(k, ..)| k.to_string()).collect();
+            assert_eq!(keys, expected);
+            assert!(!v.equals(&w));
+        }
+    }
+}

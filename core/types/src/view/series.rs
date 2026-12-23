@@ -140,12 +140,17 @@ impl<'s> Series<'s> {
 }
 
 impl<'a> Column<'a> {
-    pub(super) fn fields(self) -> Option<Fields<'a>> {
+    pub fn fields(self) -> Option<Fields<'a>> {
         match self {
             Self::Struct(c) => {
                 let whole = c.fields.iter().all(|(_, v)| v.len() == c.len);
                 let fields = c.fields.iter().map(|(k, v)| (Text::borrowed(k), *v));
                 whole.then(|| fields.collect())
+            }
+            Self::Patched(p) => {
+                let own = p.own.iter();
+                let own = own.map(|(k, v)| (Text::borrowed(k.as_str()), *v));
+                p.base.patched(own.collect())
             }
             Self::Nullable(v, _) | Self::Present(v, _) => v.fields(),
             Self::Computed(data, slot) => data.columns(slot),
@@ -155,6 +160,16 @@ impl<'a> Column<'a> {
             }
             _ => None,
         }
+    }
+    fn patched(self, own: Fields<'a>) -> Option<Fields<'a>> {
+        let mut fields = self.fields()?;
+        for (key, column) in own {
+            match fields.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, prior)) => *prior = column,
+                None => fields.push((key, column)),
+            }
+        }
+        Some(fields)
     }
     fn elements(self) -> Option<(&'a [usize], Self)> {
         match self {
@@ -171,7 +186,12 @@ impl<'a> Column<'a> {
 impl Storage<'_> {
     /// The fields of the version below a record, then its own.
     pub(super) fn columns(&self, record: Slot) -> Option<Fields<'_>> {
-        let mut fields = self.resolve(record, true)?.fields()?;
+        let (base, own) = self.patches(record)?;
+        base.patched(own)
+    }
+    /// The version the fields of a record were written over, and the fields.
+    pub(super) fn patches(&self, record: Slot) -> Option<(Column<'_>, Fields<'_>)> {
+        let (base, mut fields) = self.resolve(record, true)?.patches()?;
         for &child in &self.children[record.index()] {
             let Step::Field(key) = &self.layout[child].step else {
                 return None;
@@ -182,6 +202,6 @@ impl Storage<'_> {
                 None => fields.push((Text::borrowed(key), column)),
             }
         }
-        Some(fields)
+        Some((base, fields))
     }
 }

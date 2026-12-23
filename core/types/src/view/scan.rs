@@ -1,0 +1,74 @@
+use super::{Column, Entries, Kinds, Slot, Storage, ValueRef};
+use crate::symbol::{Symbol, Text};
+use std::cell::RefCell;
+use typed_arena::Arena;
+
+/// A record on every row, with fields written over another record.
+#[derive(Debug)]
+pub struct Patched<'a> {
+    pub(super) len: usize,
+    pub(super) base: Column<'a>,
+    pub(super) own: Vec<(Symbol, Column<'a>)>,
+}
+impl<'a> Patched<'a> {
+    pub(super) fn find(&self, key: &str) -> Option<Column<'a>> {
+        let i = self.own.binary_search_by(|(k, _)| k.as_str().cmp(key));
+        i.ok().map(|i| self.own[i].1)
+    }
+    pub(super) fn field(&self, key: &str, row: usize) -> ValueRef<'a> {
+        match self.find(key) {
+            Some(own) => own.at(row),
+            None => self.base.at(row).field(key),
+        }
+    }
+    pub(super) fn fields(&'a self, row: usize) -> Entries<'a> {
+        let mut fields = self.base.at(row).fields();
+        fields.retain(|(k, _)| self.find(k).is_none());
+        let own = self.own.iter();
+        fields.extend(own.map(|(k, c)| (Text::borrowed(k.as_str()), c.at(row))));
+        fields
+    }
+}
+
+/// The columns behind computed values, looked up once for many reads. Later
+/// writes need a new one.
+#[derive(Default)]
+pub struct Scan<'s> {
+    lists: Arena<Column<'s>>,
+    records: Arena<Patched<'s>>,
+    known: RefCell<Vec<((*const (), Slot), Column<'s>)>>,
+}
+impl<'s> Scan<'s> {
+    /// Reads the same on these rows. What has no columns stays computed.
+    pub fn column(&'s self, column: Column<'s>, rows: &[usize]) -> Column<'s> {
+        let Column::Computed(data, slot) = column else {
+            return column;
+        };
+        let key = (std::ptr::from_ref(data).cast(), data.origin(slot));
+        let known = self.known.borrow().iter().find(|k| k.0 == key).map(|k| k.1);
+        known.unwrap_or_else(|| {
+            let found = self.resolve(data, slot, rows).unwrap_or(column);
+            self.known.borrow_mut().push((key, found));
+            found
+        })
+    }
+    fn resolve(&'s self, data: &'s Storage<'s>, slot: Slot, rows: &[usize]) -> Option<Column<'s>> {
+        if let Some((offsets, items, item)) = data.list(slot) {
+            let all: Vec<usize> = (0..items.len()).collect();
+            let items = self.column(items.view(item).column(), &all);
+            return Some(Column::List(offsets, self.lists.alloc(items)));
+        }
+        match data.kinds(slot, rows)? {
+            Kinds::RECORD => {}
+            Kinds::MISSING => return Some(Column::Refs(&[])),
+            _ => return None,
+        }
+        let (base, fields) = data.patches(slot)?;
+        let own = |(k, c): (Text, _)| (k.as_str().into(), self.column(c, rows));
+        let mut own: Vec<(Symbol, _)> = fields.into_iter().map(own).collect();
+        own.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+        let len = data.len();
+        let record = self.records.alloc(Patched { len, base, own });
+        Some(Column::Patched(record))
+    }
+}

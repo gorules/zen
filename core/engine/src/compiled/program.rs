@@ -286,7 +286,6 @@ pub(super) struct Graph {
     pub exports: Vec<Patch>,
     pub straight: bool,
     pub history: bool,
-    pub touched: Vec<Name>,
 }
 impl Graph {
     pub fn output(&self, data: &Storage, row: usize, omit: Option<&[&str]>) -> Variable {
@@ -336,7 +335,6 @@ pub(super) struct Node {
     pub retain: bool,
     pub merges: bool,
     pub changes: Option<Vec<Step>>,
-    pub carried: bool,
     pub stepped: bool,
 }
 

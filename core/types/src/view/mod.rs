@@ -3,11 +3,13 @@
 mod native;
 mod output;
 mod reader;
+mod scan;
 mod series;
 mod slots;
 pub use native::{Buffer, Native, TimeUnit, Zone};
 pub use output::{Output, Storage};
 pub use reader::Reader;
+pub use scan::{Patched, Scan};
 pub use series::Series;
 pub use slots::{Key, Mapping, Path, Slot, Slots, Step};
 
@@ -34,6 +36,7 @@ pub enum ValueRef<'a> {
     Computed(&'a Storage<'a>, Slot, usize),
     Json(&'a Value),
     Record(&'a Columns<'a>, usize),
+    Patched(&'a Patched<'a>, usize),
     List(&'a Column<'a>, Range<usize>),
     /// Row of a computed list. Only the child column is shared across rows.
     Items(Rc<Output<'a>>, Range<usize>),
@@ -115,6 +118,7 @@ impl<'a> ValueRef<'a> {
             Self::Null | Self::Owned(Variable::Null) => Kinds::NULL,
             Self::EmptyRecord
             | Self::Record(..)
+            | Self::Patched(..)
             | Self::Json(Value::Object(_))
             | Self::Owned(Variable::Object(_)) => Kinds::RECORD,
             Self::Computed(data, s, row) if data.length(*s, *row).is_none() => Kinds::RECORD,
@@ -163,7 +167,6 @@ impl<'a> ValueRef<'a> {
     }
     fn visit_keys(&self, visit: &mut dyn FnMut(&str)) {
         match self {
-            Self::Computed(..) => self.fields().iter().for_each(|(k, _)| visit(k)),
             Self::Record(c, row) => {
                 for (name, field) in &c.fields {
                     if !matches!(field.at(*row), Self::Missing) {
@@ -173,7 +176,7 @@ impl<'a> ValueRef<'a> {
             }
             Self::Json(Value::Object(map)) => map.keys().for_each(|k| visit(k)),
             Self::Owned(Variable::Object(map)) => map.borrow().keys().for_each(|k| visit(k)),
-            _ => {}
+            _ => self.fields().iter().for_each(|(k, _)| visit(k)),
         }
     }
     pub fn fields(&self) -> Entries<'a> {
@@ -182,6 +185,7 @@ impl<'a> ValueRef<'a> {
             Self::Record(c, row) => (c.fields.iter())
                 .map(|(k, v)| (Text::borrowed(k.as_str()), v.at(*row)))
                 .collect(),
+            Self::Patched(p, row) => p.fields(*row),
             Self::Json(Value::Object(o)) => (o.iter())
                 .map(|(k, v)| (Text::borrowed(k.as_str()), v.into()))
                 .collect(),
@@ -196,6 +200,10 @@ impl<'a> ValueRef<'a> {
     pub fn any_field(&self, mut test: impl FnMut(&str, &ValueRef) -> bool) -> bool {
         match self {
             Self::Computed(data, s, row) => data.any_field(*s, *row, &mut test),
+            Self::Owned(Variable::Object(o)) => {
+                let fields = o.borrow();
+                fields.iter().any(|(k, v)| test(k, &v.clone().into()))
+            }
             _ => self.fields().iter().any(|(k, v)| test(k.as_str(), v)),
         }
     }
@@ -215,24 +223,65 @@ impl<'a> ValueRef<'a> {
             }
             (a, b) if a.is_null() || b.is_null() => a.is_null() && b.is_null(),
             (a, b) if a.text().is_some() || b.text().is_some() => a.text() == b.text(),
+            (Self::Owned(a), Self::Owned(b)) => a == b,
             (a, b) if a.same_source(b) => true,
             (a, b) => match (a.list_len(), b.list_len()) {
                 (Some(x), Some(y)) => x == y && (0..x).all(|i| a.element(i).equals(&b.element(i))),
                 (None, None) if a.is_record() && b.is_record() => {
-                    let (a, b) = (a.entries(), b.entries());
-                    a.len() == b.len()
-                        && a.iter()
-                            .zip(&b)
-                            .all(|((k, v), (l, w))| k.as_str() == l.as_str() && v.equals(w))
+                    let present = |v: &Self| !matches!(v, Self::Missing);
+                    a.pairs(b)
+                        .iter()
+                        .all(|(_, v, w)| present(v) == present(w) && v.equals(w))
                 }
                 _ => false,
             },
         }
     }
+    /// The fields of two records in order of their keys. Fields known
+    /// to be equal are left out.
+    pub fn pairs(&self, other: &Self) -> SmallVec<[(Text<'a>, Self, Self); 4]> {
+        let split = |v: &Self| match v {
+            Self::Patched(p, row) => (p.base.at(*row), p.own.as_slice()),
+            v => (v.clone(), &[][..]),
+        };
+        let ((a, own), (b, next)) = (split(self), split(other));
+        let read = |k: Text<'a>| (k.clone(), self.field(&k), other.field(&k));
+        let mut pairs: SmallVec<[_; 4]> = if a.same_source(&b) {
+            let added = next.iter().filter(|(k, _)| own.iter().all(|(l, _)| k != l));
+            let written = own.iter().chain(added);
+            written
+                .map(|(k, _)| read(Text::borrowed(k.as_str())))
+                .collect()
+        } else if let (Self::Owned(Variable::Object(a)), Self::Owned(Variable::Object(b))) =
+            (self, other)
+        {
+            let (a, b) = (a.borrow(), b.borrow());
+            let changed = a.iter().filter(|(k, v)| b.get(k) != Some(*v));
+            let added = b.iter().filter(|(k, _)| !a.contains_key(k));
+            changed.chain(added).map(|(k, _)| read(k.clone())).collect()
+        } else {
+            let old = self
+                .fields()
+                .into_iter()
+                .map(|(k, v)| (k, v, Self::Missing));
+            let new = other.fields().into_iter();
+            old.chain(new.map(|(k, w)| (k, Self::Missing, w))).collect()
+        };
+        pairs.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+        pairs.dedup_by(|new, old| {
+            let same = new.0 == old.0;
+            if same {
+                old.2 = std::mem::take(&mut new.2)
+            }
+            same
+        });
+        pairs
+    }
     pub fn field(&self, key: &str) -> Self {
         match self {
             Self::Computed(data, s, row) => return data.field(*s, *row, &Step::Field(key.into())),
             Self::Record(c, row) => c.get(key).map(|v| v.at(*row)),
+            Self::Patched(p, row) => return p.field(key, *row),
             Self::Json(v) => v.get(key).map(Self::from),
             Self::Owned(Variable::Object(o)) => o.borrow().get_str(key).cloned().map(Self::from),
             _ => None,
@@ -290,6 +339,11 @@ impl<'a> ValueRef<'a> {
             }
             (Self::Json(a), Self::Json(b)) => std::ptr::eq(*a, *b),
             (Self::Record(a, i), Self::Record(b, j)) => i == j && std::ptr::eq(*a, *b),
+            (Self::Patched(a, i), Self::Patched(b, j)) => i == j && std::ptr::eq(*a, *b),
+            (Self::Missing, Self::Missing) => true,
+            (Self::Owned(Variable::Object(a)), Self::Owned(Variable::Object(b))) => {
+                Rc::ptr_eq(a, b)
+            }
             (Self::Items(a, r), Self::Items(b, t)) => r == t && Rc::ptr_eq(a, b),
             (Self::List(a, r), Self::List(b, t)) => r == t && std::ptr::eq(*a, *b),
             _ => false,
@@ -353,6 +407,10 @@ impl<'a> ValueRef<'a> {
             Self::Owned(v) if omit.is_none() || !v.is_array() => v.clone(),
             Self::Record(c, row) if omit.is_none() && c.nullable() => c.kept(*row),
             Self::Record(c, row) => c.record(*row, omit),
+            Self::Patched(..) => {
+                let fields = self.fields().into_iter();
+                Self::record(fields.map(|(k, v)| (k.as_str().into(), v)), omit)
+            }
             list => Variable::from_array(
                 (0..list.list_len().unwrap_or(0))
                     .map(|i| list.element(i).build(omit))
@@ -402,6 +460,7 @@ pub enum Column<'a> {
     Refs(&'a [ValueRef<'a>]),
     Overlay(&'a Output<'a>),
     Struct(&'a Columns<'a>),
+    Patched(&'a Patched<'a>),
     List(&'a [usize], &'a Column<'a>),
     Groups(&'a [usize], &'a Rc<Output<'a>>),
     Nullable(&'a Column<'a>, &'a [bool]),
@@ -517,6 +576,7 @@ impl<'a> Column<'a> {
             Self::Refs(v) => v.len(),
             Self::Overlay(o) => o.len(),
             Self::Struct(c) => c.len(),
+            Self::Patched(p) => p.len,
             Self::List(o, _) | Self::Groups(o, _) | Self::Utf8(o, _) => o.len().saturating_sub(1),
             Self::Nullable(v, _) | Self::Present(v, _) => v.len(),
         }
@@ -544,6 +604,7 @@ impl<'a> Column<'a> {
             },
             Self::Overlay(o) => o.at(i),
             Self::Struct(c) => ValueRef::Record(c, i),
+            Self::Patched(p) => ValueRef::Patched(p, i),
             Self::Groups(o, child) if o[i] <= o[i + 1] && o[i + 1] <= child.len() => {
                 ValueRef::Items(child.clone(), o[i]..o[i + 1])
             }

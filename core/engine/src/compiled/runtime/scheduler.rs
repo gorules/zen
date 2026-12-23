@@ -233,7 +233,7 @@ impl<'a> Frame<'a> {
                 if !live.is_empty() {
                     self.receive(node, live, cx);
                     if node.merges {
-                        self.data.retain(node.input)
+                        self.data.retain_patched(node.input)
                     }
                     let view = history::Published {
                         graph: g,

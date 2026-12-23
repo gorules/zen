@@ -549,7 +549,7 @@ impl<'a> Storage<'a> {
             self.retain_patched(self.children[slot.index()][i])
         }
     }
-    fn retain_patched(&mut self, slot: Slot) {
+    pub fn retain_patched(&mut self, slot: Slot) {
         if self.patched[self.origin(slot).index()] {
             self.retain(slot)
         }

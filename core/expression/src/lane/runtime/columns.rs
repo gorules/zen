@@ -4,7 +4,6 @@ use crate::lane::kernels::Numbers;
 use crate::lane::{Lent, Reader};
 use crate::lexer::{ComparisonOperator as C, Operator};
 use crate::vm::VmDate;
-use rust_decimal::prelude::ToPrimitive;
 use smallvec::SmallVec;
 use std::rc::Rc;
 
@@ -109,36 +108,18 @@ impl<'a> Vector<'a> {
     }
 }
 
-impl Op {
-    fn operands(&self, mut visit: impl FnMut(Reg)) {
-        match self {
-            Self::Read(..) | Self::Literal(_) | Self::PointerError => {}
-            Self::Neg(a)
-            | Self::Not(a)
-            | Self::Branch(a, _)
-            | Self::LastIndex(a)
-            | Self::Within(a, ..) => visit(*a),
-            Self::Binary(_, a, b) | Self::Fetch(a, b) | Self::Interval(_, _, a, b) => {
-                visit(*a);
-                visit(*b)
-            }
-            Self::Slice(a, b, c) => {
-                visit(*a);
-                visit(*b);
-                visit(*c)
-            }
-            Self::Array(args) | Self::Join(args) | Self::Call(_, args) | Self::Fold(_, args) => {
-                args.iter().copied().for_each(visit)
-            }
-            Self::Object(pairs) => {
-                for &(k, v) in pairs.iter() {
-                    visit(k);
-                    visit(v)
-                }
-            }
-            Self::Iterate(it) => visit(it.input),
-            Self::Store(..) | Self::BeginAssignments(_) | Self::EndAssignments(_) => unreachable!(),
-        }
+/// One register to write and all others to read.
+pub(super) struct Others<'v, 'a>(&'v [Vector<'a>], &'v [Vector<'a>]);
+impl<'v, 'a> Others<'v, 'a> {
+    pub fn split(all: &'v mut [Vector<'a>], d: usize) -> (&'v mut Vector<'a>, Self) {
+        let (before, after) = all.split_at_mut(d);
+        let (dst, after) = after.split_first_mut().expect("a register");
+        (dst, Self(before, after))
+    }
+    pub fn at(&self, r: Reg) -> &'v Vector<'a> {
+        let i = r.index();
+        let after = i.checked_sub(self.0.len() + 1);
+        after.map_or_else(|| &self.0[i], |i| &self.1[i])
     }
 }
 
@@ -178,9 +159,11 @@ impl<'a> Runner<'a> {
         d: usize,
         domain: Domain,
     ) {
-        if let (Branch::Short(L::NullishCoalescing, _), Location::Input(s)) =
-            (branch, self.vectors[test.index()].location)
-        {
+        if let (Some(L::NullishCoalescing), true, Location::Input(s)) = (
+            branch.kind,
+            branch.merges.is_empty(),
+            self.vectors[test.index()].location,
+        ) {
             if b.dense_offsets(s).is_some()
                 || b.records.is_some()
                     && (0..domain.len)
@@ -199,9 +182,9 @@ impl<'a> Runner<'a> {
                 return false;
             }
             let v = predicate.at(b, i);
-            let take = match branch {
-                Branch::Short(L::NullishCoalescing, _) => Ok(v.is_null()),
-                Branch::Short(L::Or, _) => Kernel::boolean(&v, "JumpIfTrue").map(|v| !v),
+            let take = match branch.kind {
+                Some(L::NullishCoalescing) => Ok(v.is_null()),
+                Some(L::Or) => Kernel::boolean(&v, "JumpIfTrue").map(|v| !v),
                 _ => Kernel::boolean(&v, "JumpIfFalse"),
             };
             match take {
@@ -212,28 +195,21 @@ impl<'a> Runner<'a> {
         });
         let taken = arm.rows.len();
         if taken > 0 {
-            let yes = match branch {
-                Branch::If(yes, _) | Branch::Short(_, yes) => yes,
-            };
-            self.arm(b, yes, domain.len, &mut arm);
-            std::mem::swap(&mut arm.first, &mut self.vectors[yes.result.index()]);
+            self.arm(b, &branch.yes, domain.len, &mut arm);
+            let result = &mut self.vectors[branch.yes.result.index()];
+            std::mem::swap(&mut arm.first, result);
         }
         let rows = &mut arm.rows;
         (domain.rows).refine(domain.len, rows, |i| arm.sides[i] == Some(false));
         let rest = arm.rows.len();
-        let second = match branch {
-            Branch::If(_, no) => {
-                if rest > 0 {
-                    self.arm(b, no, domain.len, &mut arm)
-                }
-                no.result.index()
-            }
-            Branch::Short(..) => test.index(),
-        };
+        if rest > 0 && !branch.no.code.is_empty() {
+            self.arm(b, &branch.no, domain.len, &mut arm)
+        }
+        let second = branch.no.result.index();
         self.vectors[test.index()] = predicate;
         if rest == 0 && taken > 0 {
             std::mem::swap(&mut self.vectors[d], &mut arm.first)
-        } else if taken == 0 && rest > 0 && matches!(branch, Branch::If(..)) {
+        } else if taken == 0 && rest > 0 && branch.kind.is_none() {
             self.vectors.swap(d, second)
         } else {
             let mut output = std::mem::take(&mut self.vectors[d].output);
@@ -245,12 +221,21 @@ impl<'a> Runner<'a> {
             });
             self.vectors[d].output = output
         }
+        for &(to, yes, no) in &branch.merges {
+            let (dst, src) = Others::split(&mut self.vectors, to.index());
+            dst.location = Location::Buffer;
+            dst.output
+                .collect_typed(domain.len, |i| match arm.sides[i] {
+                    Some(true) => src.at(yes).at(b, i),
+                    Some(false) => src.at(no).at(b, i),
+                    None => Cell::Missing,
+                })
+        }
         self.arms.push(arm);
     }
     fn arm(&mut self, b: &Bound<'_, 'a>, code: &Block, len: usize, arm: &mut Arm<'a>) {
         if arm.rows.len() == len {
-            let (mask, rows) = (None, Selection::All);
-            return self.execute_columns(b, code, Domain { len, mask, rows });
+            return self.execute_columns(b, code, Domain::all(len));
         }
         arm.mask.resize(len, false);
         for &r in &arm.rows {
@@ -271,9 +256,8 @@ impl<'a> Runner<'a> {
         negate: bool,
         domain: Domain,
     ) {
-        let (dst, src) = self.vectors.split_at_mut(d + 1);
-        let mut a = &src[left.index() - d - 1];
-        let mut c = &src[right.index() - d - 1];
+        let (dst, src) = Others::split(&mut self.vectors, d);
+        let (mut a, mut c) = (src.at(left), src.at(right));
         if matches!(a.location, Location::Constant) {
             std::mem::swap(&mut a, &mut c)
         }
@@ -289,7 +273,7 @@ impl<'a> Runner<'a> {
             self.dictionary.clear();
             self.dictionary.resize(entries.len(), None)
         }
-        let out = dst[d].output.booleans();
+        let out = dst.output.booleans();
         if let (None, true, Location::Input(s), Location::Constant) =
             (domain.mask, self.faults.is_empty(), a.location, c.location)
         {
@@ -322,236 +306,177 @@ impl<'a> Runner<'a> {
         }))
     }
     pub(super) fn columns(&mut self, b: &Bound<'_, 'a>, block: &Block) {
-        self.execute_columns(
-            b,
-            block,
-            Domain {
-                len: b.len(),
-                mask: None,
-                rows: Selection::All,
-            },
-        )
+        self.execute_columns(b, block, Domain::all(b.len()))
     }
     fn execute_columns(&mut self, b: &Bound<'_, 'a>, block: &Block, domain: Domain) {
-        let n = b.len();
         for inst in &block.code {
             let d = inst.dst.index();
-            self.vectors[d].location = Location::Buffer;
-            match &inst.op {
-                Op::Literal(value) => {
-                    self.vectors[d].location = Location::Constant;
-                    self.vectors[d].literal = value.cell();
-                    continue;
-                }
-                Op::BeginAssignments(_) => continue,
-                Op::Store(slot, r) => {
-                    for i in 0..n {
-                        if !self.faults.failed(i) && !b.record(i) {
-                            self.faults.set(
-                                i,
-                                Kernel::error(
-                                    "AssignedObjectStep",
-                                    "Failed to mutate existing env",
-                                ),
-                            )
-                        }
-                    }
-                    let entry = &mut self.locals[slot.index()];
-                    entry.0 = true;
-                    std::mem::swap(&mut entry.1, &mut self.vectors[r.index()]);
-                    continue;
-                }
-                Op::EndAssignments(Some(r)) => {
-                    self.vectors.swap(d, r.index());
-                    continue;
-                }
-                Op::Read(slot, mode)
-                    if b.program.locals
-                        && *mode != Lookup::Original
-                        && self.locals[slot.index()].0 =>
-                {
-                    let local = &self.locals[slot.index()].1;
-                    self.vectors[d].output.collect_typed(n, |i| local.at(b, i));
-                    continue;
-                }
-                Op::Read(slot, mode) => {
-                    b.check_records(*slot, *mode, domain, &mut self.faults);
-                    if !b.gather(*slot, domain, &mut self.vectors[d].output) {
-                        self.vectors[d].location = Location::Input(*slot);
-                    }
-                    continue;
-                }
-                Op::Not(r) => {
-                    let (dst, src) = self.vectors.split_at_mut(d + 1);
-                    let operand = &src[r.index() - d - 1];
-                    dst[d].output.booleans().extend((0..n).map(|i| {
-                        if !domain.active(i) || self.faults.failed(i) {
-                            return false;
-                        }
-                        match Kernel::boolean(&operand.at(b, i), "Not") {
-                            Ok(v) => !v,
-                            Err(e) => {
-                                self.faults.set(i, e);
-                                false
-                            }
-                        }
-                    }));
-                    continue;
-                }
-                Op::Binary(kind, x, y) => {
-                    let (dst, src) = self.vectors.split_at_mut(d + 1);
-                    let nums = |r: Reg| src[r.index() - d - 1].numbers(b);
-                    if let (Some(a), Some(c)) = (nums(*x), nums(*y)) {
-                        if Numbers::run(
-                            *kind,
-                            a,
-                            c,
-                            self.timezone,
-                            domain,
-                            &mut dst[d].output,
-                            &mut self.faults,
-                        ) {
-                            continue;
-                        }
-                    }
-                    if let Operator::Comparison(op @ (C::Equal | C::NotEqual)) = kind {
-                        self.equality(b, d, *x, *y, *op == C::NotEqual, domain);
-                        continue;
-                    }
-                }
-                Op::Branch(r, branch) => {
-                    self.conditional(b, *r, branch, d, domain);
-                    continue;
-                }
-                Op::Iterate(it) if it.independent => {
-                    if self.linked_items(b, it, d, domain) {
-                        continue;
-                    }
-                    self.reduce(b, it, d, domain);
-                    continue;
-                }
-                Op::Call(call, args) | Op::Fold(call, args)
-                    if b.records.is_none() || !call.keys() && !call.is_type() =>
-                {
-                    let mut out = std::mem::take(&mut self.vectors[d]);
-                    {
-                        let inputs: SmallVec<[Input; 4]> = args
-                            .iter()
-                            .map(|r| self.vectors[r.index()].input(b))
-                            .collect();
-                        let spread = [Input::Spread(&inputs)];
-                        let inputs = match &inst.op {
-                            Op::Fold(..) => &spread[..],
-                            _ => &inputs[..],
-                        };
-                        let env = call.env(b.evaluation.or(self.implicit.as_ref()), &self.scratch);
-                        call.batch(inputs, &env, domain, &mut self.faults, &mut out);
-                    }
-                    self.vectors[d] = out;
-                    continue;
-                }
-                _ => {}
+            self.operation(b, &inst.op, d, domain);
+            if let (Some(notes), true) = (&mut self.notes, inst.step > 0) {
+                let live = |i: &usize| domain.active(*i) && !self.faults.failed(*i);
+                let value = |i| self.vectors[d].at(b, i).materialize();
+                notes.extend((0..b.len()).filter(live).map(|i| (inst.step, i, value(i))))
             }
-            // A mixed operand falls back at this instruction only. Prefix
-            // computations and successful siblings are never evaluated again.
-            let mut output = std::mem::take(&mut self.vectors[d].output);
-            if let Op::Binary(kind, x, y) = inst.op {
-                let a = &self.vectors[x.index()];
-                let c = &self.vectors[y.index()];
-                output.collect_numeric(n, |i| {
-                    if !domain.active(i) || self.faults.failed(i) {
-                        return Cell::Missing;
-                    }
-                    if let Some(stats) = &mut self.stats {
-                        stats.scalar_cells += 1
-                    }
-                    Kernel::binary(kind, &a.at(b, i), &c.at(b, i), self.timezone).unwrap_or_else(
-                        |e| {
-                            self.faults.set(i, e);
-                            Cell::Missing
-                        },
-                    )
-                });
-                self.vectors[d].output = output;
-                continue;
-            }
-            // A known record can pass through ?? without losing its binding.
-            // A subsequent shape query need not read its contents.
-            let mut type_query = false;
-            let projection = if b.records.is_some() {
-                match &inst.op {
-                    Op::Fetch(base, key) => Some((*base, Some(*key))),
-                    Op::Call(call, args) if call.keys() || call.is_type() => {
-                        type_query = call.is_type();
-                        Some((args[0], None))
-                    }
-                    _ => None,
-                }
-                .and_then(|(base, key)| {
-                    match self.vectors[base.index()].location {
-                        Location::Input(slot) => Some((slot, key)),
-                        _ => None,
-                    }
-                })
-            } else {
-                None
-            };
-            output.collect_typed(n, |i| {
-                if !domain.active(i) || self.faults.failed(i) {
-                    return Cell::Missing;
-                }
-                if let Some((slot, key)) = projection {
-                    let projected = if type_query {
-                        b.known_record(slot, i).then_some(Cell::Text("object"))
-                    } else if let Some(reg) = key {
-                        self.vectors[reg.index()]
-                            .at(b, i)
-                            .text()
-                            .and_then(|k| b.projection(slot, i, Projection::Field(k)))
-                    } else {
-                        b.projection(slot, i, Projection::Keys)
-                    };
-                    if let Some(v) = projected {
-                        return v;
-                    }
-                }
-                if let Op::Fetch(list, key) = &inst.op {
-                    let list = &self.vectors[list.index()];
-                    let key = self.vectors[key.index()].at(b, i);
-                    let at = key.number().and_then(|n| n.to_usize());
-                    if let (Location::Input(s), Some(at)) = (list.location, at) {
-                        if let Some(v) = b.element(s, i, at) {
-                            return v;
-                        }
-                    }
-                    if let Some(stats) = &mut self.stats {
-                        stats.scalar_cells += 1
-                    }
-                    return Kernel::fetch(&list.at(b, i), &key).unwrap_or_else(|e| {
-                        self.faults.set(i, e);
-                        Cell::Missing
-                    });
-                }
-                if matches!(
-                    inst.op,
-                    Op::Branch(..) | Op::Iterate(_) | Op::Array(_) | Op::Object(_)
-                ) {
-                    self.row.reset(i);
-                }
-                inst.op
-                    .operands(|r| self.cells[r.index()] = self.vectors[r.index()].at(b, i));
-                if let Some(stats) = &mut self.stats {
-                    stats.scalar_cells += 1
-                }
-                match self.scalar(b, &inst.op) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        self.faults.set(i, e);
-                        Cell::Missing
-                    }
-                }
-            });
-            self.vectors[d].output = output;
         }
+    }
+    fn operation(&mut self, b: &Bound<'_, 'a>, op: &Op, d: usize, domain: Domain) {
+        let n = b.len();
+        self.vectors[d].location = Location::Buffer;
+        match op {
+            Op::Literal(value) => {
+                self.vectors[d].location = Location::Constant;
+                self.vectors[d].literal = value.cell();
+                return;
+            }
+            Op::Writable => {
+                let error = || Kernel::error("AssignedObjectStep", "Failed to mutate existing env");
+                let mut id = 0;
+                for i in 0..n {
+                    if domain.active(i) && !b.record(i) {
+                        self.faults.share(i, &mut id, || error().into())
+                    }
+                }
+                return;
+            }
+            Op::Project(r, steps) if steps.is_empty() => {
+                let (dst, src) = Others::split(&mut self.vectors, d);
+                let from = src.at(*r);
+                match from.location {
+                    Location::Input(s) => dst.location = Location::Input(s),
+                    Location::Constant => dst.fix(from.literal.clone()),
+                    _ => dst.output.collect_typed(n, |i| match domain.active(i) {
+                        true => from.at(b, i),
+                        false => Cell::Missing,
+                    }),
+                }
+                return;
+            }
+            Op::Read(slot, mode) => {
+                b.check_records(*slot, *mode, domain, &mut self.faults);
+                if !b.gather(*slot, domain, &mut self.vectors[d].output) {
+                    self.vectors[d].location = Location::Input(*slot);
+                }
+                return;
+            }
+            Op::Not(r) => {
+                let (dst, src) = Others::split(&mut self.vectors, d);
+                let operand = src.at(*r);
+                dst.output.booleans().extend((0..n).map(|i| {
+                    if !domain.active(i) || self.faults.failed(i) {
+                        return false;
+                    }
+                    match Kernel::boolean(&operand.at(b, i), "Not") {
+                        Ok(v) => !v,
+                        Err(e) => {
+                            self.faults.set(i, e);
+                            false
+                        }
+                    }
+                }));
+                return;
+            }
+            Op::Binary(kind, x, y) => {
+                let (dst, src) = Others::split(&mut self.vectors, d);
+                let nums = |r: Reg| src.at(r).numbers(b);
+                if let (Some(a), Some(c)) = (nums(*x), nums(*y)) {
+                    if Numbers::run(
+                        *kind,
+                        a,
+                        c,
+                        self.timezone,
+                        domain,
+                        &mut dst.output,
+                        &mut self.faults,
+                    ) {
+                        return;
+                    }
+                }
+                if let Operator::Comparison(op @ (C::Equal | C::NotEqual)) = kind {
+                    self.equality(b, d, *x, *y, *op == C::NotEqual, domain);
+                    return;
+                }
+            }
+            Op::Branch(r, branch) => {
+                self.conditional(b, *r, branch, d, domain);
+                return;
+            }
+            Op::Iterate(it) => {
+                if !self.linked_items(b, it, d, domain) {
+                    self.reduce(b, it, d, domain)
+                }
+                return;
+            }
+            Op::Call(call, args) | Op::Fold(call, args)
+                if !call.draws() && (b.records.is_none() || !call.keys() && !call.is_type()) =>
+            {
+                let mut out = std::mem::take(&mut self.vectors[d]);
+                {
+                    let inputs: SmallVec<[Input; 4]> = args
+                        .iter()
+                        .map(|r| self.vectors[r.index()].input(b))
+                        .collect();
+                    let spread = [Input::Spread(&inputs)];
+                    let inputs = match op {
+                        Op::Fold(..) => &spread[..],
+                        _ => &inputs[..],
+                    };
+                    let env = call.env(b.evaluation.or(self.implicit.as_ref()), &self.scratch);
+                    call.batch(inputs, &env, domain, &mut self.faults, &mut out);
+                }
+                self.vectors[d] = out;
+                return;
+            }
+            _ => {}
+        }
+        // A mixed operand falls back at this instruction only. Prefix
+        // computations and successful siblings are never evaluated again.
+        // A known record can pass through ?? without losing its binding.
+        // A subsequent shape query need not read its contents.
+        let mut type_query = false;
+        let projection = if b.records.is_some() {
+            match op {
+                Op::Fetch(base, key) => Some((*base, Some(*key))),
+                Op::Call(call, args) if call.keys() || call.is_type() => {
+                    type_query = call.is_type();
+                    Some((args[0], None))
+                }
+                _ => None,
+            }
+            .and_then(|(base, key)| match self.vectors[base.index()].location {
+                Location::Input(slot) => Some((slot, key)),
+                _ => None,
+            })
+        } else {
+            None
+        };
+        let mut output = std::mem::take(&mut self.vectors[d].output);
+        output.collect_typed(n, |i| {
+            if !domain.active(i) || self.faults.failed(i) {
+                return Cell::Missing;
+            }
+            if let Some((slot, key)) = projection {
+                let projected = if type_query {
+                    b.known_record(slot, i).then_some(Cell::Text("object"))
+                } else if let Some(reg) = key {
+                    self.vectors[reg.index()]
+                        .at(b, i)
+                        .text()
+                        .and_then(|k| b.projection(slot, i, Projection::Field(k)))
+                } else {
+                    b.projection(slot, i, Projection::Keys)
+                };
+                if let Some(v) = projected {
+                    return v;
+                }
+            }
+            if let Some(stats) = &mut self.stats {
+                stats.scalar_cells += 1
+            }
+            self.scalar(b, op, i).unwrap_or_else(|e| {
+                self.faults.set(i, e);
+                Cell::Missing
+            })
+        });
+        self.vectors[d].output = output;
     }
 }

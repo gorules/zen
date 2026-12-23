@@ -69,7 +69,7 @@ impl Slots {
             .enumerate()
             .map(|(i, path)| (Slot(i as u32), path))
     }
-    fn add(&mut self, parent: Slot, step: Step) -> Slot {
+    pub fn add(&mut self, parent: Slot, step: Step) -> Slot {
         assert!(parent.index() < self.len());
         let slot = Slot(self.len().try_into().expect("too many slots"));
         if !matches!(step, Step::Scope) {

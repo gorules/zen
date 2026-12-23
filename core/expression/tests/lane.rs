@@ -107,8 +107,7 @@ fn link_to_unary_and_track_guarded_writes() {
     assert_eq!(storage.at(answer, 1).materialize(), Variable::Bool(true));
 
     let src = "r = map([1,2] as x, map([10,20] as z, (y = x * z; y))); r";
-    let p = Program::standard(src).unwrap();
-    assert!(p.writes());
+    assert!(!Program::standard(src).unwrap().in_turn());
     check(src, json!({}));
 }
 
@@ -179,8 +178,6 @@ fn assignments_aliases_and_paths() {
         assert_eq!(json!(value), expected, "{source}");
         assert_eq!(row, json!({"x": 55, "obj": {"x": 1}, "list": [42]}));
     }
-    assert!(Program::standard("a = x; a = a + 1; a").unwrap().writes());
-    assert!(!Program::standard("x + 1").unwrap().writes());
 }
 
 #[test]
@@ -295,25 +292,40 @@ fn masked_arms_and_errors() {
 }
 
 #[test]
-fn ordered_draws_and_repeated_rows() {
-    let source = "x ? rand(1000) + rand(100) : rand(10)";
-    let rows = vec![json!({"x":true}), json!({"x":false})];
+fn draws_of_a_row_follow_its_own_order() {
+    let row = json!({"x": true, "xs": [1, 2, 3]});
+    let rows = vec![row, json!({"x": false, "xs": [4]})];
     let view = View::from(&rows).select(&[1, 0, 1, 0, 0]);
-    let v1 = compile_expression(source).unwrap();
-    let lane = Program::standard(source).unwrap();
-    fastrand::seed(71);
-    let want: Vec<_> = (0..view.len())
-        .map(|i| v1.evaluate(view.at(i).materialize()).unwrap())
-        .collect();
-    fastrand::seed(71);
-    let mut out = Output::new();
-    Runner::new().run(&lane.bind(view), &mut out);
-    assert_eq!(
-        want,
-        (0..out.len())
-            .map(|i| out.at(i).materialize())
-            .collect::<Vec<_>>()
-    );
+    let seeded = |seed| RuntimeOptions {
+        seed: Some(seed),
+        ..Default::default()
+    };
+    for (source, in_turn) in [
+        ("x ? rand(1000) + rand(100) : rand(10)", false),
+        ("map(xs, rand(1000) + #)", false),
+        ("map(xs, map(xs, rand(1000) + #))", false),
+        ("map(xs, [rand(1000), rand(10)])", true),
+        ("map(xs, map(xs, # > 1 ? rand(1000) : rand(10)))", true),
+        ("[some(xs, rand(9) > 4), rand(1000)]", true),
+        ("map(xs, some(xs, rand(9) > 4))", true),
+        ("t = rand(9); [map(xs, (t = t + rand(1000); t)), t]", true),
+    ] {
+        let v1 = compile_expression(source).unwrap();
+        let lane = Program::standard(source).unwrap();
+        assert_eq!(lane.in_turn(), in_turn, "{source}");
+        let evaluation = seeded(71).start();
+        let mut out = Output::new();
+        Runner::new().run(&lane.bind(view).with_context(&evaluation), &mut out);
+        for i in 0..view.len() {
+            let row = view.at(i).materialize();
+            let alone = lane.evaluate_with(&row, seeded(71 + i as u64)).unwrap();
+            assert_eq!(out.at(i).materialize(), alone, "{source} at {i}");
+            fastrand::seed(i as u64);
+            let expected = v1.evaluate(row.clone()).unwrap();
+            fastrand::seed(i as u64);
+            assert_eq!(lane.evaluate(&row).unwrap(), expected, "{source} at {i}");
+        }
+    }
 }
 
 #[test]
@@ -835,6 +847,8 @@ fn closures_and_constant_tests_agree_over_columns_and_rows() {
         "none(xs, #.ok)",
         "one(xs, #.ok)",
         "some(xs, #.v > rate)",
+        "some(xs, #.v > 1)",
+        "all(xs, #.v < 1)",
         "rate in [1, 2, 'text', null, true]",
         "rate not in [1, 2]",
         "rate in [1..5)",
@@ -857,6 +871,15 @@ fn closures_and_constant_tests_agree_over_columns_and_rows() {
         for rows in [&rows[..], &rows[..1], &rows[1..2], &rows[..0]] {
             verify_rows(source, rows.into());
         }
+        let (v1, p) = (compile_expression(source), Program::standard(source));
+        let (v1, p) = (v1.unwrap(), p.unwrap());
+        for row in &rows {
+            let expected = v1.evaluate(row.into()).map_err(|e| e.to_string());
+            let mut runner = Runner::new();
+            let actual = runner.one(&p.bind(View::from(row)));
+            let actual = actual.map(|v| v.materialize()).map_err(|e| e.to_string());
+            assert_eq!(actual, expected, "{source}");
+        }
     }
 }
 
@@ -872,8 +895,30 @@ fn steps_name_the_whole_interval() {
         let program = Program::standard_with_steps(&source).unwrap();
         let (mut runner, mut out) = (Runner::new(), Output::new());
         runner.run_with_steps(&program.bind(&row), &mut out);
-        let steps = runner.take_steps(0);
+        let steps = runner.steps(&program, 0);
         let names: Vec<_> = steps.iter().map(|s| s.expression.to_string()).collect();
         assert!(names.iter().any(|name| name == test), "{names:?}");
+    }
+}
+
+#[test]
+fn steps_name_each_read_between_assignments() {
+    let row = json!({"a": [1, 2]});
+    for (source, expected) in [
+        ("[a[0], a[0]]", 1),
+        ("b = a[0]; a[0]", 2),
+        ("b = a[0]; b = a[0]; b", 2),
+        ("b = a; [a[0], b[0]]", 2),
+        ("b = [1]; [b[0], b[0]]", 1),
+        ("a.x = 1; [a[0], a[0]]", 1),
+        ("a.x = 1; [a[0], a[1]]", 2),
+    ] {
+        let program = Program::standard_with_steps(source).unwrap();
+        let (mut runner, mut out) = (Runner::new(), Output::new());
+        runner.run_with_steps(&program.bind(&row), &mut out);
+        let steps = runner.steps(&program, 0);
+        let reads = steps.iter().filter(|s| s.expression.ends_with(']'));
+        let reads = reads.filter(|s| !s.expression.starts_with('['));
+        assert_eq!(reads.count(), expected, "{source}");
     }
 }

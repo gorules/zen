@@ -1,6 +1,7 @@
 use super::builtins::Call;
 use super::{Key, Slot, Slots, Step, ValueRef as Cell};
 mod facts;
+mod names;
 use crate::compiler::CompilerError as Error;
 use crate::functions::{ClosureFunction as Loop, FunctionKind, InternalFunction as F};
 use crate::lexer::{
@@ -11,6 +12,7 @@ use crate::parser::{Node, Parser};
 use crate::{ExpressionKind, IsolateError, Variable};
 use bumpalo::Bump;
 pub use facts::{Facts, Test};
+use names::Name;
 use rust_decimal::{prelude::ToPrimitive, Decimal};
 use std::ops::Bound;
 pub type DecimalRange = (Bound<Decimal>, Bound<Decimal>);
@@ -20,11 +22,6 @@ pub struct ExpressionStep {
     pub expression: std::sync::Arc<str>,
     pub repeated: bool,
     pub values: Vec<Variable>,
-    pub(super) id: u32,
-}
-pub(super) struct StepSource {
-    pub expression: std::sync::Arc<str>,
-    pub repeated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -63,17 +60,16 @@ impl<'a> From<&'a Literal> for Cell<'a> {
 
 pub struct Program {
     pub facts: Facts,
-    pub(super) steps: Vec<StepSource>,
+    /// The source of each step, and whether a loop repeats it.
+    pub(super) steps: Vec<(std::sync::Arc<str>, bool)>,
     pub(super) body: Block,
     pub(super) count: usize,
     pub(super) dollar: Option<Slot>,
-    pub(super) ordered: bool,
-    pub(super) locals: bool,
-    draws: bool,
+    pub(super) draws: bool,
+    pub(super) in_turn: bool,
     pub(super) clock: bool,
     slots: Slots,
     reads: Vec<Slot>,
-    writes: bool,
 }
 
 impl Program {
@@ -111,61 +107,39 @@ impl Program {
         parsed.error()?;
         let mut c = Compiler {
             source,
+            root: Some(parsed.root),
             metadata: parsed.metadata,
             ..Default::default()
         };
         let dollar = if kind == ExpressionKind::Unary {
             let slot = c.slots.intern("$");
-            c.note(Some(slot));
+            c.reads.push(slot);
             Some(slot)
         } else {
             None
         };
-        let mut body = c.block(parsed.root)?;
-        if let Some(last) = body.code.last_mut() {
+        c.assigns = !c.written(parsed.root).is_empty();
+        c.whole = c.assigns && c.mentions(Slot::ROOT, parsed.root) > 0;
+        let mut code = Vec::new();
+        let result = c.node(parsed.root, &mut code)?;
+        let mut body = Block { code, result };
+        if let (Some(last), false) = (
+            body.code.last_mut(),
+            matches!(Compiler::inner(parsed.root), Node::Assignments { .. }),
+        ) {
             last.step = 0
         }
-        // Flat expression-local stores have no cross-row visibility. Nested
-        // paths, escaping result objects and item scopes retain Row semantics.
-        let locals = c.ordered
-            && !c.draws
-            && matches!(
-                body.code.first().map(|i| &i.op),
-                Some(Op::BeginAssignments(false))
-            )
-            && matches!(
-                body.code.last().map(|i| &i.op),
-                Some(Op::EndAssignments(Some(_)))
-            )
-            && body.code.iter().all(|i| match i.op {
-                Op::Read(s, _) | Op::Store(s, _) => {
-                    matches!(c.slots[s].step, Step::Field(_)) && c.slots[s].parent == Slot::ROOT
-                }
-                Op::BeginAssignments(true)
-                | Op::EndAssignments(None)
-                | Op::Branch(..)
-                | Op::Iterate(_) => false,
-                _ => true,
-            })
-            && body
-                .code
-                .iter()
-                .filter(|i| matches!(i.op, Op::BeginAssignments(_)))
-                .count()
-                == 1;
         let facts = c.facts(parsed.root, dollar.is_some());
         Ok(Self {
             facts,
-            locals,
             steps: c.steps,
             body,
             dollar,
             count: c.peak,
             slots: c.slots,
-            reads: c.accesses.iter().filter_map(|a| a.0).collect(),
-            writes: c.stores > 0,
-            ordered: c.ordered && !locals,
-            draws: c.draws,
+            reads: c.reads,
+            draws: c.draws > 0,
+            in_turn: c.in_turn,
             clock: c.clock,
         })
     }
@@ -176,18 +150,12 @@ impl Program {
     pub fn reads(&self) -> impl Iterator<Item = Slot> + '_ {
         self.reads.iter().copied()
     }
-    pub fn writes(&self) -> bool {
-        self.writes
-    }
     pub fn is_unary(&self) -> bool {
         self.dollar.is_some()
     }
-    pub fn local_stores(&self) -> bool {
-        self.locals
-    }
-    /// One run reads one instant. Local stores can still require row order.
-    pub fn ordered(&self) -> bool {
-        self.ordered
+    /// Does a loop need its items one after the other?
+    pub fn in_turn(&self) -> bool {
+        self.in_turn
     }
     pub fn draws(&self) -> bool {
         self.draws
@@ -225,7 +193,18 @@ pub(super) struct Iteration {
     pub scope: Slot,
     pub body: Block,
     pub sum: bool,
-    pub independent: bool,
+    /// Registers of an item, filled from registers around the loop.
+    pub lifts: Vec<(Reg, Reg)>,
+    pub carries: Vec<Carry>,
+    /// Items need what earlier items of their row left, or draw after them.
+    pub in_turn: bool,
+}
+/// A name written by items: what a row starts with, what its last item so far
+/// left, and the register of an item to take that from.
+pub(super) struct Carry {
+    pub before: Reg,
+    pub after: Reg,
+    pub end: Reg,
 }
 
 pub(super) enum Op {
@@ -247,13 +226,37 @@ pub(super) enum Op {
     Fold(Box<Call>, Box<[Reg]>),
     Within(Reg, Box<Test>, Operator),
     Iterate(Box<Iteration>),
-    Store(Slot, Reg),
-    BeginAssignments(bool),
-    EndAssignments(Option<Reg>),
+    Project(Reg, Box<[Step]>),
+    Overlay(Box<Overlay>),
+    /// A written value is present, even one that came from a missing input.
+    Given(Reg),
+    /// Only a record has names to write.
+    Writable,
 }
-pub(super) enum Branch {
-    If(Block, Block),
-    Short(L, Block),
+/// Without a kind the test chooses. Otherwise `yes` is the right side of a
+/// logical operator and `no` keeps the left one. Merges are (to, yes, no).
+pub(super) struct Branch {
+    pub kind: Option<L>,
+    pub yes: Block,
+    pub no: Block,
+    pub merges: Vec<(Reg, Reg, Reg)>,
+}
+/// Fields over a record. Other values give way to a record, unless `fixed`.
+/// A flag marks a value that a row can be without.
+pub(super) struct Overlay {
+    pub base: (Reg, bool),
+    pub fixed: bool,
+    pub fields: Vec<(Key, Reg, bool)>,
+}
+impl Loop {
+    /// The answer of an item that ends the loop.
+    pub(super) fn stop(self) -> Option<bool> {
+        match self {
+            Self::Some | Self::None => Some(true),
+            Self::All => Some(false),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -266,18 +269,22 @@ struct Compiler<'a> {
             nohash_hasher::BuildNoHashHasher<usize>,
         >,
     >,
-    steps: Vec<StepSource>,
+    steps: Vec<(std::sync::Arc<str>, bool)>,
     slots: Slots,
-    /// The slot of each read and the number of stores before it. A store
-    /// has no slot.
-    accesses: Vec<(Option<Slot>, usize)>,
+    reads: Vec<Slot>,
     scopes: Vec<(Slot, Option<&'a str>)>,
-    stores: usize,
+    root: Option<&'a Node<'a>>,
+    names: Name,
+    /// What names hold when an item starts, and whether an item reads that.
+    starts: Vec<(Reg, Slot, bool)>,
+    lifts: Vec<Vec<(Reg, Reg)>>,
+    assigns: bool,
+    whole: bool,
     next: usize,
     peak: usize,
-    ordered: bool,
-    draws: bool,
-    pub(super) clock: bool,
+    draws: usize,
+    in_turn: bool,
+    clock: bool,
 }
 type ResultReg = Result<Reg, Error>;
 impl<'a> Compiler<'a> {
@@ -292,17 +299,11 @@ impl<'a> Compiler<'a> {
             return 0;
         };
         let id = self.steps.len() as u32 + 1;
-        self.steps.push(StepSource {
-            expression: text.into(),
-            repeated: !self.scopes.is_empty(),
-        });
+        self.steps.push((text.into(), !self.scopes.is_empty()));
         id
     }
     fn scope(&self) -> Slot {
         self.scopes.last().map_or(Slot::ROOT, |s| s.0)
-    }
-    fn note(&mut self, slot: Option<Slot>) {
-        self.accesses.push((slot, self.stores))
     }
     fn alias(&self, name: &str) -> Option<Slot> {
         self.scopes
@@ -315,11 +316,18 @@ impl<'a> Compiler<'a> {
         let mark = self.next;
         let mut code = Vec::new();
         let result = self.node(node, &mut code)?;
-        self.next = mark;
+        let result = self.own(result, &mut code);
+        self.release(mark);
         Ok(Block { code, result })
     }
     // A block can reuse child registers after their consuming instruction.
-    // Its destination remains distinct from all live operands.
+    // Its destination remains distinct from all live operands. Registers of
+    // names live on.
+    fn release(&mut self, mark: usize) {
+        if !self.assigns {
+            self.next = mark
+        }
+    }
     fn reserve(&mut self) -> Reg {
         let r = Reg(self.next as u32);
         self.next += 1;
@@ -401,20 +409,29 @@ impl<'a> Compiler<'a> {
                     if matches!(n,Node::Identifier(k) if self.alias(k).is_none()) {
                         mode = Lookup::Identifier
                     }
-                    self.note(Some(s));
-                    // Adjacent reads of the same live sibling need one load.
+                    let op = self.read(s, mode, code);
+                    // Adjacent reads of the same live sibling need one load,
+                    // unless an assignment stands between them.
                     if let Some(Instruction {
                         dst: prev,
-                        op: Op::Read(slot, lookup),
-                        ..
+                        op: last,
+                        step: noted,
                     }) = code.last()
                     {
-                        if prev.index() + 1 == dst.index() && *slot == s && *lookup == mode {
+                        let text = |step: u32| self.steps.get((step as usize).wrapping_sub(1));
+                        let same = match (&op, last) {
+                            _ if step > 0 => text(step) == text(*noted),
+                            (Op::Read(s, mode), Op::Read(slot, lookup)) => {
+                                slot == s && lookup == mode
+                            }
+                            _ => false,
+                        } && !self.names.holds(*prev);
+                        if prev.index() + 1 == dst.index() && same {
                             self.next -= 1;
                             return Ok(*prev);
                         }
                     }
-                    Op::Read(s, mode)
+                    op
                 } else if let Node::Member { node, property } = n {
                     let a = self.node(node, code)?;
                     Op::Fetch(a, self.node(property, code)?)
@@ -450,8 +467,8 @@ impl<'a> Compiler<'a> {
                 let a = self.node(left, code)?;
                 match operator {
                     Operator::Logical(l @ (L::Or | L::And | L::NullishCoalescing)) => {
-                        let rhs = self.block(right)?;
-                        Op::Branch(a, Box::new(Branch::Short(*l, rhs)))
+                        let a = self.own(a, code);
+                        self.branch(n, Some(*l), a, right, None)?
                     }
                     Operator::Comparison(C::In | C::NotIn)
                         if self.metadata.is_none() && Self::members(right).is_some() =>
@@ -475,8 +492,8 @@ impl<'a> Compiler<'a> {
                 on_false,
             } => {
                 let a = self.node(condition, code)?;
-                let branch = Branch::If(self.block(on_true)?, self.block(on_false)?);
-                Op::Branch(a, Box::new(branch))
+                let a = self.own(a, code);
+                self.branch(n, None, a, on_true, Some(on_false))?
             }
             Node::Interval {
                 left,
@@ -514,22 +531,7 @@ impl<'a> Compiler<'a> {
                     .map(|(k, v)| Ok((self.string(k, code)?, self.node(v, code)?)))
                     .collect::<Result<_, Error>>()?,
             ),
-            Node::Assignments { list, output } => {
-                self.ordered = true;
-                self.emit(Op::BeginAssignments(output.is_none()), code);
-                for (key, v) in *list {
-                    let Node::String(key) = key else {
-                        return Err(Error::UnexpectedAssignedObject);
-                    };
-                    let value = self.node(v, code)?;
-                    let s = self.slots.intern(key);
-                    self.note(None);
-                    self.stores += 1;
-                    self.emit(Op::Store(s, value), code);
-                    self.next = mark;
-                }
-                Op::EndAssignments(output.map(|o| self.node(o, code)).transpose()?)
-            }
+            Node::Assignments { list, output } => self.assignments(list, *output, code)?,
             Node::FunctionCall {
                 kind: FunctionKind::Closure(kind),
                 arguments,
@@ -540,10 +542,7 @@ impl<'a> Compiler<'a> {
                     call.prepare_pattern(pattern)
                 }
                 match kind {
-                    FunctionKind::Internal(F::Rand) => {
-                        self.draws = true;
-                        self.ordered = true;
-                    }
+                    FunctionKind::Internal(F::Rand) => self.draws += 1,
                     // A dynamic value can name a time zone, which reads now.
                     FunctionKind::Internal(F::Date) => {
                         self.clock |= match arguments.first() {
@@ -599,57 +598,19 @@ impl<'a> Compiler<'a> {
             }
             Node::Error { .. } => return Err(Error::UnexpectedErrorNode),
         };
-        self.next = mark;
-        let step = if matches!(op, Op::Read(..))
+        self.release(mark);
+        let step = if matches!(op, Op::Read(..) | Op::Project(..) | Op::Overlay(_))
             && step > 0
-            && !self.steps[step as usize - 1].expression.contains('[')
+            && !self.steps[step as usize - 1].0.contains('[')
         {
             0
         } else {
             step
         };
-        code.push(Instruction { dst, op, step });
+        match op {
+            Op::Project(r, steps) if steps.is_empty() && step == 0 => return Ok(r),
+            op => code.push(Instruction { dst, op, step }),
+        }
         Ok(dst)
-    }
-    fn iteration(
-        &mut self,
-        kind: Loop,
-        args: &[&'a Node<'a>],
-        sum: bool,
-        code: &mut Vec<Instruction>,
-    ) -> Result<Op, Error> {
-        let arg = |i: usize| {
-            args.get(i).copied().ok_or_else(|| Error::ArgumentNotFound {
-                function: kind.to_string(),
-                index: i,
-            })
-        };
-        let input = self.node(arg(0)?, code)?;
-        let (body, alias) = match arg(1)? {
-            Node::Closure { body, alias } => (*body, *alias),
-            n => (n, None),
-        };
-        let scope = self.slots.scope();
-        self.scopes.push((scope, alias));
-        let start = self.accesses.len();
-        let body = self.block(body)?;
-        self.scopes.pop();
-        let independent = self.accesses[start..].iter().all(|&(slot, stores)| {
-            slot.is_some_and(|mut s| {
-                while !matches!(self.slots[s].step, Step::Scope) {
-                    s = self.slots[s].parent
-                }
-                // Nested lexical scopes are allocated after this one.
-                s.index() >= scope.index() || stores == 0
-            })
-        });
-        Ok(Op::Iterate(Box::new(Iteration {
-            kind,
-            input,
-            body,
-            scope,
-            sum,
-            independent,
-        })))
     }
 }

@@ -67,7 +67,6 @@ fn composed_selection_and_dictionary_predicates() {
         vm.run(&p.bind(view), &mut out);
         assert!(matches!(out.column(),Column::Bool(v) if v==flags));
         let stats = vm.diagnostics().unwrap();
-        assert_eq!(stats.path, ExecutionPath::Columns);
         assert_eq!(stats.scalar_cells, 0);
         let mut slots = Slots::new();
         let mapping = slots.link(p.slots());
@@ -110,8 +109,6 @@ fn nested_short_circuits_skip_errors_and_keep_order() {
         let mut out = Output::new();
         for v in [View::from(&c), View::from(&c).select(&[5, 3, 3, 0, 2, 1])] {
             vm.run(&p.bind(v), &mut out);
-            let stats = vm.diagnostics().unwrap();
-            assert_eq!(stats.path, ExecutionPath::Columns);
             for i in 0..v.len() {
                 let expected = scalar
                     .evaluate(v.at(i).materialize())
@@ -171,7 +168,7 @@ fn unary_context_faults_precede_predicate_faults() {
 #[test]
 fn local_writes_do_not_publish_and_clocks_do_not_order_rows() {
     let p = Program::standard("a = x+1; b = a*2; b").unwrap();
-    assert!(p.local_stores() && !p.ordered());
+    assert!(!p.in_turn());
     let c = Columns::new(3).with("x", Column::I64(&[1, 2, 3]));
     let mut vm = Runner::new();
     vm.enable_diagnostics(true);
@@ -181,16 +178,24 @@ fn local_writes_do_not_publish_and_clocks_do_not_order_rows() {
         assert_eq!(out.at(i).number(), Some(((i as i64 + 2) * 2).into()))
     }
     let stats = vm.diagnostics().unwrap();
-    assert_eq!(
-        (stats.path, stats.scalar_cells),
-        (ExecutionPath::Columns, 0)
-    );
+    assert_eq!(stats.scalar_cells, 0);
     assert!(Program::standard("rand(10)").unwrap().draws());
     for src in ["d()", "d('UTC')", "d(zone)", "d('2025-01-01')", "d(0)"] {
         let p = Program::standard(src).unwrap();
-        assert!(!p.draws() && !p.ordered(), "{src}");
+        assert!(!p.draws() && !p.in_turn(), "{src}");
     }
-    assert!(Program::standard("a = obj; a.x = 2; a").unwrap().ordered())
+    for (src, in_turn) in [
+        ("a = obj; a.x = 2; a", false),
+        ("x > 1 ? (a = x; a + 1) : 2", false),
+        ("map(xs, (y = # * 2; y + 1))", false),
+        ("[map(xs, (y = #; y)), y]", false),
+        ("t = 0; [map(xs, (t = t + #; t)), t]", true),
+        ("map(xs, (r.a = #; r))", true),
+        ("map(xs, map(xs, (y = #; y)))", false),
+        ("map(xs, map(xs, (y = (y ?? 0) + #; y)))", true),
+    ] {
+        assert_eq!(Program::standard(src).unwrap().in_turn(), in_turn, "{src}")
+    }
 }
 
 #[test]
@@ -368,7 +373,7 @@ fn sparse_linked_lists_keep_empty_and_absent_parents_separate() {
     vm.enable_diagnostics(true);
     let mut out = Output::new();
     vm.run(&p.link(&map, &data).select(&[3, 1, 2, 4, 0, 3]), &mut out);
-    assert_eq!(vm.diagnostics().unwrap().scalar_cells, 2);
+    assert_eq!(vm.diagnostics().unwrap().scalar_cells, 0);
     assert_eq!(vm.failed_rows(), [1, 3]);
     for (i, x) in [(0, 10), (2, 0), (4, 7), (5, 10)] {
         assert_eq!(out.at(i).number(), Some(x.into()))
@@ -412,9 +417,6 @@ fn borrowed_aggregates_match_scalar_errors_and_dates() {
             );
             assert_eq!(old, new, "{source} row {i}");
         }
-        if source == "avg(xs)" {
-            assert_eq!(vm.diagnostics().unwrap().path, ExecutionPath::Columns)
-        }
     }
 }
 
@@ -442,7 +444,7 @@ fn frozen_batch_reaches_date_builtins_and_selected_items() {
         ])
     );
     let p = Program::standard("map(xs, d(#).timestamp())").unwrap();
-    assert!(!p.draws() && !p.ordered());
+    assert!(!p.draws() && !p.in_turn());
     let zones = Column::Text(&["UTC", "Asia/Tokyo", "Europe/Berlin"]);
     let input = Columns::new(3).with("xs", Column::List(&[0, 2, 2, 3], &zones));
     let mut runner = Runner::new();
@@ -453,7 +455,6 @@ fn frozen_batch_reaches_date_builtins_and_selected_items() {
             .with_context(&evaluation),
         &mut out,
     );
-    assert_eq!(runner.diagnostics().unwrap().path, ExecutionPath::Columns);
     let v = 1704070923000i64;
     for (i, expected) in [json!([v]), json!([v, v]), json!([v]), json!([])]
         .into_iter()
@@ -576,17 +577,17 @@ fn computed_keys_and_flat_maps_run_per_column() {
         json!({"items": [{"k": "a", "l": [[7]]}, {"l": [8]}], "rates": null}),
         json!({"items": 5, "rates": {}}),
     ];
-    for (src, columns) in [
-        ("map(items, rates[#.k])", true),
-        ("map(items, rates[#.k] ?? rates['a'])", true),
-        ("flatMap(items, #.l)", true),
-        ("flatMap(items, [#.k, rates[#.k]])", true),
-        ("flatMap(items, map(items, #.k))", true),
-        ("flatMap(items, filter(#.l, # > 1))", true),
-        ("len(flatMap(items, #.l + 1))", true),
-        ("rates = {a: 9}; map(items, rates[#.k])", false),
-        ("rates.a = 9; map(items, rates[#.k])", false),
-        ("map(items, (k = 'a'; rates[k]))", false),
+    for src in [
+        "map(items, rates[#.k])",
+        "map(items, rates[#.k] ?? rates['a'])",
+        "flatMap(items, #.l)",
+        "flatMap(items, [#.k, rates[#.k]])",
+        "flatMap(items, map(items, #.k))",
+        "flatMap(items, filter(#.l, # > 1))",
+        "len(flatMap(items, #.l + 1))",
+        "rates = {a: 9}; map(items, rates[#.k])",
+        "rates.a = 9; map(items, rates[#.k])",
+        "map(items, (k = 'a'; rates[k]))",
     ] {
         let Ok(p) = Program::standard(src) else {
             assert!(compile_expression(src).is_err(), "{src}");
@@ -594,11 +595,9 @@ fn computed_keys_and_flat_maps_run_per_column() {
         };
         let v1 = compile_expression(src).unwrap();
         let mut vm = Runner::new();
-        vm.enable_diagnostics(true);
         let mut out = Output::new();
         vm.run(&p.bind(&rows[..]), &mut out);
-        let path = vm.diagnostics().unwrap().path;
-        assert_eq!(path == ExecutionPath::Columns, columns, "{src}");
+        assert!(!p.in_turn(), "{src}");
         for (i, row) in rows.iter().enumerate() {
             let got = vm
                 .error(i)

@@ -27,9 +27,12 @@ pub trait Records {
     fn project(&self, slot: Slot, row: usize, request: Projection<'_>) -> Option<Variable>;
 }
 
+/// What items ask of the rows around them.
 pub(super) trait Enclosing<'a> {
     fn direct(&self, slot: Slot, row: usize) -> Cell<'a>;
     fn check(&self, slot: Slot, mode: Lookup, row: usize) -> Result<()>;
+    fn record(&self, row: usize) -> bool;
+    fn origin(&self, row: usize) -> usize;
 }
 struct Outer<'p, 'a> {
     rows: &'p dyn Enclosing<'a>,
@@ -80,9 +83,7 @@ impl Program {
         &self,
         view: impl Into<View<'a>>,
     ) -> std::result::Result<Variable, IsolateError> {
-        let binding = self.bind(view);
-        assert_eq!(binding.len(), 1, "evaluate expects one row");
-        Runner::new().one(&binding).map(|v| v.materialize())
+        self.evaluate_with(view, RuntimeOptions::default())
     }
 }
 
@@ -143,10 +144,6 @@ impl<'p, 'a> Bound<'p, 'a> {
     pub fn with_origins(mut self, origins: &'p [usize]) -> Self {
         self.origins = origins;
         self
-    }
-    pub(super) fn origin(&self, row: usize) -> usize {
-        let row = self.physical(row);
-        self.origins.get(row).copied().unwrap_or(row)
     }
     pub fn with_context(mut self, evaluation: &'p EvaluationContext) -> Self {
         self.evaluation = Some(evaluation);
@@ -303,18 +300,6 @@ impl<'p, 'a> Bound<'p, 'a> {
         }
         true
     }
-    #[inline]
-    pub(super) fn direct(&self, s: Slot, row: usize) -> Cell<'a> {
-        if let Some(outer) = self.outer(s) {
-            return outer.rows.direct(s, outer.parent(row));
-        }
-        if self.records.is_some() {
-            if let Some(v) = self.projection(s, row, Projection::Value) {
-                return v;
-            }
-        }
-        self.reader(s).at(self.physical(row))
-    }
     pub(super) fn in_input(&self, s: Slot) -> bool {
         match self.source {
             Backing::Linked(data, map, _) => {
@@ -324,19 +309,6 @@ impl<'p, 'a> Bound<'p, 'a> {
             }
             _ => true,
         }
-    }
-    pub(super) fn check(&self, s: Slot, mode: Lookup, row: usize) -> Result<()> {
-        if let Some(outer) = self.outer(s) {
-            return outer.rows.check(s, mode, outer.parent(row));
-        }
-        if mode == Lookup::Identifier && self.in_input(s) {
-            let root = self.observe_root(row);
-            let given = || !matches!(self.observe(s, row), Cell::Missing);
-            if !root.is_record() && !root.is_null() && !given() {
-                return Err(Kernel::unsupported("FetchEnv"));
-            }
-        }
-        Ok(())
     }
     pub(super) fn check_records(&self, s: Slot, mode: Lookup, domain: Domain, faults: &mut Faults) {
         if mode != Lookup::Identifier {
@@ -367,18 +339,6 @@ impl<'p, 'a> Bound<'p, 'a> {
     fn observe_root(&self, row: usize) -> Cell<'_> {
         self.reader(self.root).observe(self.physical(row))
     }
-    pub(super) fn record(&self, row: usize) -> bool {
-        self.observe_root(row).is_record()
-    }
-    pub(super) fn columnar(&self) -> bool {
-        match self.source {
-            Backing::Input(v) => {
-                matches!(v.column(), Column::Struct(_) | Column::Computed(..))
-                    || v.len() > 1 && matches!(v.column(), Column::Any(_) | Column::Json(_))
-            }
-            Backing::Linked(..) | Backing::Items(_) => true,
-        }
-    }
 }
 impl Rows for Bound<'_, '_> {
     fn cell(&self, s: Slot, row: usize) -> Cell<'_> {
@@ -389,10 +349,43 @@ impl Rows for Bound<'_, '_> {
     }
 }
 impl<'a> Enclosing<'a> for Bound<'_, 'a> {
+    #[inline]
     fn direct(&self, s: Slot, row: usize) -> Cell<'a> {
-        Bound::direct(self, s, row)
+        if let Some(outer) = self.outer(s) {
+            return outer.rows.direct(s, outer.parent(row));
+        }
+        if self.records.is_some() {
+            if let Some(v) = self.projection(s, row, Projection::Value) {
+                return v;
+            }
+        }
+        self.reader(s).at(self.physical(row))
     }
     fn check(&self, s: Slot, mode: Lookup, row: usize) -> Result<()> {
-        Bound::check(self, s, mode, row)
+        if let Some(outer) = self.outer(s) {
+            return outer.rows.check(s, mode, outer.parent(row));
+        }
+        if mode == Lookup::Identifier && self.in_input(s) {
+            let root = self.observe_root(row);
+            let given = || !matches!(self.observe(s, row), Cell::Missing);
+            if !root.is_record() && !root.is_null() && !given() {
+                return Err(Kernel::unsupported("FetchEnv"));
+            }
+        }
+        Ok(())
+    }
+    fn record(&self, row: usize) -> bool {
+        let outer = self.outer.as_ref();
+        outer.map_or_else(
+            || self.observe_root(row).is_record(),
+            |outer| outer.rows.record(outer.parent(row)),
+        )
+    }
+    fn origin(&self, row: usize) -> usize {
+        if let Some(outer) = &self.outer {
+            return outer.rows.origin(outer.parent(row));
+        }
+        let row = self.physical(row);
+        self.origins.get(row).copied().unwrap_or(row)
     }
 }

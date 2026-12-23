@@ -76,7 +76,7 @@ impl<'a> Compiler<'a> {
             tests: self.tests(root, unary),
         }
     }
-    fn inner(mut n: &'a Node<'a>) -> &'a Node<'a> {
+    pub(super) fn inner(mut n: &'a Node<'a>) -> &'a Node<'a> {
         while let Node::Closure { body: next, .. }
         | Node::Parenthesized(next)
         | Node::Unary {

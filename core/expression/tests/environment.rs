@@ -36,7 +36,7 @@ impl Random {
         let kind = if depth == 0 {
             self.below(9)
         } else {
-            self.below(21)
+            self.below(22)
         };
         let inner = |random: &mut Self| Box::new(random.expr(next));
         match kind {
@@ -59,6 +59,10 @@ impl Random {
             17 => Expr::If(inner(self), inner(self), inner(self)),
             18 => Expr::Add(inner(self)),
             19 => Expr::Nested(Box::new(self.script(2, next, true))),
+            20 => {
+                let list = Expr::Values(self.record(next));
+                Expr::Some(Box::new(list), Box::new(self.script(2, next, true)))
+            }
             _ => {
                 let (list, body) = (inner(self), inner(self));
                 let list = match self.below(2) {
@@ -105,6 +109,7 @@ enum Expr {
     If(Box<Expr>, Box<Expr>, Box<Expr>),
     Add(Box<Expr>),
     Map(Box<Expr>, Box<Expr>),
+    Some(Box<Expr>, Box<Script>),
     Nested(Box<Script>),
 }
 struct Script {
@@ -143,6 +148,7 @@ impl Display for Expr {
             Self::If(test, a, b) => write!(f, "(({test}) == null ? ({a}) : ({b}))"),
             Self::Add(v) => write!(f, "(({v}) + 1)"),
             Self::Map(list, body) => write!(f, "map({list}, [#, {body}])"),
+            Self::Some(list, script) => write!(f, "some({list}, ({script}) == null)"),
             Self::Nested(script) => write!(f, "({script})"),
         }
     }
@@ -253,6 +259,17 @@ impl Model {
                 Variable::Number(self.eval(v)?.as_number()? + rust_decimal::Decimal::ONE)
             }
             Expr::Nested(script) => self.run(script)?,
+            Expr::Some(list, script) => {
+                let list = self.eval(list)?.as_array()?;
+                let mut found = false;
+                for _ in 0..list.borrow().len() {
+                    found = matches!(self.run(script)?, Variable::Null);
+                    if found {
+                        break;
+                    }
+                }
+                Variable::Bool(found)
+            }
             Expr::Map(list, body) => {
                 let list = self.eval(list)?.as_array()?;
                 let items = list.borrow();
@@ -293,7 +310,7 @@ impl Expr {
     fn names(&self) -> bool {
         match self {
             Self::Root | Self::Read(..) | Self::Nested(_) => true,
-            Self::Literal(_) | Self::Keys(_) | Self::Add(_) => false,
+            Self::Literal(_) | Self::Keys(_) | Self::Add(_) | Self::Some(..) => false,
             Self::Fetch(v, _) | Self::Values(v) => v.names(),
             Self::Array(items) => items.iter().any(Self::names),
             Self::Record(fields) => fields.iter().any(|(_, v)| v.names()),

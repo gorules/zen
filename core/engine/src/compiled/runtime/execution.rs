@@ -100,17 +100,17 @@ impl<'a> Frame<'a> {
                 if record.is_some() || a.source.reads_context && matches!(site, Site::Node(_)) {
                     out.detach()
                 }
-                let stepped = |p: &lane::Program| p.has_steps();
-                let stepped = traced && cx.code[a.source.id.0].as_ref().is_ok_and(stepped);
+                let stepped = |p: &&lane::Program| traced && p.has_steps();
+                let stepped = cx.code[a.source.id.0].as_ref().ok().filter(stepped);
                 let position = || op.iter().position(|other| std::ptr::eq(other, a));
                 let noted = traced && op.clash;
-                if stepped || noted {
+                if stepped.is_some() || noted {
                     for (i, &r) in active.iter().enumerate() {
                         if !self.live(r) {
                             continue;
                         }
-                        if stepped {
-                            let steps = self.vm.take_steps(i);
+                        if let Some(program) = stepped {
+                            let steps = self.vm.steps(program, i);
                             if !steps.is_empty() {
                                 self.notes
                                     .push(r, Note::Steps(a.target.path.clone(), steps))

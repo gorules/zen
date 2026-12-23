@@ -198,6 +198,9 @@ impl Call {
     pub fn keys(&self) -> bool {
         self.function == Some(F::Keys)
     }
+    pub fn draws(&self) -> bool {
+        self.function == Some(F::Rand)
+    }
     pub fn env<'v>(
         &'v self,
         evaluation: Option<&'v super::EvaluationContext>,
@@ -224,7 +227,7 @@ impl Call {
         faults: &mut Faults,
         out: &mut Vector<'a>,
     ) {
-        if inputs.iter().all(Input::fixed) && self.function != Some(F::Rand) {
+        if inputs.iter().all(Input::fixed) {
             if let Ok(value) = self.body.one(inputs, env) {
                 if !value.is_record() && value.list_len().is_none() {
                     return out.fix(value);

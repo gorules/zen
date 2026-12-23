@@ -146,19 +146,8 @@ async fn compare_group(
     run.enable_diagnostics(true);
     run.run(&data, Default::default()).await;
     let d = run.diagnostics().unwrap();
-    use zen_expression::lane::ExecutionPath;
-    let metrics = |path| {
-        d.submissions
-            .iter()
-            .filter(|s| s.execution.path == path)
-            .count()
-    };
     let widths = d.widths();
     report["metrics"] = json!({
-        "columns": metrics(ExecutionPath::Columns),
-        "single": metrics(ExecutionPath::Single),
-        "ordered": metrics(ExecutionPath::Ordered),
-        "steps": metrics(ExecutionPath::Steps),
         "scalarCells": d.submissions.iter().map(|s|s.execution.scalar_cells).sum::<usize>(),
         "sites": plan.expression_sites(),
         "unique": plan.unique_expressions(),

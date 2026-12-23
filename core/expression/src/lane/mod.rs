@@ -6,5 +6,5 @@ mod runtime;
 
 pub use crate::context::{EvaluationContext, RuntimeOptions};
 pub use compiler::{DecimalRange, ExpressionStep, Facts, Literal, Program, Test};
-pub use runtime::{Bound, ExecutionPath, Projection, Records, RunStats, Runner};
+pub use runtime::{Bound, Projection, Records, RunStats, Runner};
 pub use zen_types::view::*;

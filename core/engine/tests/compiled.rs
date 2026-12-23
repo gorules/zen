@@ -6,7 +6,6 @@ use zen_engine::{
     model::{DecisionContent, GraphContent},
     Decision, DecisionEngine, EvaluationOptions, Variable,
 };
-use zen_expression::lane::ExecutionPath;
 
 #[path = "support/envelope.rs"]
 mod envelope;
@@ -311,9 +310,7 @@ async fn shares_code_without_reusing_draws_or_local_versions() {
     assert_eq!(stats.widths()[1024..], [512; 3]);
     for group in ordered.chunks_exact(2) {
         assert_eq!(group[0].id, group[1].id);
-        assert!(group
-            .iter()
-            .all(|e| e.execution.path == ExecutionPath::Ordered && e.width == 1));
+        assert!(group.iter().all(|e| e.width == 1));
     }
     assert_eq!(pure[1].id, pure[2].id);
     assert_eq!(json!(run.result(511).unwrap())["c"], 3);
@@ -1263,7 +1260,7 @@ async fn independent_work_inside_draw_interval_keeps_error_order() {
             assert_eq!(
                 d.submissions
                     .iter()
-                    .filter(|s| s.execution.path == ExecutionPath::Ordered)
+                    .filter(|s| s.id == d.submissions[0].id && s.width == 1)
                     .count(),
                 7
             );
@@ -1341,7 +1338,7 @@ async fn independent_values_between_draws_keep_their_rows() {
         assert_eq!(
             d.submissions
                 .iter()
-                .filter(|s| s.execution.path == ExecutionPath::Ordered)
+                .filter(|s| s.id == d.submissions[0].id && s.width == 1)
                 .count(),
             12
         );
@@ -1591,13 +1588,7 @@ async fn residual_table_uses_linked_unary_columns() {
     for options in [traced(), Default::default()] {
         run.run(View::from(&c).select(&[2, 3, 2, 0]), options).await;
         let stats = run.diagnostics().unwrap();
-        assert!(
-            stats
-                .submissions
-                .iter()
-                .any(|s| s.width == 4 && s.execution.path == ExecutionPath::Columns),
-            "{stats:?}"
-        );
+        assert!(stats.submissions.iter().any(|s| s.width == 4), "{stats:?}");
         for (i, v) in [1, 2, 1, 1].into_iter().enumerate() {
             assert_eq!(json!(run.result(i).unwrap()), json!({"v":v}))
         }
@@ -2332,10 +2323,7 @@ async fn frozen_instant_batches_nested_date_calls_and_preserves_ordered_draws() 
     let changed = json!(run.result(0).unwrap());
     assert_ne!(changed["a"], draws(0)[0]);
     assert_eq!(changed["now"], 1735689600000i64);
-    let v = p
-        .evaluate(json!({}).into(), settings)
-        .await
-        .unwrap();
+    let v = p.evaluate(json!({}).into(), settings).await.unwrap();
     assert_eq!(json!(v.result)["a"], draws(0)[0]);
 }
 

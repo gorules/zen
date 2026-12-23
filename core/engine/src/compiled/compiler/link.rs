@@ -67,8 +67,7 @@ impl Scope<'_> {
             nodes.bind(slot, local, slots, &mut aliases);
         }
         let mapping = slots.link_with(self.input, local, &aliases);
-        let mut root =
-            (context && !program.local_stores() && program.writes()).then_some(self.input);
+        let mut root = None;
         let mut history = vec![];
         if self.nodes.is_some() || self.dollar.is_some() {
             for s in program.reads() {

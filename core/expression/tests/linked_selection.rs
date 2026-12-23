@@ -538,3 +538,32 @@ fn nested_loops_ignore_unused_items_of_a_longer_buffer() {
     let rows = [0, 1].map(|i| out.at(i).materialize().to_string());
     assert_eq!(rows, ["[1]", "[5,5]"]);
 }
+
+#[test]
+fn grouped_items_must_fill_their_offsets() {
+    let code = Program::standard("map(items, sum(map(items, #)))").unwrap();
+    let mut slots = Slots::new();
+    let map = slots.link(code.slots());
+    let items = slots.intern("items");
+    for (offsets, expected) in [
+        ([0, 2, 5], ["[3,3]", "[12,12,12]"]),
+        ([0, 1, 3], ["[1]", "[5,5]"]),
+        ([1, 3, 5], ["[5,5]", "[9,9]"]),
+    ] {
+        let lists = || {
+            let mut lists = Output::new();
+            lists.lists(&offsets).integers().extend([1, 2, 3, 4, 5]);
+            lists
+        };
+        let mut data = Storage::new(&slots, 2);
+        data.publish_selected(items, &[0, 1], &lists());
+        let mut whole = Storage::new(&slots, 2);
+        whole.set(items, lists());
+        for data in [&data, &whole] {
+            let mut out = Output::new();
+            Runner::new().run(&code.link(&map, data), &mut out);
+            let rows = [0, 1].map(|i| out.at(i).materialize().to_string());
+            assert_eq!(rows, expected, "{offsets:?}");
+        }
+    }
+}

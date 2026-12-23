@@ -55,8 +55,8 @@ impl<'a> Output<'a> {
         if !matches!(self.kind, Kind::Lists) || !self.exceptions.is_empty() {
             return None;
         }
-        let lists = self.lists.as_ref()?;
-        Some((&lists.offsets, &lists.items))
+        let Lists { offsets, items } = self.lists.as_deref()?;
+        Column::contiguous(offsets, items.len()).then_some((offsets, items))
     }
     /// Keep a numeric buffer as long as any numbers are present. In a
     /// completely nonnumeric projection the values vector is already dense.

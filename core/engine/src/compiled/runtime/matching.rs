@@ -117,11 +117,11 @@ impl<'a> Frame<'a> {
         s: &Switch,
         rows: &[usize],
         site: Site,
+        picks: &mut Vec<Pick>,
         cx: &mut Context,
-    ) -> Vec<Pick> {
-        let mut picks = vec![];
+    ) {
         let mut lists = Collections::default();
-        let hits = self.dispatch(s, rows, &mut picks, site, cx, &mut lists);
+        let hits = self.dispatch(s, rows, picks, site, cx, &mut lists);
         if let Some(journal) = cx.journal.as_deref_mut() {
             for (k, &r) in rows.iter().enumerate() {
                 match picks.get(r) {
@@ -156,13 +156,12 @@ impl<'a> Frame<'a> {
                         )
                     }
                 }
-                _ => return picks,
+                _ => return,
             }
             if !cx.options.trace {
                 picks.clear()
             }
         }
-        picks
     }
     pub(super) fn evaluate_cases(
         &mut self,

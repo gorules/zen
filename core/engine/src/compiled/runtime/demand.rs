@@ -200,7 +200,8 @@ impl<'a> Frame<'a> {
         cx: &mut Context,
     ) {
         let mut picks = if let Op::Switch(s) = &b.op {
-            let picks = self.select(s, &active, Site::Policy(b), cx);
+            let mut picks = vec![];
+            self.select(s, &active, Site::Policy(b), &mut picks, cx);
             self.conditional(p, s, &picks, &active, None, visited, cx);
             if self.failed != 0 {
                 active.to_mut().retain(|&r| self.live(r));
@@ -302,13 +303,20 @@ impl<'a> Frame<'a> {
         if selected.is_empty() {
             return;
         }
+        // Items share the draws of their row, so each one finishes in turn.
+        let step = match b.effects {
+            0 | 1 => selected.len(),
+            _ => 1,
+        };
         self.bind(k, table, b, m, cx);
         self.data.lend(id, &mut self.members[k].frame.data);
         let mut picks = vec![];
         let mut rows = Cow::Borrowed(rows);
         if let Op::Switch(s) = &b.op {
             let frame = &mut self.members[k].frame;
-            picks = frame.select(s, &selected, Site::Policy(b), cx);
+            for items in selected.chunks(step) {
+                frame.select(s, items, Site::Policy(b), &mut picks, cx)
+            }
             self.data.lend(id, &mut frame.data);
             if frame.failed > 0 {
                 for &r in &*rows {
@@ -330,7 +338,9 @@ impl<'a> Frame<'a> {
         if self.failed > 0 {
             selected.retain(|&i| self.errors[state.parents[i]].is_none())
         }
-        state.frame.block(b, &selected, &mut picks, cx);
+        for items in selected.chunks(step) {
+            state.frame.block(b, items, &mut picks, cx)
+        }
         if cx.options.trace {
             let notes = state.frame.notes.take();
             let mut executions = Executions::new(p, b, &state.frame.data, &picks, notes);

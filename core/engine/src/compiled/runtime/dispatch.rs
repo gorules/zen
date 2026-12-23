@@ -33,7 +33,6 @@ impl Classes {
     fn of(&self, column: Column, row: usize) -> usize {
         match column {
             Column::I64(v) if row < v.len() => self.integer(v[row]),
-            Column::Refs(v) if row < v.len() => self.find(&v[row]),
             Column::Utf8(ends, data) if row + 1 < ends.len() => {
                 match data.get(ends[row]..ends[row + 1]) {
                     Some(text) => self.text(text),

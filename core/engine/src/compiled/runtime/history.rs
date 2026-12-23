@@ -240,6 +240,7 @@ impl Context<'_> {
             history: view,
             code: self.code,
             mutable: self.mutable,
+            steps: self.steps,
             options: self.options,
             host: self.host,
             children: self.children,

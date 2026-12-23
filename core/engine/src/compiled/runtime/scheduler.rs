@@ -1,4 +1,6 @@
 use super::*;
+use ahash::HashMap;
+use std::collections::BTreeSet;
 
 #[derive(Default)]
 pub(super) struct Routing {
@@ -54,21 +56,94 @@ impl Route {
             }
     }
 }
-impl Walk {
-    pub(in crate::compiled) fn plan(links: Vec<Link>, nodes: &[Node]) -> Option<Self> {
-        let mut leads = vec![false; nodes.len()];
-        for (i, node) in nodes.iter().enumerate().rev() {
-            leads[i] =
-                matches!(node.op, Op::Output(_)) || links.iter().any(|l| l.from == i && leads[l.to])
+/// Rows whose switches agreed so far have reached the same nodes.
+#[derive(Default)]
+struct Outcomes {
+    rows: Vec<usize>,
+    known: HashMap<(usize, usize, smallvec::SmallVec<[usize; 1]>), usize>,
+    reached: Vec<Option<Vec<bool>>>,
+}
+impl Outcomes {
+    fn new(len: usize) -> Self {
+        Self {
+            rows: vec![0; len],
+            reached: vec![None],
+            ..Default::default()
         }
-        let ends = leads.iter().any(|&v| v) && leads.iter().any(|&v| !v);
-        let detached = nodes.iter().skip(1).any(|n| n.edges.is_empty());
-        let routed = links.iter().any(|l| l.branch.is_some());
-        let gate = |(node, leads): (&Node, bool)| !leads || matches!(node.op, Op::Output(_));
-        (routed && (ends || detached)).then(|| Self {
-            gated: nodes.iter().zip(leads).map(gate).collect(),
-            links,
-        })
+    }
+    fn reached(&mut self, row: usize, find: impl FnOnce() -> Vec<bool>) -> &[bool] {
+        self.reached[self.rows[row]].get_or_insert_with(find)
+    }
+    fn note(&mut self, row: usize, switch: usize, pick: &matching::Pick) {
+        let next = self.reached.len();
+        let key = (self.rows[row], switch, pick.hits.clone());
+        self.rows[row] = *self.known.entry(key).or_insert(next);
+        if self.rows[row] == next {
+            self.reached.push(None)
+        }
+    }
+}
+impl Walk {
+    /// Which nodes must wait for the walk of a row to reach them: those that
+    /// lead to no output, hang off no input, or can come after an output.
+    pub(in crate::compiled) fn plan(links: Vec<Link>, nodes: &[Node]) -> Option<Self> {
+        if links.iter().all(|l| l.branch.is_none()) {
+            return None;
+        }
+        let output = |i: usize| matches!(nodes[i].op, Op::Output(_));
+        let outputs: Vec<_> = (0..nodes.len()).filter(|&i| output(i)).collect();
+        let into = |i: usize| links.iter().filter(move |l| l.to == i);
+        let mut loose = vec![false; nodes.len()];
+        for i in 1..nodes.len() {
+            loose[i] = into(i).next().is_none() || into(i).any(|l| loose[l.from])
+        }
+        let leads: Vec<_> = (outputs.iter())
+            .map(|&end| {
+                let mut leads = vec![false; nodes.len()];
+                leads[end] = true;
+                for i in (0..end).rev() {
+                    leads[i] = links.iter().any(|l| l.from == i && leads[l.to])
+                }
+                leads
+            })
+            .collect();
+        let arms: Vec<_> = (0..nodes.len())
+            .filter(|&i| matches!(&nodes[i].op, Op::Switch(s) if s.mode == Mode::Route))
+            .map(|switch| Self::arms(switch, &links, nodes.len()))
+            .collect();
+        let apart = |a: usize, b: usize| {
+            arms.iter().any(|arms| match (&arms[a], &arms[b]) {
+                (Some(a), Some(b)) => a.is_disjoint(b),
+                _ => false,
+            })
+        };
+        let mut gated = loose;
+        for i in 0..nodes.len() {
+            let mut ends = outputs.iter().zip(&leads);
+            gated[i] |= into(i).any(|l| gated[l.from])
+                || !leads.is_empty() && !leads.iter().any(|leads| leads[i])
+                || ends.any(|(&end, leads)| !leads[i] && !apart(i, end))
+        }
+        gated.contains(&true).then_some(Self { gated, links })
+    }
+    /// The arms of a first-hit switch behind which each node lies, if it can
+    /// only be reached through that switch.
+    fn arms(switch: usize, links: &[Link], len: usize) -> Vec<Option<BTreeSet<usize>>> {
+        let mut arms: Vec<Option<BTreeSet<usize>>> = vec![None; len];
+        for i in switch + 1..len {
+            let mut into = links.iter().filter(|l| l.to == i).peekable();
+            into.peek()
+                .copied()
+                .inspect(|_| arms[i] = Some(BTreeSet::new()));
+            for link in into {
+                let behind = match link.from == switch {
+                    true => Some(link.branch.into_iter().collect()),
+                    false => arms[link.from].clone(),
+                };
+                arms[i] = arms[i].take().zip(behind).map(|(a, b)| &a | &b)
+            }
+        }
+        arms
     }
     fn select<'w>(
         &'w self,
@@ -92,6 +167,10 @@ impl Walk {
         for link in orphans {
             self.cut(link, live)
         }
+    }
+    fn admits(&self, node: usize, seen: &[bool], ran: impl Fn(usize) -> bool) -> bool {
+        let mut into = self.links.iter().filter(|l| l.to == node);
+        seen[node] && into.all(|l| !seen[l.from] || ran(l.from))
     }
     fn reached(&self, nodes: &[Node], routes: &[Route], row: usize) -> Vec<bool> {
         let mut live = vec![true; self.links.len()];
@@ -186,6 +265,7 @@ impl<'a> Frame<'a> {
             stopped.clear();
             stopped.resize(n, false)
         }
+        let mut outcomes = Outcomes::new(if g.walk.is_some() { n } else { 0 });
         let mut trail = Trail::new(g);
         let all_rows = rows;
         for (visits, rows, serial) in g.span.batches(&g.visits, rows) {
@@ -216,7 +296,11 @@ impl<'a> Frame<'a> {
                                 || node.edges.iter().any(|e| routes[e.from.0].passes(e, r)))
                     }));
                     if let Some(walk) = g.walk.as_ref().filter(|w| w.gated[index]) {
-                        selected.retain(|&r| walk.reached(&g.nodes, &routes, r)[index])
+                        selected.retain(|&r| {
+                            let reached = || walk.reached(&g.nodes, &routes, r);
+                            let seen = outcomes.reached(r, reached);
+                            walk.admits(index, seen, |from| routes[from].active(r))
+                        })
                     }
                     if let Some(join) = node.join.as_ref().filter(|_| !selected.is_empty()) {
                         let whole = !cx.mutable && !serial && all_rows.len() == n;
@@ -326,6 +410,11 @@ impl<'a> Frame<'a> {
                         } else {
                             for &r in live {
                                 previous[r] = std::mem::take(&mut choices[r])
+                            }
+                        }
+                        if g.walk.is_some() && node.routes() {
+                            for &r in live {
+                                outcomes.note(r, index, &routes[index].picks[r])
                             }
                         }
                     }
@@ -597,7 +686,9 @@ impl<'a> Frame<'a> {
                 self.assign(list, rows, site, cx)
             }
             Op::Switch(s) => {
-                return self.select(s, rows, site, cx);
+                let mut picks = vec![];
+                self.select(s, rows, site, &mut picks, cx);
+                return picks;
             }
             Op::Call(Child::Linked(g)) => {
                 for &r in rows.iter().filter(|_| cx.options.trace) {

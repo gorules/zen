@@ -62,6 +62,7 @@ impl Program {
             isolate: linker.isolate,
             merges: linker.merges,
             host,
+            steps,
             links: recorder.links(),
         })
     }
@@ -851,7 +852,11 @@ impl Compiler {
             let (outputs, mut rest): (Vec<_>, Vec<_>) = visits.into_iter().partition(ends);
             let gated = rest.iter().map(|v| v.node).filter(|id| walk.gated[id.0]);
             let gated: Vec<_> = gated.map(|node| Visit { node, after: None }).collect();
-            rest.extend(gated);
+            // Every round reaches at least one more switch of a row.
+            let rounds = gated.iter().filter(|v| nodes[v.node.0].routes()).count() + 1;
+            for _ in 0..rounds {
+                rest.extend(gated.iter().copied())
+            }
             rest.extend(outputs);
             visits = rest
         }

@@ -24,6 +24,7 @@ pub struct Program {
     pub(super) isolate: bool,
     pub(super) merges: bool,
     pub(super) host: Option<Host>,
+    pub(super) steps: bool,
     pub(super) links: cache::Links,
 }
 
@@ -263,6 +264,7 @@ pub(super) enum Publish {
     Wrap(Slot),
     Fields(Vec<Patch>),
 }
+#[derive(Clone, Copy)]
 pub(super) struct Visit {
     pub node: NodeId,
     pub after: Option<NodeId>,

@@ -17,7 +17,6 @@ impl Resolved {
     ) -> Result<Self, String> {
         let host = cx.host.expect("graph extensions");
         let children = cx.children.expect("graph extensions");
-        let steps = cx.code.iter().flatten().any(lane::Program::has_steps);
         let prepare = async {
             cx.observe(|d| d.child_preparations += 1);
             Program::link_graph(
@@ -25,7 +24,7 @@ impl Resolved {
                 host.loader.clone(),
                 host.custom_node.clone(),
                 host.http_handler.clone(),
-                steps,
+                cx.steps,
                 Some(key.clone()),
             )
             .await
@@ -222,6 +221,7 @@ impl Frame<'_> {
             history: parent.as_ref().map(|h| h as &dyn history::History),
             code: &plan.code,
             mutable: plan.isolate,
+            steps: cx.steps,
             host: plan.host.as_ref(),
             children: cx.children,
             request: &mut cx.request.as_ref().map(|req| {

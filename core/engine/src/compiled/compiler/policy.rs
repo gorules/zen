@@ -319,6 +319,7 @@ impl Program {
             isolate: false,
             merges: false,
             host: None,
+            steps: false,
             links: Default::default(),
         })
     }

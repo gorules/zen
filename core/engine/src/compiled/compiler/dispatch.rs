@@ -55,10 +55,23 @@ impl Dispatch {
     fn combine(&self, found: &[Vec<usize>]) -> Verdicts {
         let width = self.residual.len();
         let mut words = vec![(!0, 0); found[0].len() * width];
+        // A test that may fail holds back the rest of its own cell. Another
+        // cell can still rule the case out.
+        let mut held = vec![0; words.len()];
+        let mut column = 0;
         for (address, classes) in self.addresses.iter().zip(found) {
-            for (words, &class) in words.chunks_exact_mut(width).zip(classes) {
-                for ((live, open), (pass, unknown)) in words.iter_mut().zip(address.sets(class)) {
-                    *live &= pass | unknown | *open;
+            if std::mem::replace(&mut column, address.column) != address.column {
+                held.fill(0)
+            }
+            let rows = words
+                .chunks_exact_mut(width)
+                .zip(held.chunks_exact_mut(width));
+            for ((words, held), &class) in rows.zip(classes) {
+                let sets = address.sets(class);
+                for (((live, open), held), (pass, unknown)) in words.iter_mut().zip(held).zip(sets)
+                {
+                    *live &= pass | unknown | *held;
+                    *held |= unknown;
                     *open |= unknown;
                 }
             }
@@ -284,13 +297,14 @@ impl Compiler {
         let mut addresses: Vec<(Source, usize, Vec<Rule>)> = vec![];
         let mut residual = vec![0; s.cases.len().div_ceil(64)];
         for (case, c) in s.cases.iter().enumerate() {
-            let (mut last, mut open) = (0, false);
+            let mut open = false;
             for (column, test) in c.tests.iter().enumerate() {
                 let Some(test) = test else { continue };
                 let Some(tests) = self.addressed(s.inputs.get(column), column, test) else {
                     open = true;
                     continue;
                 };
+                let (mut last, mut guarded) = (0, false);
                 for (source, test) in tests {
                     let same = |a: &(Source, usize, _)| a.0 == source && (!strict || a.1 == column);
                     let found = addresses.iter().position(same);
@@ -299,14 +313,14 @@ impl Compiler {
                         addresses.push((source, column, vec![]))
                     }
                     if strict && index < last {
-                        open = true;
+                        (open, guarded) = (true, true);
                         continue;
                     }
                     last = index;
                     addresses[index].2.push(Rule {
                         case,
                         test,
-                        guarded: strict && open,
+                        guarded,
                     })
                 }
             }
@@ -315,6 +329,7 @@ impl Compiler {
         if addresses.is_empty() {
             return;
         }
+        addresses.sort_by_key(|(_, column, _)| *column);
         let constant = |e: &Expr| e.literal(&self.code).is_some();
         let gathers = s.mode == Mode::Collect || s.outputs.iter().any(|f| f.collect);
         let settled = |c: &Case| {

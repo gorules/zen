@@ -1,6 +1,6 @@
 //! A borrowed view of the outputs published before a graph visit. A linked
 //! child shares storage. A new row domain changes only the row mapping.
-use super::scheduler::Route;
+use super::scheduler::{Outcomes, Route};
 use super::*;
 use lane::Projection;
 use std::cell::{Cell as Counter, RefCell};
@@ -48,6 +48,7 @@ impl History for Rows<'_, '_> {
 pub(super) struct Published<'s> {
     pub graph: &'s Graph,
     pub routes: &'s [Route],
+    pub outcomes: &'s Outcomes,
     pub current: usize,
     pub parent: Option<&'s dyn History>,
 }
@@ -61,7 +62,9 @@ impl Published<'_> {
                 if self.graph.straight {
                     *i < self.current
                 } else {
-                    *i != self.current && self.routes[*i].published(n, row)
+                    *i != self.current
+                        && self.routes[*i].published(n, row)
+                        && self.outcomes.before(row, *i, self.current)
                 }
             })
             .map(|(_, n)| n)

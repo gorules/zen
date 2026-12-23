@@ -96,8 +96,9 @@ impl Frame<'_> {
             if r < skip {
                 continue;
             }
+            let begins = offsets.is_none() || r >= end;
             if let Some(o) = offsets {
-                if r >= end {
+                if begins {
                     cx.leave(opened);
                     opened = false;
                     end = o[o.partition_point(|&i| i <= r)]
@@ -111,35 +112,39 @@ impl Frame<'_> {
                 skip = end;
                 continue;
             }
-            let result = loader
-                .load(key)
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|m| {
-                    m.into_graph_arc()
-                        .ok_or_else(|| format!("sub-decision '{key}' is a policy, expected graph"))
-                });
-            let same = match (&current, &result) {
-                (Some(child), Ok(source)) if Arc::ptr_eq(&child.source, source) => {
-                    child.pure || child.plan.links.current(loader).await
-                }
-                _ => false,
-            };
-            if !same {
-                if let Some(child) = &current {
-                    self.invoke(node, child, &pending, depth, cx).await;
-                    pending.clear();
-                }
-                let prepared = match result {
-                    Ok(source) => Resolved::prepare(source, key, cx).await,
-                    Err(err) => Err(err),
+            // One request sees one version of the child.
+            if begins {
+                let result = loader
+                    .load(key)
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|m| {
+                        m.into_graph_arc().ok_or_else(|| {
+                            format!("sub-decision '{key}' is a policy, expected graph")
+                        })
+                    });
+                let same = match (&current, &result) {
+                    (Some(child), Ok(source)) if Arc::ptr_eq(&child.source, source) => {
+                        child.pure || child.plan.links.current(loader).await
+                    }
+                    _ => false,
                 };
-                match prepared {
-                    Ok(child) => current = Some(child),
-                    Err(err) => {
-                        self.fail(r, node.error(err));
-                        skip = end;
-                        continue;
+                if !same {
+                    if let Some(child) = &current {
+                        self.invoke(node, child, &pending, depth, cx).await;
+                        pending.clear();
+                    }
+                    let prepared = match result {
+                        Ok(source) => Resolved::prepare(source, key, cx).await,
+                        Err(err) => Err(err),
+                    };
+                    match prepared {
+                        Ok(child) => current = Some(child),
+                        Err(err) => {
+                            self.fail(r, node.error(err));
+                            skip = end;
+                            continue;
+                        }
                     }
                 }
             }

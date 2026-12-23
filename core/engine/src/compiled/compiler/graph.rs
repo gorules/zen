@@ -2,7 +2,7 @@ use super::*;
 use crate::nodes::{
     custom::DynamicCustomNode, function::v2::shared::Sharing, http_handler::DynamicHttpHandler,
 };
-use crate::Decision;
+use crate::{decision_graph::schema_dict, Decision};
 
 impl Program {
     pub(crate) async fn graph(
@@ -75,8 +75,7 @@ impl Compiler {
 
     // Resolve ties in edge insertion order, visiting unresolved predecessors
     // before the node that needs them. The route bitmap is per invocation.
-    fn topology(model: &GraphContent) -> (Vec<usize>, Vec<(usize, usize)>) {
-        let mut joins = Vec::new();
+    fn topology(model: &GraphContent) -> Vec<usize> {
         use DecisionNodeKind::InputNode;
         let ids: HashMap<_, _> = model
             .nodes
@@ -98,35 +97,9 @@ impl Compiler {
             .into_iter()
             .collect();
         let mut seen = vec![false; model.nodes.len()];
-        let mut deferred = seen.clone();
         let mut order = Vec::new();
         while let Some(i) = stack.pop() {
             if seen[i] {
-                continue;
-            }
-            // Reconverging switch arms may still be in the work list. Let
-            // the last arm reach its join instead of pulling an inactive
-            // sibling ahead of the other successors of the switch.
-            if !deferred[i]
-                && inbound[i].len() > 1
-                && !matches!(model.nodes[i].kind, DecisionNodeKind::OutputNode { .. })
-                && inbound[i].iter().any(|&p| {
-                    !seen[p]
-                        && stack.contains(&p)
-                        && inbound[p].iter().any(|&s| {
-                            matches!(model.nodes[s].kind, DecisionNodeKind::SwitchNode { .. })
-                                && inbound[i]
-                                    .iter()
-                                    .any(|&q| seen[q] && inbound[q].contains(&s))
-                        })
-                })
-            {
-                // A later dependency demand must make progress even if the
-                // originally queued sibling sits below the blocked join.
-                if let Some(&prior) = order.last() {
-                    joins.push((prior, i))
-                }
-                deferred[i] = true;
                 continue;
             }
             if inbound[i].iter().any(|&j| !seen[j]) {
@@ -138,7 +111,7 @@ impl Compiler {
             order.push(i);
             stack.extend(outbound[i].iter().rev());
         }
-        (order, joins)
+        order
     }
 
     fn overlapping(content: &ExpressionNodeContent) -> bool {
@@ -364,7 +337,7 @@ impl Compiler {
     }
     async fn graph(
         &mut self,
-        mut model: Arc<GraphContent>,
+        model: Arc<GraphContent>,
         loader: &DynamicLoader,
         root: Slot,
         stack: &mut Vec<Name>,
@@ -372,17 +345,7 @@ impl Compiler {
         use DecisionNodeKind::*;
         self.nodes += model.nodes.len();
         Decision::from(model.clone()).validate()?;
-        let schema_error = if model.nodes.iter().any(|n| {
-            matches!(&n.kind,InputNode{content} if content.schema.is_some())
-                || matches!(&n.kind,OutputNode{content} if content.schema.is_some())
-        }) {
-            Arc::make_mut(&mut model)
-                .resolve_schemas(loader)
-                .await
-                .err()
-        } else {
-            None
-        };
+        let mut dictionaries = None;
         let history = self.slots.scope();
         let mut names = HashMap::default();
         let enabled = cache::Links::history_enabled();
@@ -395,7 +358,7 @@ impl Compiler {
         let mut straight = true;
         let shared_input = self.aliased;
         let mut aliased: Vec<bool> = Vec::new();
-        let (order, joins) = Self::topology(&model);
+        let order = Self::topology(&model);
         // In a split graph a name can be linked only when its definition
         // is unambiguous and runs on every path to the consumer.
         let mut occurrences = HashMap::default();
@@ -407,15 +370,36 @@ impl Compiler {
             let prior_local = self.local_effects;
             let mut node = model.nodes[i].clone();
             let mut salt = 0;
-            if let Some((schema, s)) = model
-                .resolved_schemas
-                .as_ref()
-                .and_then(|m| m.get(&node.id))
-            {
-                salt = *s;
+            let mut error = None;
+            let schema = match &node.kind {
+                InputNode { content } => content.schema.as_deref(),
+                OutputNode { content } => content.schema.as_deref(),
+                _ => None,
+            };
+            let resolved = match (&model.resolved_schemas, schema) {
+                (Some(known), _) => known.get(&node.id).cloned(),
+                (_, Some(schema)) if schema_dict::schema_references_dictionary(schema) => {
+                    if dictionaries.is_none() {
+                        let load = schema_dict::load_import_dictionaries(loader, &model.imports);
+                        dictionaries = Some(load.await)
+                    }
+                    let known = dictionaries.as_ref().expect("dictionaries");
+                    let known = known.as_ref().map_err(Clone::clone);
+                    match known.and_then(|known| schema_dict::resolve_schema(schema, known)) {
+                        Ok((schema, salt)) => Some((Arc::new(schema), salt)),
+                        Err(message) => {
+                            error = Some(message);
+                            None
+                        }
+                    }
+                }
+                _ => None,
+            };
+            if let Some((schema, s)) = resolved {
+                salt = s;
                 match &mut Arc::make_mut(&mut node).kind {
-                    InputNode { content } => content.schema = Some(schema.clone()),
-                    OutputNode { content } => content.schema = Some(schema.clone()),
+                    InputNode { content } => content.schema = Some(schema),
+                    OutputNode { content } => content.schema = Some(schema),
                     _ => {}
                 }
             }
@@ -545,7 +529,6 @@ impl Compiler {
             let salt = salt ^ (history.index() as u64).rotate_left(32);
             let mut op = match &node.kind {
                 InputNode { content } => {
-                    let error = schema_error.clone();
                     let schema = self.schema(&node, content.schema.as_deref(), salt, error, input);
                     if schema.is_none() {
                         value = input
@@ -553,7 +536,6 @@ impl Compiler {
                     Op::Input(schema)
                 }
                 OutputNode { content } => {
-                    let error = schema_error.clone();
                     let schema = self.schema(&node, content.schema.as_deref(), salt, error, input);
                     if schema.as_ref().is_none_or(|s| s.validation.is_some()) {
                         value = input
@@ -812,58 +794,13 @@ impl Compiler {
                 value: self.slots.field(result, key),
             })
             .collect();
-        let mut visits = Vec::new();
-        // With two live arms the first one demands the second before
-        // continuing. With only the second live, its intervening siblings
-        // run first. Keep the two selections disjoint at execution.
-        for (index, &source) in order.iter().enumerate() {
-            let node = NodeId(index);
-            visits.push(Visit { node, after: None });
-            for &(_, join) in joins.iter().filter(|(prior, _)| *prior == source) {
-                let target = ids[&model.nodes[join].id];
-                let inbound = &nodes[target.0].edges;
-                if inbound.len() != 2 || !inbound.iter().any(|e| e.from == node) {
-                    continue;
-                }
-                let Some(other) = inbound.iter().map(|e| e.from).find(|id| id.0 > index + 1) else {
-                    continue;
-                };
-                if nodes[other.0].edges.iter().any(|e| e.from.0 > index)
-                    || [other, target].iter().any(|id| {
-                        matches!(
-                            nodes[id.0].model.kind,
-                            SwitchNode { .. } | OutputNode { .. }
-                        )
-                    })
-                {
-                    continue;
-                }
-                visits.extend([other, target].map(|id| Visit {
-                    node: id,
-                    after: Some(node),
-                }))
-            }
-        }
         links.sort_by_key(|(i, _)| *i);
         let links = links.into_iter().map(|(_, link)| link).collect();
-        let walk = Walk::plan(links, &nodes);
-        if let Some(walk) = &walk {
-            let ends = |v: &Visit| matches!(nodes[v.node.0].op, Op::Output(_));
-            let (outputs, mut rest): (Vec<_>, Vec<_>) = visits.into_iter().partition(ends);
-            let gated = rest.iter().map(|v| v.node).filter(|id| walk.gated[id.0]);
-            let gated: Vec<_> = gated.map(|node| Visit { node, after: None }).collect();
-            // Every round reaches at least one more switch of a row.
-            let rounds = gated.iter().filter(|v| nodes[v.node.0].routes()).count() + 1;
-            for _ in 0..rounds {
-                rest.extend(gated.iter().copied())
-            }
-            rest.extend(outputs);
-            visits = rest
-        }
         Ok(Graph {
             span: Span::default(),
-            visits,
-            walk,
+            visits: (0..nodes.len()).map(NodeId).collect(),
+            links,
+            walk: None,
             nodes,
             merged,
             terminals,
@@ -916,8 +853,24 @@ impl Compiler {
             removed += effects - n.effects;
         }
         g.history = g.nodes.iter().any(|n| n.needs_history);
-        g.span = Span::plan(g.visits.iter().map(|v| {
-            let node = &g.nodes[v.node.0];
+        g.walk = Walk::plan(std::mem::take(&mut g.links), &g.nodes);
+        if let Some(walk) = &g.walk {
+            let ends = |id: &NodeId| matches!(g.nodes[id.0].op, Op::Output(_));
+            let visits = std::mem::take(&mut g.visits).into_iter();
+            let (outputs, mut visits): (Vec<_>, Vec<_>) = visits.partition(ends);
+            let gated: Vec<_> = (visits.iter().copied())
+                .filter(|id| walk.gated[id.0])
+                .collect();
+            // Every round reaches at least one more switch of a row.
+            let routed = |id: &&NodeId| g.nodes[id.0].routes() || g.nodes[id.0].needs_history;
+            for _ in 0..=gated.iter().filter(routed).count() {
+                visits.extend(&gated)
+            }
+            visits.extend(outputs);
+            g.visits = visits
+        }
+        g.span = Span::plan(g.visits.iter().map(|id| {
+            let node = &g.nodes[id.0];
             // A selector and a body are separate observable sites. Child
             // graphs and assignments otherwise delimit their own intervals.
             let atomic = matches!(node.op, Op::Switch(_))

@@ -264,11 +264,6 @@ pub(super) enum Publish {
     Wrap(Slot),
     Fields(Vec<Patch>),
 }
-#[derive(Clone, Copy)]
-pub(super) struct Visit {
-    pub node: NodeId,
-    pub after: Option<NodeId>,
-}
 pub(super) struct Link {
     pub from: usize,
     pub to: usize,
@@ -280,7 +275,8 @@ pub(super) struct Walk {
 }
 pub(super) struct Graph {
     pub span: Span,
-    pub visits: Vec<Visit>,
+    pub visits: Vec<NodeId>,
+    pub links: Vec<Link>,
     pub walk: Option<Walk>,
     pub nodes: Vec<Node>,
     pub terminals: Vec<NodeId>,

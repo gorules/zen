@@ -56,12 +56,19 @@ impl Route {
             }
     }
 }
+/// The order in which V1 runs the nodes of a row. Dropping a branch starts
+/// its walk again, and only nodes seen by the last one count as results.
+#[derive(Clone)]
+struct Reached {
+    places: Vec<Option<usize>>,
+    seen: Vec<bool>,
+}
 /// Rows whose switches agreed so far have reached the same nodes.
 #[derive(Default)]
-struct Outcomes {
+pub(super) struct Outcomes {
     rows: Vec<usize>,
     known: HashMap<(usize, usize, smallvec::SmallVec<[usize; 1]>), usize>,
-    reached: Vec<Option<Vec<bool>>>,
+    reached: Vec<Option<Reached>>,
 }
 impl Outcomes {
     fn new(len: usize) -> Self {
@@ -71,8 +78,15 @@ impl Outcomes {
             ..Default::default()
         }
     }
-    fn reached(&mut self, row: usize, find: impl FnOnce() -> Vec<bool>) -> &[bool] {
+    fn reached(&mut self, row: usize, find: impl FnOnce() -> Reached) -> &Reached {
         self.reached[self.rows[row]].get_or_insert_with(find)
+    }
+    pub(super) fn before(&self, row: usize, node: usize, current: usize) -> bool {
+        let order = self.rows.get(row).and_then(|&i| self.reached[i].as_ref());
+        order.is_none_or(|order| match (order.places[node], order.places[current]) {
+            (place, Some(current)) => place.is_some_and(|place| place < current),
+            _ => true,
+        })
     }
     fn note(&mut self, row: usize, switch: usize, pick: &matching::Pick) {
         let next = self.reached.len();
@@ -85,63 +99,82 @@ impl Outcomes {
 }
 impl Walk {
     /// Which nodes must wait for the walk of a row to reach them: those that
-    /// lead to no output, hang off no input, or can come after an output.
+    /// lead to no output, hang off no input, or can come after an output,
+    /// or read what others published before them.
     pub(in crate::compiled) fn plan(links: Vec<Link>, nodes: &[Node]) -> Option<Self> {
         if links.iter().all(|l| l.branch.is_none()) {
             return None;
         }
         let output = |i: usize| matches!(nodes[i].op, Op::Output(_));
-        let outputs: Vec<_> = (0..nodes.len()).filter(|&i| output(i)).collect();
         let into = |i: usize| links.iter().filter(move |l| l.to == i);
         let mut loose = vec![false; nodes.len()];
         for i in 1..nodes.len() {
             loose[i] = into(i).next().is_none() || into(i).any(|l| loose[l.from])
         }
-        let leads: Vec<_> = (outputs.iter())
-            .map(|&end| {
-                let mut leads = vec![false; nodes.len()];
-                leads[end] = true;
-                for i in (0..end).rev() {
-                    leads[i] = links.iter().any(|l| l.from == i && leads[l.to])
-                }
-                leads
+        let mut upward: Vec<_> = links.iter().map(|l| (l.from, l.to)).collect();
+        upward.sort_unstable();
+        let leads = |end: usize| {
+            let mut leads = vec![false; nodes.len()];
+            leads[end] = true;
+            for &(from, to) in upward.iter().rev() {
+                leads[from] |= leads[to]
+            }
+            (end, leads)
+        };
+        let ends = |i: &usize| output(*i);
+        let outputs: Vec<_> = (0..nodes.len()).filter(ends).map(leads).collect();
+        let mut inward: Vec<_> = links.iter().collect();
+        inward.sort_unstable_by_key(|l| l.to);
+        let arms: Vec<_> = (0..nodes.len())
+            .map(|i| {
+                nodes[i]
+                    .routes()
+                    .then(|| Self::arms(i, &inward, nodes.len()))
             })
             .collect();
-        let arms: Vec<_> = (0..nodes.len())
-            .filter(|&i| matches!(&nodes[i].op, Op::Switch(s) if s.mode == Mode::Route))
-            .map(|switch| Self::arms(switch, &links, nodes.len()))
-            .collect();
+        let first = |i: usize| matches!(&nodes[i].op, Op::Switch(s) if s.mode == Mode::Route);
         let apart = |a: usize, b: usize| {
-            arms.iter().any(|arms| match (&arms[a], &arms[b]) {
-                (Some(a), Some(b)) => a.is_disjoint(b),
+            let mut arms = arms.iter().enumerate();
+            arms.any(|(i, arms)| match arms.as_ref().map(|v| (&v[a], &v[b])) {
+                Some((Some(a), Some(b))) => first(i) && a.is_disjoint(b),
                 _ => false,
             })
         };
         let mut gated = loose;
         for i in 0..nodes.len() {
-            let mut ends = outputs.iter().zip(&leads);
+            let races = |(end, leads): &(usize, Vec<bool>)| !leads[i] && !apart(i, *end);
             gated[i] |= into(i).any(|l| gated[l.from])
-                || !leads.is_empty() && !leads.iter().any(|leads| leads[i])
-                || ends.any(|(&end, leads)| !leads[i] && !apart(i, end))
+                || !outputs.is_empty() && !outputs.iter().any(|(_, leads)| leads[i])
+                || outputs.iter().any(races)
+                || nodes[i].needs_history && {
+                    let (_, leads) = leads(i);
+                    let mut follows = vec![false; nodes.len()];
+                    follows[i] = true;
+                    for &(from, to) in &upward {
+                        follows[to] |= follows[from]
+                    }
+                    // Past a dropped branch the switch itself comes later.
+                    let sure =
+                        |j: usize| leads[j] && arms[j].as_ref().is_none_or(|v| v[i].is_some());
+                    (0..nodes.len()).any(|j| j != i && !sure(j) && !follows[j] && !apart(i, j))
+                }
         }
         gated.contains(&true).then_some(Self { gated, links })
     }
-    /// The arms of a first-hit switch behind which each node lies, if it can
+    /// The arms of a switch behind which each node lies, if it can
     /// only be reached through that switch.
-    fn arms(switch: usize, links: &[Link], len: usize) -> Vec<Option<BTreeSet<usize>>> {
+    fn arms(switch: usize, inward: &[&Link], len: usize) -> Vec<Option<BTreeSet<usize>>> {
         let mut arms: Vec<Option<BTreeSet<usize>>> = vec![None; len];
-        for i in switch + 1..len {
-            let mut into = links.iter().filter(|l| l.to == i).peekable();
-            into.peek()
-                .copied()
-                .inspect(|_| arms[i] = Some(BTreeSet::new()));
+        for into in inward.chunk_by(|a, b| a.to == b.to) {
+            let mut all = Some(BTreeSet::new());
             for link in into {
                 let behind = match link.from == switch {
                     true => Some(link.branch.into_iter().collect()),
                     false => arms[link.from].clone(),
                 };
-                arms[i] = arms[i].take().zip(behind).map(|(a, b)| &a | &b)
+                all = all.zip(behind).map(|(a, b)| &a | &b)
             }
+            arms[into[0].to] = all
         }
         arms
     }
@@ -168,13 +201,20 @@ impl Walk {
             self.cut(link, live)
         }
     }
-    fn admits(&self, node: usize, seen: &[bool], ran: impl Fn(usize) -> bool) -> bool {
-        let mut into = self.links.iter().filter(|l| l.to == node);
-        seen[node] && into.all(|l| !seen[l.from] || ran(l.from))
+    fn admits(&self, id: usize, node: &Node, order: &Reached, ran: impl Fn(usize) -> bool) -> bool {
+        let places = &order.places;
+        let done = |i: usize| places[i].is_none() || ran(i);
+        let mut into = self.links.iter().filter(|l| l.to == id);
+        places[id].is_some()
+            && into.all(|l| done(l.from))
+            && (!node.needs_history
+                || (0..places.len()).all(|i| places[i] >= places[id] || done(i)))
     }
-    fn reached(&self, nodes: &[Node], routes: &[Route], row: usize) -> Vec<bool> {
+    fn reached(&self, nodes: &[Node], routes: &[Route], row: usize) -> Reached {
         let mut live = vec![true; self.links.len()];
-        'walk: loop {
+        let mut places = vec![None; nodes.len()];
+        let mut next = 0..;
+        let seen = 'walk: loop {
             let mut seen = vec![false; nodes.len()];
             let mut stack = vec![];
             if self.select(&live, |l| l.from == 0).next().is_some() {
@@ -193,13 +233,7 @@ impl Walk {
                 }
                 stack.pop();
                 seen[i] = true;
-                if matches!(nodes[i].op, Op::Output(_)) {
-                    return seen;
-                }
-                if nodes[i].routes() {
-                    if !routes[i].active(row) {
-                        return seen;
-                    }
+                if nodes[i].routes() && routes[i].active(row) {
                     let hits = &routes[i].picks[row].hits;
                     let missed = |&l: &usize| {
                         let branch = self.links[l].branch;
@@ -212,11 +246,17 @@ impl Walk {
                         continue 'walk;
                     }
                 }
+                places[i] = places[i].or_else(|| next.next());
+                let waiting = nodes[i].routes() && !routes[i].active(row);
+                if waiting || matches!(nodes[i].op, Op::Output(_)) {
+                    break 'walk seen;
+                }
                 let next = self.select(&live, |l| l.from == i);
                 stack.extend(next.rev().map(|l| self.links[l].to))
             }
-            return seen;
-        }
+            break seen;
+        };
+        Reached { places, seen }
     }
 }
 impl<'a> Frame<'a> {
@@ -274,8 +314,8 @@ impl<'a> Frame<'a> {
             if g.straight && self.failed > 0 {
                 straight.to_mut().retain(|&r| self.live(r))
             }
-            for visit in visits {
-                let index = visit.node.0;
+            for id in visits {
+                let index = id.0;
                 let node = &g.nodes[index];
                 let live = if g.straight {
                     straight.as_ref()
@@ -290,7 +330,6 @@ impl<'a> Frame<'a> {
                     selected.extend(candidates.iter().copied().filter(|&r| {
                         !stopped[r]
                             && !routes[index].active(r)
-                            && visit.after.is_none_or(|id| routes[id.0].active(r))
                             && self.live(r)
                             && (node.edges.is_empty()
                                 || node.edges.iter().any(|e| routes[e.from.0].passes(e, r)))
@@ -298,8 +337,8 @@ impl<'a> Frame<'a> {
                     if let Some(walk) = g.walk.as_ref().filter(|w| w.gated[index]) {
                         selected.retain(|&r| {
                             let reached = || walk.reached(&g.nodes, &routes, r);
-                            let seen = outcomes.reached(r, reached);
-                            walk.admits(index, seen, |from| routes[from].active(r))
+                            let order = outcomes.reached(r, reached);
+                            walk.admits(index, node, order, |i| routes[i].active(r))
                         })
                     }
                     if let Some(join) = node.join.as_ref().filter(|_| !selected.is_empty()) {
@@ -322,6 +361,7 @@ impl<'a> Frame<'a> {
                     let view = history::Published {
                         graph: g,
                         routes: &routes,
+                        outcomes: &outcomes,
                         current: index,
                         parent: cx.history,
                     };
@@ -428,7 +468,7 @@ impl<'a> Frame<'a> {
             cx.leave(opened);
         }
         if !g.straight {
-            self.finish(g, rows, &routes);
+            self.finish(g, rows, &routes, &mut outcomes);
             self.routing.push(Routing {
                 routes,
                 stopped,
@@ -583,7 +623,7 @@ impl<'a> Frame<'a> {
             self.data.recycle(out)
         }
     }
-    fn finish(&mut self, g: &Graph, rows: &[usize], routes: &[Route]) {
+    fn finish(&mut self, g: &Graph, rows: &[usize], routes: &[Route], outcomes: &mut Outcomes) {
         if g.terminals.len() == 1 && g.nodes[g.terminals[0].0].output == g.result {
             let missing: Vec<_> = rows
                 .iter()
@@ -601,9 +641,13 @@ impl<'a> Frame<'a> {
         {
             self.write(g.result, rows, |data, r| {
                 let mut result = Variable::empty_object();
-                let reached = g.walk.as_ref().map(|w| w.reached(&g.nodes, routes, r));
+                let walk = g.walk.as_ref();
+                let find = |w: &Walk| w.reached(&g.nodes, routes, r);
+                let reached = walk.map(|w| outcomes.reached(r, || find(w)));
                 for id in &g.terminals {
-                    if routes[id.0].active(r) && reached.as_ref().is_none_or(|seen| seen[id.0]) {
+                    if routes[id.0].active(r)
+                        && reached.as_ref().is_none_or(|order| order.seen[id.0])
+                    {
                         result = result.merge_clone(&data.at(g.nodes[id.0].output, r).materialize())
                     }
                 }

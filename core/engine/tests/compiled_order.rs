@@ -1,7 +1,10 @@
 use serde_json::{json, Value};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
+use std::{
+    collections::BTreeSet,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    },
 };
 use zen_engine::{
     compiled::{Program, Version},
@@ -36,6 +39,13 @@ impl Case {
         let arm = arm.map(|i| format!("h{i}"));
         json!({"id": format!("{from}-{to}"), "sourceId": from, "targetId": to, "sourceHandle": arm})
     }
+    fn order(kind: &str, content: Value) -> Value {
+        json!({"blocks": [
+            {"id": "m", "type": "dataModel", "props": {"data": {"name": "order", "scope": "entity", "properties": [
+                {"id": "s", "name": "s", "type": "string"}, {"id": "k", "name": "k", "type": "string"}]}}},
+            {"id": "b", "type": kind, "props": {"data": content}},
+        ]})
+    }
     fn loader(document: Value) -> Arc<MemoryLoader> {
         let loader = MemoryLoader::default();
         let document: DecisionContent = serde_json::from_value(document).unwrap();
@@ -46,18 +56,33 @@ impl Case {
         let engine = DecisionEngine::default().with_loader(Self::loader(document));
         engine.prepare("main", &[]).await.unwrap()
     }
-    /// Whatever V1 answers, a batch answers too.
+    /// Whatever V1 answers, a batch answers too, after running the same nodes.
     async fn agrees(document: Value, rows: &[Value]) {
         let v1 = DecisionEngine::default().with_loader(Self::loader(document.clone()));
         let program = Self::prepare(document.clone()).await;
-        let mut session = program.session();
-        session.run(rows, Default::default()).await;
+        let (mut plain, mut traced) = (program.session(), program.session());
+        let options = || EvaluationOptions {
+            trace: true,
+            ..Default::default()
+        };
+        plain.run(rows, Default::default()).await;
+        traced.run(rows, options()).await;
         for (i, row) in rows.iter().enumerate() {
-            if let Ok(expected) = v1.evaluate("main", row.into()).await {
+            let Ok(expected) = v1.evaluate_with_opts("main", row.into(), options()).await else {
+                continue;
+            };
+            for session in [&plain, &traced] {
                 let result = session.result(i).map(|v| json!(v));
                 let result = result.map_err(|e| e.to_string());
                 assert_eq!(result, Ok(json!(expected.result)), "{row} {document}");
             }
+            let trace = traced.trace(i).unwrap().document(true);
+            let nodes = trace["nodes"].as_array().unwrap().iter();
+            let ran: BTreeSet<_> = nodes.map(|n| n["id"].as_str().unwrap()).collect();
+            let expected = json!(expected.trace);
+            let nodes = expected.as_object().unwrap().keys();
+            let expected: BTreeSet<_> = nodes.map(String::as_str).collect();
+            assert_eq!(ran, expected, "{row} {document}");
         }
     }
 }
@@ -85,6 +110,11 @@ impl Random {
                 }
                 3..=5 => Case::node(&id(i), "outputNode", json!({})),
                 6 => Case::expression(&id(i), "flag + 1"),
+                7 => Case::expression(&id(i), "len(keys($nodes))"),
+                8 => {
+                    let other = self.below(size);
+                    Case::expression(&id(i), &format!("$nodes.n{other}.a ?? 0"))
+                }
                 _ => Case::expression(&id(i), "a + 1"),
             };
             nodes.push(node);
@@ -92,7 +122,7 @@ impl Random {
                 .filter(|&j| nodes[j]["type"] != "outputNode")
                 .collect();
             let mut from = vec![];
-            for _ in 0..[0, 1, 1, 1, 1, 1, 2, 2][self.below(8)] {
+            for _ in 0..[0, 1, 1, 1, 1, 2, 2, 3][self.below(8)] {
                 from.push(open[self.below(open.len())])
             }
             from.sort_unstable();
@@ -139,7 +169,7 @@ async fn nothing_runs_after_the_output_that_ends_a_row() {
 async fn random_graphs_end_where_v1_ends() {
     let rows = [(1, json!(false)), (2, json!(1)), (2, json!(false))]
         .map(|(a, b)| json!({"a": a, "flag": b}));
-    for seed in 1..3000u64 {
+    for seed in 1..4000u64 {
         let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         Case::agrees(random.graph(), &rows).await
     }
@@ -303,4 +333,118 @@ async fn a_new_loader_failure_replaces_the_old_one() {
     assert!(error().await.to_string().contains("NotFound"));
     offline.store(true, Ordering::Relaxed);
     assert!(error().await.to_string().contains("offline"));
+}
+
+#[tokio::test]
+async fn a_missing_dictionary_fails_only_the_nodes_that_use_it() {
+    let missing = json!({"type": "object", "properties": {"c": {"$dictionary": "missing"}}});
+    let plain = json!({"type": "object", "properties": {"a": {"type": "number"}}});
+    let schema = |schema: Value| json!({"schema": schema.to_string()});
+    let graph = json!({
+        "nodes": [
+            Case::node("i", "inputNode", schema(plain)),
+            Case::switch("s", "first", &["a > 0", ""]),
+            Case::node("x", "outputNode", json!({})),
+            Case::node("y", "outputNode", schema(missing)),
+        ],
+        "edges": [Case::edge("i", "s", None), Case::edge("s", "x", Some(0)), Case::edge("s", "y", Some(1))]});
+    let rows = [json!({"a": 1}), json!({"a": 0})];
+    Case::agrees(graph.clone(), &rows).await;
+    let program = Case::prepare(graph).await;
+    let mut session = program.session();
+    session.run(&rows[..], Default::default()).await;
+    let error = session.result(1).unwrap_err().to_string();
+    assert!(error.contains("unknown dictionary 'missing'"), "{error}");
+}
+
+#[tokio::test]
+async fn a_failing_cell_yields_to_one_that_rules_the_case_out() {
+    let rule = |i: usize| json!({"_id": format!("r{i}"), "s": "number($) > 5", "k": format!("'k{i}'"), "v": i.to_string()});
+    for (size, guard) in [(9, false), (9, true), (2, false), (2, true)] {
+        let mut rules: Vec<_> = (0..size).map(rule).collect();
+        if guard {
+            rules[0]["k"] = json!("contains($, 'zz')")
+        }
+        rules.push(json!({"_id": "last", "s": "", "k": "'q'", "v": "77"}));
+        let table = Case::order(
+            "decisionTable",
+            json!({
+                "hitPolicy": "first",
+                "inputs": [{"id": "s", "field": "order.s"}, {"id": "k", "field": "order.k"}],
+                "outputs": [{"id": "v", "field": "order.v"}],
+                "rules": rules,
+            }),
+        );
+        let program = Case::prepare(table).await;
+        let rows = ["q", "k1", "none"].map(|k| json!({"order": {"s": "-", "k": k}}));
+        for trace in [false, true] {
+            let options = EvaluationOptions {
+                trace,
+                ..Default::default()
+            };
+            let mut session = program.session();
+            session.run(&rows[..], options).await;
+            assert_eq!(json!(session.result(0).unwrap())["order"]["v"], 77);
+            let error = session.result(1).unwrap_err().to_string();
+            assert!(error.contains("number($) > 5"), "{error}");
+            assert_eq!(json!(session.result(2).unwrap())["order"]["v"], Value::Null);
+        }
+    }
+}
+
+#[tokio::test]
+async fn conditions_not_drawn_are_not_reported_as_met() {
+    let arm = |test: &str| json!({"id": test, "condition": test, "value": "1"});
+    let arms = [arm("order.s == 'x'"), arm("rand(100) < 0"), arm("")];
+    let policy = Case::order("match", json!({"key": "order.v", "arms": arms}));
+    let program = Case::prepare(policy).await;
+    let rows = [json!({"order": {"s": "x"}})];
+    let mut session = program.session();
+    let options = EvaluationOptions {
+        trace: true,
+        ..Default::default()
+    };
+    session.run(&rows[..], options).await;
+    let trace = session.trace(0).unwrap().document(false);
+    assert_eq!(trace["executions"][0]["arms"], json!([true, false, true]));
+}
+
+#[tokio::test]
+async fn one_request_sees_one_version_of_a_late_child() {
+    let input = Case::node("i", "inputNode", json!({}));
+    let version = Arc::new(AtomicUsize::new(0));
+    let next = version.clone();
+    let child = input.clone();
+    let loader = ClosureLoader::new(move |key: String| {
+        let found = match next.load(Ordering::Relaxed) {
+            0 => Err(LoaderError::NotFound(key).into()),
+            _ => {
+                let v = next.fetch_add(1, Ordering::Relaxed).to_string();
+                let graph = json!({"nodes": [child, Case::expression("v", &v)], "edges": [Case::edge("i", "v", None)]});
+                Ok(Arc::new(serde_json::from_value(graph).unwrap()))
+            }
+        };
+        async move { found }
+    });
+    let call =
+        json!({"key": "late", "executionMode": "loop", "inputField": "xs", "outputPath": "ys"});
+    let main = json!({
+        "nodes": [input, Case::node("c", "decisionNode", call)], "edges": [Case::edge("i", "c", None)]});
+    let DecisionContent::Graph(main) = serde_json::from_value(main).unwrap() else {
+        panic!("graph")
+    };
+    let decision = Decision::from(main).with_loader(Arc::new(loader));
+    let program = decision.prepare().await.unwrap();
+    version.store(1, Ordering::Relaxed);
+    let rows = [json!({"xs": [{}, {}, {}]}), json!({"xs": [{}, {}]})];
+    let mut session = program.session();
+    session.run(&rows[..], Default::default()).await;
+    let results = [0, 1].map(|i| json!(session.result(i).unwrap())["ys"].clone());
+    assert_eq!(
+        results,
+        [
+            json!([{"v": 1}, {"v": 1}, {"v": 1}]),
+            json!([{"v": 2}, {"v": 2}])
+        ]
+    );
 }

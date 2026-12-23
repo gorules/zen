@@ -207,6 +207,8 @@ impl<'a> Frame<'a> {
             if !any && !extras {
                 break;
             }
+            // A failed cell only counts if no other cell rules the case out.
+            let mut faults = std::collections::BTreeMap::new();
             for (j, test) in case.tests.iter().enumerate() {
                 let Some(test) = test else { continue };
                 test_rows.clear();
@@ -238,12 +240,12 @@ impl<'a> Frame<'a> {
                             if matches!(out.at(k), Cell::Missing) {
                                 let err = source.linked.as_ref().err().or_else(|| self.vm.error(k));
                                 if let Some(err) = err {
-                                    if matched[r] {
-                                        if let Some(e) = predicate.error(source, err.clone()) {
-                                            self.fail(r, e)
+                                    match predicate.error(source, err.clone()) {
+                                        Some(e) if matched[r] => {
+                                            faults.entry(r).or_insert(e);
                                         }
+                                        _ => matched[r] = false,
                                     }
-                                    matched[r] = false;
                                     if extras {
                                         picks[r].failed.push((i, j))
                                     }
@@ -290,15 +292,13 @@ impl<'a> Frame<'a> {
                         }
                     }
                     if !passed {
-                        if matched[r] {
-                            let err = test.linked.as_ref().err().or_else(|| self.vm.error(k));
-                            if let Some(error) =
-                                err.and_then(|err| predicate.error(test, err.clone()))
-                            {
-                                self.fail(r, error)
+                        let err = test.linked.as_ref().err().or_else(|| self.vm.error(k));
+                        match err.and_then(|err| predicate.error(test, err.clone())) {
+                            Some(e) if matched[r] => {
+                                faults.entry(r).or_insert(e);
                             }
+                            _ => matched[r] = false,
                         }
-                        matched[r] = false;
                         if extras {
                             picks[r].failed.push((i, j))
                         }
@@ -306,9 +306,18 @@ impl<'a> Frame<'a> {
                 }
                 self.data.recycle(out);
             }
+            for (r, error) in faults {
+                if matched[r] {
+                    self.fail(r, error);
+                    matched[r] = false
+                }
+            }
             if extras && s.mode == Mode::Match {
+                // Random conditions after the match are not drawn.
+                let drawn = case.tests.iter().flatten().any(Expr::ordered);
                 for &r in rows {
-                    let passed = !picks[r].failed.iter().any(|&(a, _)| a == i);
+                    let failed = picks[r].failed.iter().any(|&(a, _)| a == i);
+                    let passed = !failed && (matched[r] || !drawn);
                     picks[r].conditions.push(passed)
                 }
             }

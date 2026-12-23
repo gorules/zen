@@ -292,7 +292,8 @@ impl Compiler {
                     continue;
                 };
                 for (source, test) in tests {
-                    let found = addresses.iter().position(|(key, ..)| *key == source);
+                    let same = |a: &(Source, usize, _)| a.0 == source && (!strict || a.1 == column);
+                    let found = addresses.iter().position(same);
                     let index = found.unwrap_or(addresses.len());
                     if found.is_none() {
                         addresses.push((source, column, vec![]))

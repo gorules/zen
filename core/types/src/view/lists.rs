@@ -98,6 +98,15 @@ impl<'s, 'a: 's> Lists<'s, 'a> {
     pub fn picks(&self) -> Selection<'s> {
         self.picks
     }
+    /// Append where the items of a row are. False if it has no list here.
+    pub fn append(&self, row: usize, out: &mut Vec<usize>) -> bool {
+        match (self.range(row), self.picks) {
+            (Some(range), Selection::All) => out.extend(range),
+            (Some(range), Selection::Indices(picks)) => out.extend_from_slice(&picks[range]),
+            (None, _) => return false,
+        }
+        true
+    }
     fn instead(&self, row: usize) -> Option<&ValueRef<'a>> {
         let k = self.absent.binary_search_by_key(&row, |v| v.0).ok()?;
         Some(&self.absent[k].1)
@@ -108,12 +117,8 @@ impl<'s, 'a: 's> Lists<'s, 'a> {
             Selection::Indices(picks) => picks.len(),
         }
     }
-    /// Does every row without a list hold nothing at all?
-    pub fn regular(&self) -> bool {
-        self.absent.iter().all(|(_, v)| v.is_null())
-    }
-    /// The positions of a row among the picked items, if it has a list. Only
-    /// regular lists hold no further ones as values of their own.
+    /// The positions of a row among the picked items. A row without any can
+    /// still hold a list as a value of its own.
     pub fn range(&self, row: usize) -> Option<Range<usize>> {
         let row = self.rows[1].index(self.rows[0].index(row)?)?;
         if !self.absent.is_empty() && self.instead(row).is_some() {
@@ -126,11 +131,13 @@ impl<'s, 'a: 's> Lists<'s, 'a> {
     pub fn missing(&self) -> impl Iterator<Item = usize> + '_ {
         self.absent.iter().map(|(row, _)| *row)
     }
-    /// The offsets of so many rows, if these are all there are and their
-    /// items lie end to end.
+    /// The offsets of so many rows, if these are all there are, their items
+    /// lie end to end and no row holds a list of its own.
     pub fn whole(&self, rows: usize) -> Option<&'s [usize]> {
         let all = self.rows.iter().all(|v| matches!(v, Selection::All));
-        let bare = |(row, _): &Absent| self.offsets.get(*row) == self.offsets.get(row + 1);
+        let bare = |(row, v): &Absent| {
+            v.list_len().is_none() && self.offsets.get(*row) == self.offsets.get(row + 1)
+        };
         (all && self.offsets.len() == rows + 1
             && Column::contiguous(self.offsets, self.total())
             && self.absent.iter().all(bare))

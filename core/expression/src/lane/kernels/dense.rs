@@ -150,21 +150,9 @@ impl<'a> Numbers<'a> {
         });
         i64::try_from((i128::from(high) << 32) + i128::from(low)).ok()
     }
-    /// The same digits as adding one at a time, where zeros do not count. None
-    /// if a step could be zero or not fit, so that its scale would matter.
     pub fn decimal_total(values: &[Decimal]) -> Option<Decimal> {
-        const LIFT: [i128; 8] = [1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000];
-        let (mut low, mut high, mut positive) = (u32::MAX, 0, true);
-        for v in values.iter().filter(|v| !v.is_zero()) {
-            low = low.min(v.scale());
-            high = high.max(v.scale());
-            positive &= v.is_sign_positive() && v.mantissa() <= i64::MAX.into()
-        }
-        if !positive || high.checked_sub(low)? as usize >= LIFT.len() {
-            return None;
-        }
-        let lifted = |v: &Decimal| v.mantissa() * LIFT[high.saturating_sub(v.scale()) as usize % 8];
-        Decimal::try_from_i128_with_scale(values.iter().map(lifted).sum(), high).ok()
+        let mut values = values.iter();
+        values.try_fold(Decimal::ZERO, |sum, v| sum.checked_add(*v))
     }
     /// The sum of some rows, unless they have to be added one at a time.
     pub fn total(self, rows: std::ops::Range<usize>) -> Option<Decimal> {
@@ -394,46 +382,5 @@ impl<'a> Numbers<'a> {
             _ => unreachable!(),
         }
         overflow < 0
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn totals_equal_adding_one_at_a_time() {
-        let mut state = 7u64;
-        let mut random = |n: u64| {
-            state = state
-                .wrapping_mul(0x5851F42D4C957F2D)
-                .wrapping_add(0x14057B7EF767814F);
-            (state >> 33) % n
-        };
-        let (mut whole, mut fast) = (0, 0);
-        for _ in 0..20_000 {
-            let (odd, n) = (random(4) == 0, random(9) as usize);
-            let values: Vec<_> = (0..n)
-                .map(|_| {
-                    let sign = if odd && random(5) == 0 { -1 } else { 1 };
-                    let digits = [3, 1_000, 1 << 31, 1 << 31][random(4) as usize];
-                    let wide = if odd { random(1 << 31) as i64 + 1 } else { 1 };
-                    let scale = random(if odd { 12 } else { 4 }) as u32;
-                    Decimal::new(sign * random(digits) as i64 * wide, scale)
-                })
-                .collect();
-            let sum = values.iter().fold(Decimal::ZERO, |a, b| a + b);
-            if let Some(total) = Numbers::decimal_total(&values) {
-                assert_eq!(total.to_string(), sum.to_string(), "{values:?}");
-                fast += 1
-            }
-            let edge = [i64::MAX, i64::MIN, -1, 0, 1][random(5) as usize];
-            let mut values: Vec<_> = (0..n).map(|_| random(1 << 31) as i64 - (1 << 30)).collect();
-            values.extend((random(3) == 0).then_some(edge));
-            let sum: i128 = values.iter().map(|&v| i128::from(v)).sum();
-            assert_eq!(Numbers::integer_total(&values), sum.try_into().ok());
-            whole += 1
-        }
-        assert!(fast > whole / 2)
     }
 }

@@ -9,7 +9,7 @@ pub(super) use schema::Validation;
 use super::*;
 use crate::model::*;
 use ahash::HashMap;
-pub(super) use dispatch::{Address, Classes, Dispatch, Hit, Subject};
+pub(super) use dispatch::{Address, Classes, Dispatch, Hits, Subject};
 
 /// What the names of an expression mean: the input, the local `$`, and the
 /// graph with the number of nodes before it.

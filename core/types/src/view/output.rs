@@ -483,15 +483,31 @@ enum Binding<'a> {
     Unbound,
 }
 
-/// Items to be read by the rows of a child frame.
-pub struct Items<'a>(Binding<'a>);
-impl<'a> Items<'a> {
-    /// Add an item behind those of the lists.
-    pub fn push(&mut self, item: ValueRef<'a>) {
-        if let Binding::Calculated(out) = &mut self.0 {
-            out.values.push(item)
-        }
+impl<'a> Binding<'a> {
+    /// Some rows of an input.
+    fn rows(view: View<'_, 'a>, rows: &Rc<[usize]>) -> Self {
+        let rows = match view.selection() {
+            Selection::All => rows.clone(),
+            selected => {
+                let mut indices = vec![];
+                selected.compose(rows, &mut indices);
+                indices.into()
+            }
+        };
+        Self::Parent(view.base(), rows)
     }
+}
+
+/// Where the items of some lists are, to be read by the rows of a child frame.
+#[derive(Default)]
+pub struct Spread<'a> {
+    /// One more than there are rows.
+    pub offsets: Vec<usize>,
+    /// The rows without a list, and what they hold instead.
+    pub absent: Vec<(usize, ValueRef<'a>)>,
+    /// The items which count, if these are not all of them in order.
+    picks: Option<Vec<usize>>,
+    own: Vec<ValueRef<'a>>,
 }
 
 struct Domain<'a> {
@@ -764,15 +780,7 @@ impl<'a> Storage<'a> {
     pub fn bind_items(&mut self, id: usize, slot: Slot, source: Slot, parents: &Rc<[usize]>) {
         assert_eq!(parents.len(), self.domains[id].data.rows);
         let binding = if let Some(v) = self.input_view(source) {
-            let rows = match v.selection() {
-                Selection::All => parents.clone(),
-                selected => {
-                    let mut indices = Vec::new();
-                    selected.compose(parents, &mut indices);
-                    indices.into()
-                }
-            };
-            Binding::Parent(v.base(), rows)
+            Binding::rows(v, parents)
         } else {
             let mut out = self.buffer();
             out.gather(&self.reader(source), parents);
@@ -964,10 +972,12 @@ impl<'a> Storage<'a> {
             _ => None,
         }
     }
-    /// The published list of a slot. Rows without one are known apart from
-    /// those with an empty list.
+    /// The lists of a slot, published or in a column. Rows without one are
+    /// known apart from those with an empty list.
     pub fn lists(&self, s: Slot) -> Option<Lists<'_, 'a>> {
-        let (id, item) = self.list_binding(s)?;
+        let Some((id, item)) = self.list_binding(s) else {
+            return self.whole(s)?.lists();
+        };
         let domain = &self.domains[id];
         let items = Lent::Stored(domain.data(), item);
         let absent = Cow::Borrowed(&domain.exceptions[..]);
@@ -1390,69 +1400,123 @@ impl<'a> Storage<'a> {
             child = parent;
         }
     }
-    /// The items of one list per row and the offsets of each row. Lists of a
-    /// column lend their items, others are gathered into a buffer of `child`.
-    /// Rows without a list have no items and are returned with their values.
-    pub fn spread(
-        &self,
-        s: Slot,
-        rows: impl ExactSizeIterator<Item = usize>,
-        child: &mut Self,
-    ) -> (Vec<usize>, Items<'a>, Vec<(usize, ValueRef<'a>)>) {
-        let mut absent = vec![];
-        let mut offsets = Vec::with_capacity(rows.len() + 1);
-        offsets.push(0);
-        let whole = rows.len() == self.rows;
-        let lists = self.whole(s).and_then(|v| v.lists());
-        let Some(lists) = lists.filter(Lists::regular) else {
-            let mut out = child.buffer();
-            let items = out.values();
-            for r in rows {
-                let v = self.at(s, r);
-                if !v.spread(items) {
-                    absent.push((r, v))
+    /// The items of one list per row. Those of lists in a column stay where they
+    /// are, those which rows hold as values of their own come behind them. If
+    /// asked for, a record in place of a list is an item behind all others.
+    pub fn spread(&self, s: Slot, rows: &[usize], single: bool) -> Spread<'a> {
+        let lists = self.lists(s);
+        let first = lists.as_ref().map_or(0, |v| v.items().len());
+        let whole = lists.as_ref().filter(|_| rows.len() == self.rows);
+        let whole = whole.and_then(|v| Some((v.whole(self.rows)?, v.missing())));
+        let mut spread = Spread::default();
+        if let Some((offsets, missing)) = whole {
+            spread.offsets.extend_from_slice(offsets);
+            spread.absent.extend(missing.map(|r| (r, self.at(s, r))))
+        } else {
+            let mut picks = vec![];
+            spread.offsets.push(0);
+            for &r in rows {
+                if !lists.as_ref().is_some_and(|v| v.append(r, &mut picks)) {
+                    let (v, at) = (self.at(s, r), spread.own.len());
+                    if !v.spread(&mut spread.own) {
+                        spread.absent.push((r, v))
+                    }
+                    picks.extend(first + at..first + spread.own.len())
                 }
-                offsets.push(items.len())
+                spread.offsets.push(picks.len())
             }
-            return (offsets, Items(Binding::Calculated(out)), absent);
-        };
-        let whole = lists.whole(self.rows).filter(|_| whole);
-        let mut picks = vec![];
-        for r in rows {
-            match lists.range(r) {
-                Some(range) if whole.is_none() => picks.extend(range),
-                Some(_) => {}
-                None => absent.push((r, self.at(s, r))),
-            }
-            offsets.push(picks.len())
+            spread.picks = Some(picks)
         }
-        let input = || Some(Reader::from(self.input_view(s)?).lists()?.items().view());
-        let input = match lists.items() {
-            Lent::Input(items) => Some(View::from(*items)),
-            Lent::Computed(_) | Lent::Stored(..) => input(),
-        };
-        let items = match (input, lists.items(), whole) {
-            (Some(items), _, Some(_)) => Binding::Input(items),
-            (Some(items), ..) => {
-                let mut rows = vec![];
-                items.selection().compose(&picks, &mut rows);
-                Binding::Parent(items.base(), rows.into())
+        for (_, v) in spread.absent.iter().filter(|_| single) {
+            if v.is_record() {
+                let picks = spread.picks.get_or_insert_with(|| (0..first).collect());
+                picks.push(first + spread.own.len());
+                spread.own.push(v.clone())
             }
-            (None, Lent::Computed(items), Some(_)) => Binding::Shared(items.clone()),
-            (None, items, _) => {
-                let mut out = child.buffer();
-                if whole.is_some() {
-                    picks.extend(0..items.len())
-                }
-                out.gather(&items.reader(), &picks);
-                Binding::Calculated(out)
-            }
-        };
-        let offsets = whole.map_or(offsets, <[usize]>::to_vec);
-        (offsets, Items(items), absent)
+        }
+        spread
     }
-    pub fn adopt(&mut self, s: Slot, items: Items<'a>) {
-        self.replace(s, items.0);
+    /// Take the items of a list as rows. A list which was computed under the
+    /// same slot brings all its columns.
+    pub fn adopt(&mut self, item: Slot, source: &Self, list: Slot, spread: Spread<'a>) {
+        let Spread { picks, own, .. } = spread;
+        let all = |len| (0..len).collect::<Vec<_>>();
+        if let Some((id, from)) = source.list_binding(list)
+            && let data = source.domains[id].data()
+            && from == item
+            && own.is_empty()
+            && data.shared.is_none()
+            && std::ptr::eq(data.layout, self.layout)
+        {
+            return self.select(data, &picks.unwrap_or_else(|| all(data.rows)));
+        }
+        let mut out = self.buffer();
+        let binding = if let Some(lists) = source.lists(list) {
+            let items = lists.items();
+            let input = match (items, source.input_view(list)) {
+                (Lent::Input(items), _) => Some(View::from(*items)),
+                (_, view) => view.and_then(|v| Some(Reader::from(v).lists()?.items().view())),
+            };
+            match (input.filter(|_| own.is_empty()), items, picks) {
+                (Some(items), _, None) => Binding::Input(items),
+                (Some(items), _, Some(picks)) => Binding::rows(items, &picks.into()),
+                (None, Lent::Computed(items), None) => Binding::Shared(items.clone()),
+                (None, _, picks) => {
+                    let mut behind = Output::new();
+                    *behind.values() = own;
+                    let picks = picks.unwrap_or_else(|| all(items.len()));
+                    out.gather(&items.reader().followed((&behind).into()), &picks);
+                    Binding::Calculated(out)
+                }
+            }
+        } else {
+            *out.values() = own;
+            Binding::Calculated(out)
+        };
+        self.replace(item, binding);
+    }
+    /// Take over some rows of a storage with the same layout.
+    fn select(&mut self, source: &Self, rows: &[usize]) {
+        for domain in &source.domains[..source.used] {
+            let id = self.domain(domain.data.layout);
+            let own = &mut self.domains[id];
+            let items: Vec<_> = rows.iter().flat_map(|&r| domain.range(r)).collect();
+            own.offsets = vec![0];
+            own.offsets.extend(rows.iter().scan(0, |end, &r| {
+                *end += domain.range(r).len();
+                Some(*end)
+            }));
+            let absent = |(k, &r): (usize, &usize)| Some((k, domain.absence(r)?));
+            own.exceptions = rows.iter().enumerate().filter_map(absent).collect();
+            own.data.clear(items.len());
+            own.data.select(domain.data(), &items)
+        }
+        let all = rows.into();
+        for &s in &source.written {
+            let i = s.index();
+            self.touch(s);
+            self.bindings[i] = match &source.bindings[i] {
+                Binding::Input(view) => Binding::rows(*view, &all),
+                Binding::Parent(column, parents) => {
+                    Binding::rows(View::from(*column).select(parents), &all)
+                }
+                Binding::Calculated(_) | Binding::Shared(_) => {
+                    let mut out = self.buffer();
+                    let column = source.buffered(s, SmallVec::new()).expect("a buffer");
+                    out.gather(&column, rows);
+                    Binding::Calculated(out)
+                }
+                Binding::List(id, item) => Binding::List(*id, *item),
+                Binding::Forward(below, base) => Binding::Forward(*below, *base),
+                Binding::Unbound => Binding::Unbound,
+            };
+            self.patched[i] = source.patched[i];
+            self.published[i] = source.published[i];
+            self.children[i].clone_from(&source.children[i]);
+            if !source.active[i].is_empty() {
+                self.active[i].extend(rows.iter().map(|&r| source.active[i][r]))
+            }
+        }
     }
     fn active(&self, s: Slot, row: usize) -> bool {
         self.active[s.index()].get(row) != Some(&false)

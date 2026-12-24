@@ -1,13 +1,13 @@
 use super::*;
-use compiler::{Address, Classes, Hit, Subject};
-use std::borrow::Cow;
+use compiler::{Address, Classes, Hits, Subject};
+use std::{borrow::Cow, collections::BTreeMap};
 use zen_expression::lane::rows::{ByRow, BySlot, Observe};
 
 /// The cases that rows hit and, if a policy is traced, the tests they failed.
 #[derive(Default)]
 pub(super) struct Picks {
-    hits: Vec<smallvec::SmallVec<[usize; 1]>>,
-    failed: Vec<Vec<(usize, usize)>>,
+    hits: PerRow<Hits>,
+    failed: PerRow<Vec<(usize, usize)>>,
 }
 impl Picks {
     pub fn hits(&self, row: usize) -> &[usize] {
@@ -17,12 +17,11 @@ impl Picks {
         self.failed.get(row).map_or(&[], |failed| failed)
     }
     pub fn fail(&mut self, row: usize, test: (usize, usize)) {
-        self.failed.resize(self.failed.len().max(row + 1), vec![]);
+        self.failed.cover(&[row]);
         self.failed[row].push(test)
     }
     pub fn clear(&mut self) {
-        self.hits.clear();
-        self.failed.clear()
+        *self = Self::default()
     }
 }
 /// The rows which can still hit a case, and those with tests left to run.
@@ -34,21 +33,14 @@ struct Open<'r> {
 /// What the cells of one output gave: the case, the rows it was evaluated
 /// on, and their values.
 type Cells<'a> = Vec<(usize, Vec<usize>, Output<'a>)>;
-type Hits<'h> = (usize, &'h [usize]);
-
-#[derive(Clone)]
-enum Won<'a> {
-    Literal(Cell<'a>),
-    Computed(usize, usize),
-}
 impl Classes {
     fn classify(&self, reader: &lane::Reader, rows: &[usize]) -> Vec<usize> {
-        if let Some(values) = reader.entries().filter(|v| v.len() <= reader.len()) {
+        if let Some(values) = reader.entries().filter(|v| v.len() <= rows.len()) {
             let mut known = vec![None; values.len()];
             let class = |&r| {
-                let i = reader.entry(r).filter(|&i| i < values.len());
-                i.map_or(Self::NULL, |i| {
-                    *known[i].get_or_insert_with(|| self.find(&values.at(i)))
+                let known = reader.entry(r).and_then(|i| Some((i, known.get_mut(i)?)));
+                known.map_or(Self::NULL, |(i, known)| {
+                    *known.get_or_insert_with(|| self.find(&values.at(i)))
                 })
             };
             return rows.iter().map(class).collect();
@@ -97,10 +89,10 @@ impl<'a> Frame<'a> {
         if let Some((dollar, given)) = s.reference {
             self.copy(dollar, given, rows)
         }
-        picks.hits.resize_with(self.data.len(), Default::default);
-        let mut ready = vec![vec![false; self.data.len()]; s.inputs.len()];
+        picks.hits.cover(rows);
+        let mut ready = Vec::from_iter(s.inputs.iter().map(|_| PerRow::over(rows)));
         let open = self.narrow(s, rows, site, picks, &mut ready, cx);
-        let cells = self.test(s, open, site, picks, &mut ready, cx);
+        let cells = self.test(s, rows, open, site, picks, &mut ready, cx);
         if let Some(journal) = cx.journal.as_deref_mut() {
             for &r in rows {
                 journal.matched(self.origin(r), picks.hits(r).iter().copied())
@@ -122,7 +114,7 @@ impl<'a> Frame<'a> {
         &mut self,
         input: &Input,
         rows: &[usize],
-        ready: &mut [bool],
+        ready: &mut PerRow<bool>,
         cx: &mut Context,
     ) -> Vec<(usize, IsolateError)> {
         let pending: Vec<_> = rows.iter().copied().filter(|&r| !ready[r]).collect();
@@ -149,7 +141,7 @@ impl<'a> Frame<'a> {
         s: &Switch,
         address: &Address,
         rows: &[usize],
-        ready: &mut [Vec<bool>],
+        ready: &mut [PerRow<bool>],
         cx: &mut Context,
     ) -> Vec<usize> {
         let Subject { slot, root, input } = address.subject;
@@ -177,20 +169,19 @@ impl<'a> Frame<'a> {
         rows: &'r [usize],
         site: Site,
         picks: &mut Picks,
-        ready: &mut [Vec<bool>],
+        ready: &mut [PerRow<bool>],
         cx: &mut Context,
-    ) -> Vec<Open<'r>> {
+    ) -> BTreeMap<usize, Open<'r>> {
         let policy = matches!(site, Site::Policy(_));
         let traced = cx.options.trace && policy;
         let plan = s.dispatch.as_deref().filter(|p| match policy {
             true => !traced || p.residual.iter().all(|set| *set == 0),
             false => !cx.options.trace || !p.lazy,
         });
-        let mut open = vec![];
         let Some(plan) = plan else {
             let (rows, tested) = (Cow::Borrowed(rows), Cow::Borrowed(rows));
-            open.resize(s.cases.len(), Open { rows, tested });
-            return open;
+            let open = Open { rows, tested };
+            return (0..s.cases.len()).map(|i| (i, open.clone())).collect();
         };
         for (input, ready) in s.inputs.iter().zip(&mut *ready) {
             if cx.options.trace && input.traced().is_some() {
@@ -200,45 +191,31 @@ impl<'a> Frame<'a> {
         let found: Vec<_> = (plan.addresses.iter())
             .map(|address| self.classes(s, address, rows, ready, cx))
             .collect();
-        let (verdicts, places) = plan.resolve(&found);
-        cx.observe(|d| d.lookups += places.iter().filter(|&&i| verdicts.exact(i)).count());
-        for (k, (&r, &i)) in rows.iter().zip(&places).enumerate() {
-            let whole = traced && !verdicts.exact(i);
-            if traced && !whole {
+        cx.observe(|d| {
+            let exact = |k: &usize| plan.exact(|i| found[i][*k]);
+            d.lookups += (0..rows.len()).filter(exact).count()
+        });
+        let mut open = BTreeMap::<usize, Open>::new();
+        for (k, &r) in rows.iter().enumerate() {
+            let mut left = |case, tested| {
+                let open = open.entry(case).or_default();
+                open.rows.to_mut().push(r);
+                if tested {
+                    open.tested.to_mut().push(r)
+                }
+            };
+            if traced {
+                if !plan.exact(|i| found[i][k]) {
+                    (0..s.cases.len()).for_each(|case| left(case, true));
+                    continue;
+                }
                 for (address, classes) in plan.addresses.iter().zip(&found) {
                     let failed = address.failed(classes[k]).map(|i| (i, address.column));
                     let failed = failed.filter(|f| f.0 < s.cases.len());
                     failed.for_each(|test| picks.fail(r, test))
                 }
             }
-            let hits = &mut picks.hits[r];
-            match verdicts.hits[i] {
-                Hit::Miss if !whole => continue,
-                Hit::Case(case) if !whole => {
-                    hits.push(case);
-                    continue;
-                }
-                _ => open.resize(s.cases.len(), Open::default()),
-            }
-            let mut direct = !whole;
-            for (case, sure) in plan.open(&verdicts, i, whole) {
-                let last = sure && plan.settled[case];
-                if direct && last {
-                    hits.push(case);
-                    if s.satisfied(hits) {
-                        break;
-                    }
-                    continue;
-                }
-                direct = false;
-                open[case].rows.to_mut().push(r);
-                if !sure {
-                    open[case].tested.to_mut().push(r)
-                }
-                if last && plan.single {
-                    break;
-                }
-            }
+            plan.decide(s, |i| found[i][k], &mut picks.hits[r], left)
         }
         open
     }
@@ -248,10 +225,11 @@ impl<'a> Frame<'a> {
     fn test(
         &mut self,
         s: &Switch,
-        open: Vec<Open>,
+        given: &[usize],
+        open: BTreeMap<usize, Open>,
         site: Site,
         picks: &mut Picks,
-        ready: &mut [Vec<bool>],
+        ready: &mut [PerRow<bool>],
         cx: &mut Context,
     ) -> Vec<Cells<'a>> {
         let mut cells: Vec<_> = s.outputs.iter().map(|_| Cells::new()).collect();
@@ -261,10 +239,10 @@ impl<'a> Frame<'a> {
         let policy = matches!(site, Site::Policy(_));
         let traced = policy && cx.options.trace;
         let site = if policy { site } else { Site::Quiet };
-        let n = self.data.len();
-        let mut matched = vec![false; n];
-        let mut known = ahash::HashMap::<(usize, ExprId), Vec<Option<bool>>>::default();
-        for (i, (case, Open { rows, tested })) in s.cases.iter().zip(open).enumerate() {
+        let mut matched = PerRow::over(given);
+        let mut known = ahash::HashMap::<(usize, ExprId), PerRow<Option<bool>>>::default();
+        for (i, Open { rows, tested }) in open {
+            let case = &s.cases[i];
             let mut any = false;
             for &r in &*rows {
                 matched[r] = self.live(r) && !s.satisfied(picks.hits(r));
@@ -276,7 +254,7 @@ impl<'a> Frame<'a> {
                 Cow::Owned(_) => continue,
             }
             // A failed cell only counts if no other cell rules the case out.
-            let mut faults = std::collections::BTreeMap::new();
+            let mut faults = BTreeMap::new();
             for (j, test) in case.tests.iter().enumerate() {
                 let Some(test) = test else { continue };
                 let input = s.inputs.get(j).filter(|f| f.source.is_some());
@@ -302,10 +280,10 @@ impl<'a> Frame<'a> {
                         self.copy(dollar, input.slot, &asked)
                     }
                 }
-                let mut unknown = vec![];
+                let mut unknown = PerRow::default();
                 let again = Arc::strong_count(test) > 1;
                 let known = match again && s.reference.is_none() && !test.draws() {
-                    true => (known.entry((j, test.id))).or_insert_with(|| vec![None; n]),
+                    true => (known.entry((j, test.id))).or_insert_with(|| PerRow::over(given)),
                     false => &mut unknown,
                 };
                 asked.retain(|&r| {
@@ -438,7 +416,7 @@ impl<'a> Frame<'a> {
         &mut self,
         s: &Switch,
         j: usize,
-        rows: &[Hits],
+        rows: &[(usize, &[usize])],
         mut cells: Cells<'a>,
         absent: Cell<'a>,
     ) -> Output<'a> {
@@ -463,26 +441,26 @@ impl<'a> Frame<'a> {
                 std::mem::swap(target, all)
             }
             _ => {
-                let mut known = vec![None; s.cases.len()];
-                for (k, (case, ..)) in cells.iter().enumerate() {
-                    known[*case] = Some(Won::Computed(k, 0))
-                }
+                let mut read = vec![0; cells.len()];
+                let mut known = vec![None; s.cases.len().min(wins.len())];
                 target.collect_typed(wins.len(), |k| {
                     let (r, Some(i)) = wins[k] else {
                         return absent.clone();
                     };
-                    let literal = || {
-                        let cell = s.cases[i].values[j].as_ref();
-                        let literal = cell.and_then(|e| e.literal());
-                        Won::Literal(literal.expect("literal").cell())
-                    };
-                    match known[i].get_or_insert_with(literal) {
-                        Won::Computed(k, at) => {
-                            let (_, rows, out) = &cells[*k];
-                            *at += rows[*at..].iter().position(|&row| row == r).expect("row");
-                            out.at(*at)
+                    if let Ok(k) = cells.binary_search_by_key(&i, |c| c.0) {
+                        let ((_, rows, out), at) = (&cells[k], &mut read[k]);
+                        *at += rows[*at..].iter().position(|&row| row == r).expect("row");
+                        return out.at(*at);
+                    }
+                    let place = if i < known.len() { i } else { i % known.len() };
+                    match &known[place] {
+                        Some((case, value)) if *case == i => Cell::clone(value),
+                        _ => {
+                            let cell = s.cases[i].values[j].as_ref();
+                            let value = cell.and_then(|e| e.literal()).expect("literal").cell();
+                            known[place] = Some((i, value.clone()));
+                            value
                         }
-                        Won::Literal(value) => value.clone(),
                     }
                 })
             }
@@ -505,7 +483,7 @@ impl<'a> Frame<'a> {
         let noted = cx.options.trace && s.clash;
         let cell = |i: usize, j: usize| s.cases[i].values[j].as_ref().expect("cell");
         let mut cells: Vec<_> = s.outputs.iter().map(|_| Cells::new()).collect();
-        let mut groups = std::collections::BTreeMap::<(usize, usize), Vec<usize>>::new();
+        let mut groups = BTreeMap::<(usize, usize), Vec<usize>>::new();
         for &r in rows {
             for (i, j) in s.cells(picks.hits(r)) {
                 if s.chained || cell(i, j).literal().is_none() {

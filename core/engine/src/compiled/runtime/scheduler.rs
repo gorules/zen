@@ -102,7 +102,7 @@ impl<'a> Frame<'a> {
         let before = self.failed;
         self.argument(node, live, cx);
         let active = self.lively(Cow::Borrowed(live));
-        let mut items = vec![];
+        let mut items = PerRow::default();
         if let Some(each) = node.each {
             items = self.each(node, each, &active, depth, cx).await;
         } else if !active.is_empty() {
@@ -395,7 +395,7 @@ impl<'a> Frame<'a> {
         rows: &[usize],
         depth: u8,
         cx: &mut Context<'_>,
-    ) -> Vec<Items> {
+    ) -> PerRow<Items> {
         let full = rows.len() == self.data.len();
         // The body may read the list again as a result of the node before.
         let lent = |v: &(_, _, Slot)| full && v.2 == item && !node.needs_history;
@@ -449,7 +449,7 @@ impl<'a> Frame<'a> {
             }
         }
         // The item domain may be swapped into another loop or recycled.
-        let mut items = vec![];
+        let mut items = PerRow::default();
         if cx.options.trace {
             items = self.record_items(node, rows, &offsets, &mut frame, &picks)
         }

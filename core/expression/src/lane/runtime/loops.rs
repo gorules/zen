@@ -1,9 +1,10 @@
 use super::columns::{Kept, Location, Others};
 use super::*;
 use crate::functions::ClosureFunction as Loop;
-use crate::lane::{builtins::Sum, compiler::Iteration, kernels::Numbers, Reader};
+use crate::lane::{builtins::Sum, compiler::Iteration, kernels::Numbers};
 use crate::vm::interval::VmInterval;
 use std::ops::Range;
+use zen_types::view::rows::ByRow;
 
 /// Buffers of one loop, handed on from loop to loop.
 #[derive(Default)]
@@ -40,9 +41,9 @@ impl<'a> Runner<'a> {
         Ok(value)
     }
 
-    /// Run a closure on the items of all rows at once. Lists of a column only
-    /// have their rows and items narrowed. Lists which rows hold as values of
-    /// their own are gathered.
+    /// Run a closure on the items of all rows at once. The items of lists in a
+    /// column stay where they are. Those which rows hold as values of their own
+    /// are put behind them.
     pub(super) fn iterate(
         &mut self,
         b: &Bound<'_, 'a>,
@@ -53,58 +54,52 @@ impl<'a> Runner<'a> {
         let index = it.input.index();
         let source = std::mem::take(&mut self.vectors[index]);
         let mut run = self.runs.pop().unwrap_or_default();
-        let whole = domain.mask.is_none() && self.faults.is_empty();
-        run.offsets.clear();
-        run.offsets.push(0);
-        if let Some(lists) = source.lists(b).filter(|lists| lists.regular()) {
-            let (offsets, picks) = if let Some(offsets) = lists.whole(b.len()).filter(|_| whole) {
-                for row in lists.missing() {
-                    self.faults.set(row, Kernel::unsupported("Begin"))
-                }
-                (offsets, lists.picks())
-            } else {
+        let lists = source.lists(b);
+        let own = run.items.values();
+        let begin =
+            |row, own: &mut Vec<_>, faults: &mut Faults| match Self::begin(source.cell(b, row)) {
+                Ok(list) if list.spread(own) => {}
+                Ok(_) => faults.set(row, Kernel::unsupported("Begin")),
+                Err(e) => faults.set(row, e),
+            };
+        let whole = lists.as_ref().filter(|_| domain.mask.is_none());
+        let whole = whole.filter(|_| self.faults.is_empty());
+        let whole = whole.and_then(|lists| Some((lists.whole(b.len())?, lists)));
+        for row in whole.iter().flat_map(|(_, lists)| lists.missing()) {
+            begin(row, own, &mut self.faults)
+        }
+        let (offsets, picks) = match whole.filter(|_| own.is_empty()) {
+            Some((offsets, lists)) => (offsets, lists.picks()),
+            None => {
+                own.clear();
                 run.picks.clear();
+                run.offsets.clear();
+                run.offsets.push(0);
+                let first = lists.as_ref().map_or(0, |lists| lists.items().len());
                 for row in 0..b.len() {
                     if domain.active(row) && !self.faults.failed(row) {
-                        match (lists.range(row), lists.picks()) {
-                            (Some(range), Selection::All) => run.picks.extend(range),
-                            (Some(range), Selection::Indices(picks)) => {
-                                run.picks.extend_from_slice(&picks[range])
-                            }
-                            (None, _) => self.faults.set(row, Kernel::unsupported("Begin")),
+                        let lists = lists.as_ref();
+                        if !lists.is_some_and(|v| v.append(row, &mut run.picks)) {
+                            let at = first + own.len();
+                            begin(row, own, &mut self.faults);
+                            run.picks.extend(at..first + own.len())
                         }
                     }
                     run.offsets.push(run.picks.len())
                 }
-                (&run.offsets[..], Selection::Indices(&run.picks))
-            };
-            let items = b.items(lists.items().reader(), picks);
-            let items = Items {
-                bound: &items.within(b, offsets),
-                offsets,
-                source: Some((source.keep(lists.items()), picks)),
-            };
-            self.reduce(b, items, it, dst, &mut run.ends, &mut run.counts)
-        } else {
-            let values = run.items.values();
-            for row in 0..b.len() {
-                if domain.active(row) && !self.faults.failed(row) {
-                    match Self::begin(source.cell(b, row)) {
-                        Ok(list) if list.spread(values) => {}
-                        Ok(_) => self.faults.set(row, Kernel::unsupported("Begin")),
-                        Err(e) => self.faults.set(row, e),
-                    }
-                }
-                run.offsets.push(values.len());
+                let picks = lists.as_ref().map(|_| Selection::Indices(&run.picks));
+                (&run.offsets[..], picks.unwrap_or_default())
             }
-            let items = b.items(Reader::from(&run.items), Selection::All);
-            let items = Items {
-                bound: &items.within(b, &run.offsets),
-                offsets: &run.offsets,
-                source: None,
-            };
-            self.reduce(b, items, it, dst, &mut run.ends, &mut run.counts)
-        }
+        };
+        let kept = lists.as_ref().filter(|_| run.items.is_empty());
+        let items = lists.as_ref().map(|lists| lists.items().reader());
+        let items = items.unwrap_or_default().followed((&run.items).into());
+        let items = Items {
+            bound: &b.items(items, picks).within(b, offsets),
+            offsets,
+            source: kept.map(|lists| (source.keep(lists.items()), picks)),
+        };
+        self.reduce(b, items, it, dst, &mut run.ends, &mut run.counts);
         self.runs.push(run);
         self.vectors[index] = source;
     }
@@ -128,7 +123,7 @@ impl<'a> Runner<'a> {
         }
         let mut faults = self.apart(|vm| match it.in_turn {
             true => vm.rounds(b, bound, it, offsets),
-            false => vm.frame(b, bound, it, offsets),
+            false => vm.frame(b, bound, it),
         });
         self.faults.adopt(&mut faults);
         ends.clear();
@@ -139,7 +134,13 @@ impl<'a> Runner<'a> {
         }
         let ends = if ends.is_empty() { &offsets[1..] } else { ends };
         if !it.in_turn {
-            self.carry(b, bound, it, offsets, ends)
+            let last = |r| (ends[r] > offsets[r]).then(|| (r, ends[r] - 1));
+            self.carry(bound, it, (0..ends.len()).filter_map(last))
+        }
+        for carry in &it.carries {
+            let dst = &mut self.vectors[carry.after.index()];
+            self.spare.collect_typed(b.len(), |r| dst.output.at(r));
+            std::mem::swap(&mut self.spare, &mut dst.output)
         }
         if let Some(notes) = self.notes.as_mut().filter(|notes| notes.len() > noted) {
             let parents = Column::parents(offsets, 0..);
@@ -163,41 +164,28 @@ impl<'a> Runner<'a> {
         run(self);
         std::mem::replace(&mut self.faults, faults)
     }
-    fn frame(
-        &mut self,
-        b: &Bound<'_, 'a>,
-        items: &Bound<'_, 'a>,
-        it: &Iteration,
-        offsets: &[usize],
-    ) {
-        if !it.lifts.is_empty() {
-            let parents = Column::parents(offsets, 0..);
-            for (inner, outer) in &it.lifts {
-                let (dst, src) = Others::split(&mut self.vectors, inner.index());
-                dst.location = Location::Buffer;
-                let parents = parents.iter().copied();
-                src.at(*outer).take(b, parents, &mut dst.output)
-            }
+    fn frame(&mut self, b: &Bound<'_, 'a>, items: &Bound<'_, 'a>, it: &Iteration) {
+        for (inner, outer) in &it.lifts {
+            let (dst, src) = Others::split(&mut self.vectors, inner.index());
+            dst.location = Location::Buffer;
+            let parents = items.parents().iter().copied();
+            src.at(*outer).take(b, parents, &mut dst.output)
         }
         self.columns(items, &it.body)
     }
-    /// What the last item of each row leaves behind.
+    /// What the last item of a row leaves behind.
     fn carry(
         &mut self,
-        b: &Bound<'_, 'a>,
         items: &Bound<'_, 'a>,
         it: &Iteration,
-        starts: &[usize],
-        ends: &[usize],
+        last: impl Iterator<Item = (usize, usize)> + Clone,
     ) {
         for carry in &it.carries {
             let (dst, src) = Others::split(&mut self.vectors, carry.after.index());
             let end = src.at(carry.end);
-            self.spare.collect_typed(ends.len(), |r| match ends[r] {
-                last if last > starts[r] => end.cell(items, last - 1),
-                _ => dst.cell(b, r),
-            });
-            std::mem::swap(&mut self.spare, &mut dst.output)
+            for (row, item) in last.clone() {
+                dst.output.replace(row, end.cell(items, item))
+            }
         }
     }
     /// Items that read what earlier items of their row wrote, or that draw
@@ -210,43 +198,39 @@ impl<'a> Runner<'a> {
         offsets: &[usize],
     ) {
         let mut results = vec![Cell::Missing; items.len()];
-        let mut rows: Vec<usize> = (0..b.len()).collect();
-        let (mut picks, mut starts) = (vec![], vec![]);
+        let given = |&r: &usize| offsets[r] < offsets[r + 1];
+        let mut rows: Vec<_> = (0..b.len()).filter(given).collect();
+        let (mut picks, mut next) = (vec![], vec![]);
         let result = it.body.result.index();
         for k in 0.. {
-            rows.retain(|&r| offsets[r] + k < offsets[r + 1]);
             if rows.is_empty() {
                 break;
             }
             picks.clear();
             picks.extend(rows.iter().map(|&r| items.physical(offsets[r] + k)));
-            starts.clear();
-            starts.push(0);
-            for r in 0..b.len() {
-                let at = starts[r];
-                starts.push(at + usize::from(rows.get(at) == Some(&r)))
-            }
-            let frame = items.picked(&picks).within(b, &starts);
+            let frame = items.picked(&picks).below(b, &rows);
             let noted = self.notes.as_ref().map_or(0, Vec::len);
-            let mut faults = self.apart(|vm| vm.frame(b, &frame, it, &starts));
+            let mut faults = self.apart(|vm| vm.frame(b, &frame, it));
             for (_, i, _) in self.notes.iter_mut().flatten().skip(noted) {
                 *i = offsets[rows[*i]] + k
             }
-            self.carry(b, &frame, it, &starts, &starts[1..]);
+            self.carry(&frame, it, rows.iter().copied().zip(0..));
             self.faults.adopt(&mut faults);
-            let mut at = 0..;
-            rows.retain(|&r| {
-                let (i, at) = (offsets[r] + k, at.next().expect("a row"));
+            for (at, &r) in rows.iter().enumerate() {
+                let i = offsets[r] + k;
                 if faults.failed(at) {
                     self.faults.record(i, faults.rows[at]);
-                    return false;
+                    continue;
                 }
                 results[i] = self.vectors[result].cell(&frame, at);
-                it.kind
-                    .stop()
-                    .is_none_or(|stop| !matches!(results[i], Cell::Bool(v) if v == stop))
-            });
-            self.children = faults
+                let stopped = |stop| matches!(results[i], Cell::Bool(v) if v == stop);
+                if i + 1 < offsets[r + 1] && !it.kind.stop().is_some_and(stopped) {
+                    next.push(r)
+                }
+            }
+            self.children = faults;
+            std::mem::swap(&mut rows, &mut next);
+            next.clear()
         }
         let dst = &mut self.vectors[result];
         dst.location = Location::Buffer;

@@ -9,6 +9,8 @@ use std::cell::Cell;
 pub struct Reader<'s, 'a> {
     source: Source<'s, 'a>,
     steps: Vec<(&'s Step, Cell<usize>)>,
+    /// The rows from a number on are those of another reader.
+    behind: Option<(usize, Box<Self>)>,
 }
 #[derive(Clone, Copy, Default, Debug)]
 pub(super) enum Source<'s, 'a> {
@@ -23,6 +25,7 @@ impl<'s, 'a> From<Source<'s, 'a>> for Reader<'s, 'a> {
         Self {
             source,
             steps: Vec::new(),
+            behind: None,
         }
     }
 }
@@ -37,7 +40,25 @@ impl<'s, 'a> From<&'s Output<'a>> for Reader<'s, 'a> {
     }
 }
 impl<'s, 'a> Reader<'s, 'a> {
+    /// Put the rows of another reader behind these.
+    pub fn followed(self, own: Self) -> Self {
+        match own.is_empty() {
+            true => self,
+            false if self.is_empty() => own,
+            false => Self {
+                behind: Some((self.len(), own.into())),
+                ..self
+            },
+        }
+    }
     pub fn project(mut self, step: &'s Step) -> Self {
+        if let Some((first, own)) = self.behind.take() {
+            let behind = Some((first, own.project(step).into()));
+            return Self {
+                behind,
+                ..self.project(step)
+            };
+        }
         match (self.source, step) {
             (Source::Missing, _) => return self,
             (Source::Column(v), Step::Field(key)) if self.steps.is_empty() => {
@@ -57,7 +78,14 @@ impl<'s, 'a> Reader<'s, 'a> {
         self.steps.push((step, Cell::default()));
         self
     }
+    /// The source, if its rows are read as they are.
+    fn plain(&self) -> Option<Source<'s, 'a>> {
+        (self.steps.is_empty() && self.behind.is_none()).then_some(self.source)
+    }
     pub fn len(&self) -> usize {
+        if let Some((first, own)) = &self.behind {
+            return first + own.len();
+        }
         match self.source {
             Source::Missing => 0,
             Source::Column(v) => v.len(),
@@ -83,6 +111,9 @@ impl<'s, 'a> Reader<'s, 'a> {
     }
     #[inline]
     pub(super) fn at(&self, row: usize) -> ValueRef<'a> {
+        if let Some((first, own)) = self.behind.as_ref().filter(|v| row >= v.0) {
+            return own.at(row - first);
+        }
         let cell = match self.source {
             Source::Missing => ValueRef::Missing,
             Source::Column(v) => v.at(row),
@@ -99,16 +130,23 @@ impl<'s, 'a> Reader<'s, 'a> {
         'a: 's,
     {
         match self.source {
-            Source::Slot(data, s) => self.descend(data.observe(s, row)),
+            Source::Slot(data, s) if self.behind.as_ref().is_none_or(|v| row < v.0) => {
+                self.descend(data.observe(s, row))
+            }
             _ => self.at(row),
         }
     }
     /// Decided once for the whole column where its type allows it.
     pub fn kinds(&self, rows: &[usize]) -> Kinds {
-        let known = match self.source {
-            _ if !self.steps.is_empty() => None,
-            Source::Slot(data, s) => data.kinds(s, rows),
-            Source::Missing => Some(Kinds::MISSING),
+        let known = match self.plain() {
+            None => None,
+            Some(Source::Slot(data, s)) => data.kinds(s, rows),
+            Some(Source::Missing) => Some(Kinds::MISSING),
+            Some(Source::Column(v)) if v.whole().is_none() => {
+                let mut places = vec![];
+                v.selection().compose(rows, &mut places);
+                v.base().kinds(&places)
+            }
             _ => self.direct().and_then(|c| c.kinds(rows)),
         };
         known.unwrap_or_else(|| rows.iter().map(|&r| self.observe(r).kind()).collect())
@@ -118,20 +156,18 @@ impl<'s, 'a> Reader<'s, 'a> {
     }
     /// A record on every row, whatever its fields hold.
     pub fn scoped(&self) -> bool {
-        self.steps.is_empty()
-            && match self.source {
-                Source::Slot(data, s) => data.scoped(s),
-                source => {
-                    matches!(source, Source::Column(v) if matches!(v.whole(), Some(Column::Struct(_))))
-                }
-            }
+        self.plain().is_some_and(|source| match source {
+            Source::Slot(data, s) => data.scoped(s),
+            Source::Column(v) => matches!(v.whole(), Some(Column::Struct(_))),
+            _ => false,
+        })
     }
     pub fn records(&self, rows: &[usize]) -> bool {
         self.scoped() || self.kinds(rows) == Kinds::RECORD
     }
     /// The rows which hold a record without a null field.
     pub(super) fn dense<'r>(&self, mut rows: Cow<'r, [usize]>) -> Cow<'r, [usize]> {
-        if let (Source::Column(v), []) = (self.source, &*self.steps)
+        if let Some(Source::Column(v)) = self.plain()
             && let Column::Struct(c) = v.base()
             && self.kinds(&rows) == Kinds::RECORD
         {
@@ -161,8 +197,7 @@ impl<'s, 'a> Reader<'s, 'a> {
     where
         'a: 's,
     {
-        match self.source {
-            _ if !self.steps.is_empty() => None,
+        match self.plain()? {
             Source::Column(v) => v.whole(),
             Source::Output(out) => Some(out.column()),
             Source::Missing | Source::Slot(..) => None,
@@ -172,8 +207,7 @@ impl<'s, 'a> Reader<'s, 'a> {
     where
         'a: 's,
     {
-        match self.source {
-            _ if !self.steps.is_empty() => None,
+        match self.plain()? {
             Source::Missing => Some((Column::Refs(&[]).into(), vec![])),
             Source::Slot(data, s) => data.patches(s),
             _ => Some((self.view()?, vec![])),
@@ -184,8 +218,7 @@ impl<'s, 'a> Reader<'s, 'a> {
     where
         'a: 's,
     {
-        match self.source {
-            _ if !self.steps.is_empty() => None,
+        match self.plain()? {
             Source::Column(v) => Some(v),
             Source::Output(out) => Some(out.column().into()),
             Source::Missing | Source::Slot(..) => None,
@@ -193,8 +226,8 @@ impl<'s, 'a> Reader<'s, 'a> {
     }
     /// The distinct values of a column which repeats them, if known.
     pub fn entries(&self) -> Option<Column<'a>> {
-        match self.source {
-            Source::Column(v) if self.steps.is_empty() => match (v.base(), v.whole()) {
+        match self.plain()? {
+            Source::Column(v) => match (v.base(), v.whole()) {
                 (Column::Dictionary(_, entries), _) => Some(*entries),
                 (column, None) => Some(column),
                 _ => None,
@@ -220,8 +253,7 @@ impl<'s, 'a> Reader<'s, 'a> {
     where
         'a: 's,
     {
-        match self.source {
-            _ if !self.steps.is_empty() => None,
+        match self.plain()? {
             Source::Missing => None,
             Source::Column(v) => Some(v.base().lists()?.of(v.selection())),
             Source::Output(out) => out.item_lists(),
@@ -229,8 +261,8 @@ impl<'s, 'a> Reader<'s, 'a> {
         }
     }
     pub fn element(&self, row: usize, i: usize) -> Option<ValueRef<'a>> {
-        match self.source {
-            Source::Slot(data, s) if self.steps.is_empty() => data.element(s, row, i),
+        match self.plain()? {
+            Source::Slot(data, s) => data.element(s, row, i),
             _ => None,
         }
     }

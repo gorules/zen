@@ -536,8 +536,9 @@ impl<'a> Column<'a> {
                 false => Some([gap, v.kinds(&held)?].into_iter().collect()),
             }
         };
+        let len = self.len();
         match self {
-            _ if rows.iter().any(|&r| r >= self.len()) => None,
+            _ if rows.iter().any(|&r| r >= len) => None,
             Self::Struct(_) => Some(Kinds::RECORD),
             Self::Utf8(..) => Some(Kinds::SCALAR),
             Self::Refs(v) => Some(rows.iter().map(|&r| v[r].kind()).collect()),

@@ -163,11 +163,16 @@ impl Op {
                 _ => Self::Read(random.0),
             },
             18..=20 => {
+                let item = *random.pick(&scopes[1..]);
                 let each = Each {
                     list: near(random, &all),
                     rows: random.rows(),
-                    item: *random.pick(&scopes[1..]),
-                    result: *random.pick(&all),
+                    item,
+                    result: if random.one(2) {
+                        item
+                    } else {
+                        *random.pick(&all)
+                    },
                     target: slot,
                 };
                 recent.extend([each.item, each.result]);
@@ -196,6 +201,20 @@ impl Op {
         let mut ops = vec![];
         for _ in 0..1 + random.below(most) {
             let op = Self::random(random, slots, recent, depth);
+            if let Self::Each(each, _) = &op
+                && random.one(2)
+            {
+                let again = Each {
+                    list: each.target,
+                    rows: random.rows(),
+                    item: each.result,
+                    ..each.clone()
+                };
+                ops.push(op);
+                let inner = Self::several(random, slots, recent, 2, 4);
+                ops.push(Self::Each(again, inner));
+                continue;
+            }
             let Self::Member(list, item) = op else {
                 ops.push(op);
                 continue;
@@ -678,22 +697,30 @@ impl<'a> State<'a> {
             .filter(|v| full && v.2 == item)
             .is_some();
         let domain = self.model.domain(list).filter(|_| lent);
+        let items = |v: Lists| matches!(v.items(), Lent::Stored(_, slot) if slot == item);
+        let computed = !lent && self.data.lists(list).is_some_and(items);
+        let picks = self.model.picks(list, &rows).filter(|_| computed);
+        (picks.is_some() || !computed).then_some(())?;
         let (offsets, items) = V::spread(&values);
         let (mut data, mut model) = (self.spare(), Model::new(slots, items.len()));
         if let Some(d) = domain {
             self.data.exchange_list(list, &mut data);
             std::mem::swap(&mut model, &mut self.model.domains[d].model)
         } else {
-            let spread = self.data.spread(list, rows.iter().copied(), &mut data);
+            let spread = self.data.spread(list, &rows, false);
             let bare = values.iter().filter(|v| v.kind() != Kinds::LIST).count();
             assert_eq!(
-                (&spread.0, spread.2.len()),
+                (&spread.offsets, spread.absent.len()),
                 (&offsets, bare),
                 "spread {list:?}"
             );
             data.clear(items.len());
-            data.adopt(item, spread.1);
-            model.set(item, items.into_iter().map(Base::Value).collect())
+            data.adopt(item, &self.data, list, spread);
+            let from = picks.map(|(d, picks)| (&self.model.domains[d].model, picks));
+            match from.filter(|(from, _)| from.shared.is_none()) {
+                Some((from, picks)) => model = from.select(&picks),
+                None => model.set(item, items.into_iter().map(Base::Value).collect()),
+            }
         }
         self.enter(&mut data, &mut model, lent || self.model.locked, ops);
         let all: Vec<_> = (0..model.rows).collect();
@@ -738,20 +765,20 @@ impl<'a> State<'a> {
     fn member(&mut self, source: Slot, item: Slot, mut values: Vec<V>) -> Option<()> {
         let (n, slots) = (self.model.rows, self.model.slots);
         let mut data = self.spare();
-        let (offsets, mut table, mut absent) = self.data.spread(source, 0..n, &mut data);
+        let spread = self.data.spread(source, &(0..n).collect::<Vec<_>>(), true);
+        let (offsets, mut absent) = (spread.offsets.clone(), spread.absent.clone());
         let (expected, mut items) = V::spread(&values);
         assert_eq!(offsets, expected, "spread {source:?}");
         let mut parents = Column::parents(&offsets, 0..n);
         let singles = absent.iter_mut().filter(|(_, v)| v.is_record());
         let mut singles: Vec<_> = singles.collect();
-        for (r, v) in &singles {
-            table.push(v.clone());
+        for (r, _) in &singles {
             items.push(values[*r].clone());
             parents.push(*r)
         }
         (!items.is_empty()).then_some(())?;
         data.clear(items.len());
-        data.adopt(item, table);
+        data.adopt(item, &self.data, source, spread);
         data.share(item);
         let mut model = Model::new(slots, items.len());
         model.set(item, items.into_iter().map(Base::Value).collect());
@@ -930,8 +957,9 @@ fn cell<'s>(
                             same("lists", s, r, V::List(items.collect()), v)
                         }
                         None => {
-                            let own = !lists.regular() || v.kind() != Kinds::LIST;
-                            assert!(own, "list of {s:?} row {r}")
+                            let own = lists.missing().any(|row| row == r);
+                            let own = own || reader.view().is_some_and(|v| v.whole().is_none());
+                            assert!(own || v.kind() != Kinds::LIST, "list of {s:?} row {r}")
                         }
                     }
                     if let Some(offsets) = lists.whole(data.len()) {

@@ -1,9 +1,10 @@
 mod support;
 
+use rust_decimal::Decimal;
 use serde_json::json;
 use support::Place;
 use zen_expression::lane::rows::{ByRow, BySlot};
-use zen_expression::{compile_expression, lane::*};
+use zen_expression::{compile_expression, lane::*, Variable};
 
 #[test]
 fn linked_selection_and_conditional_publication() {
@@ -599,6 +600,130 @@ fn computed_keys_and_flat_maps_run_per_column() {
                 .map_or_else(|| Ok(json!(out.at(i).materialize())), |_| Err(()));
             let expected = v1.evaluate(row.into()).map(|v| json!(v)).map_err(|_| ());
             assert_eq!(got, expected, "{src} at {i}");
+        }
+    }
+}
+
+#[test]
+fn a_row_without_a_list_leaves_the_others_in_their_column() {
+    let mut slots = Slots::new();
+    let interval = Program::standard("[2..4]").unwrap();
+    let interval = interval.evaluate(View::from(&json!(null))).unwrap();
+    let own = [
+        json!([7, 8]).into(),
+        json!([]).into(),
+        interval,
+        json!({"a": 1}).into(),
+        json!("text").into(),
+        json!(5).into(),
+        Variable::Null,
+    ];
+    let sources = [
+        "sum(map(items, # * k))",
+        "map(items, # + k)",
+        "[count(items, # > 2), some(items, # == 8), all(items, # > 0)]",
+        "map(filter(items, # > 2), # * 2)",
+        "filter(items, # > k)",
+        "flatMap(items, [#, k])",
+        "on ? sum(map(items, #)) : 0",
+        "t = 0; [map(items, (t = t + #; t)), t]",
+        "last = 0; [map(items, (last = #; 1)), last]",
+        "map(items, map(items, # * 2))",
+    ];
+    let programs = sources.map(|src| Place(&mut slots, Slot::ROOT).standard(src));
+    let [items, on, k] = ["items", "on", "k"].map(|name| slots.intern(name));
+    let item = slots.scope();
+    let mut state = 11usize;
+    for round in 0..200 {
+        let mut random = |n: usize| {
+            state = state.wrapping_mul(0x5851F42D4C957F2D).wrapping_add(77);
+            (state >> 33) % n
+        };
+        let decimals = random(2) == 0;
+        let n = 1 + random(12);
+        let mut ends = vec![0];
+        ends.extend((0..n).scan(0, |end, _| {
+            *end += random(4);
+            Some(*end)
+        }));
+        let mut child = Output::new();
+        child.collect_typed(ends[n], |i| {
+            let scale = u32::from(decimals && i % 3 == 0);
+            ValueRef::Number(Decimal::new(random(90) as i64, scale))
+        });
+        let list = |r: usize| (ends[r]..ends[r + 1]).map(|i| child.at(i).materialize());
+        let mut rows: Vec<_> = (0..n)
+            .map(|r| Variable::from_array(list(r).collect()))
+            .collect();
+        let mut odd = vec![];
+        for (r, row) in rows.iter_mut().enumerate() {
+            if random(4) == 0 {
+                *row = own[random(own.len())].clone();
+                odd.push(r)
+            }
+        }
+        let flags: Vec<_> = (0..n).map(|r| r % 3 != 1).collect();
+        let factors: Vec<_> = (0..n as i64).collect();
+        let bind = |data: &mut Storage| {
+            data.bind(on, Column::Bool(Box::leak(flags.clone().into())));
+            data.bind(k, Column::I64(Box::leak(factors.clone().into())))
+        };
+        let lists = || {
+            let mut out = Output::new();
+            let target = out.lists(&ends);
+            target.collect_typed(ends[n], |i| child.at(i));
+            out
+        };
+        let mut plain = Storage::new(&slots, n);
+        bind(&mut plain);
+        plain.write(items, &(0..n).collect::<Vec<_>>(), |_, r| {
+            rows[r].clone().into()
+        });
+        let mut column = Storage::new(&slots, n);
+        bind(&mut column);
+        let mut out = lists();
+        odd.iter()
+            .for_each(|&r| out.replace(r, rows[r].clone().into()));
+        column.set(items, out);
+        let mut published = Storage::new(&slots, n);
+        bind(&mut published);
+        let mut ends = ends.clone();
+        let held: Vec<_> = (0..n)
+            .filter(|r| !odd.contains(r))
+            .flat_map(|r| ends[r]..ends[r + 1])
+            .collect();
+        for &r in &odd {
+            let len = ends[r + 1] - ends[r];
+            ends[r + 1..].iter_mut().for_each(|end| *end -= len)
+        }
+        let mut data = Storage::new(&slots, held.len());
+        data.write(item, &(0..held.len()).collect::<Vec<_>>(), |_, i| {
+            child.at(held[i])
+        });
+        published.publish_list(items, ends, &mut data, item);
+        let absent = odd.iter().map(|&r| (r, rows[r].clone().into()));
+        published.list_exceptions(items, absent.collect());
+        let picked: Vec<_> = (0..n).rev().filter(|_| random(3) > 0).collect();
+        for (src, program) in sources.iter().zip(&programs) {
+            for picks in [None, Some(&picked[..])] {
+                let answers = |data: &Storage| {
+                    let bound = program.link(data);
+                    let bound = match picks {
+                        Some(picks) => bound.select(picks),
+                        None => bound,
+                    };
+                    let (mut vm, mut out) = (Runner::new(), Output::new());
+                    vm.run(&bound, &mut out);
+                    let row = |i| match vm.error(i) {
+                        Some(e) => e.to_string(),
+                        None => out.at(i).materialize().to_string(),
+                    };
+                    (0..bound.len()).map(row).collect::<Vec<_>>()
+                };
+                let expected = answers(&plain);
+                assert_eq!(answers(&column), expected, "{src}, round {round}, {rows:?}");
+                assert_eq!(answers(&published), expected, "{src} published, {round}")
+            }
         }
     }
 }

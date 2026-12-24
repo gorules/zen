@@ -1045,6 +1045,97 @@ async fn loops_read_the_lists_before_them() {
 }
 
 #[tokio::test]
+async fn some_rows_loop_over_computed_lists_like_v1() {
+    for seed in Random::seeds(400) {
+        let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut nodes = vec![Case::node("n0", "inputNode", json!({}))];
+        let mut edges = vec![];
+        for i in 1..4 + random.below(4) {
+            let id = format!("n{i}");
+            let (key, other) = (
+                random.pick(&["p", "q", "r.s", "r"]),
+                random.pick(&["q", "v"]),
+            );
+            let cell = random.pick(&[
+                "p",
+                "(q ?? 1) * 2",
+                "p + -(q ?? 0)",
+                "r ?? 5",
+                "{s: p}",
+                "[p, q]",
+                "sum(map([p, 0.5, -3], # * 2))",
+                "10 / p",
+                "t = p; t = t + 1; t",
+            ]);
+            let place = json!({"executionMode": "loop", "inputField": "items",
+                "outputPath": random.pick(&["items", "items", "items", "other"]),
+                "passThrough": random.below(4) > 0});
+            let mut node = match random.below(8) {
+                0..=2 => {
+                    let test = random.pick(&["on", "k > 1", "k < 4", "len(items) > 1"]);
+                    Case::switch(&id, "first", &[test])
+                }
+                3 => Case::expression(
+                    &id,
+                    random.pick(&[
+                        "sum(map(items, #.p ?? 0))",
+                        "t = 0; [map(items, (t = t + (#.p ?? 1); t)), t]",
+                        "[items, len(items)]",
+                    ]),
+                ),
+                4 => {
+                    let rules = [("> 1", cell), ("", "1")]
+                        .map(|(test, cell)| json!({"_id": test, "a": test, "b": cell}));
+                    let column = |id: &str, field| json!({"id": id, "name": id, "field": field});
+                    let content = json!({"hitPolicy": "first", "rules": rules,
+                        "inputs": [column("a", "p")], "outputs": [column("b", key)]});
+                    Case::node(&id, "decisionTableNode", content)
+                }
+                _ => {
+                    let fields = [(key, cell), (other, "p")]
+                        .map(|(key, value)| json!({"id": key, "key": key, "value": value}));
+                    Case::node(&id, "expressionNode", json!({"expressions": fields}))
+                }
+            };
+            if node["type"] != "switchNode" && node["content"]["passThrough"].is_null() {
+                let content = node["content"].as_object_mut().unwrap();
+                content.extend(place.as_object().unwrap().clone())
+            }
+            let arm = (nodes.last().unwrap())["type"] == "switchNode";
+            edges.push(Case::edge(&format!("n{}", i - 1), &id, arm.then_some(0)));
+            nodes.push(node)
+        }
+        let long = random.below(9);
+        let mut item = |i: usize| match random.below(9) {
+            0 => json!({"p": null, "q": i}),
+            1 => json!({"q": 2.5, "r": {"s": 1}}),
+            _ => json!({"p": random.below(4), "q": random.below(30) as f64 / 10.0}),
+        };
+        let mut rows = vec![];
+        for k in 0..9 {
+            let size = if k == long { 40 } else { k * 7 % 5 };
+            let items = (0..size).map(&mut item).collect::<Value>();
+            rows.push(json!({"on": k % 2 == 0, "k": k, "items": items}))
+        }
+        let odd = [
+            json!(5),
+            json!(null),
+            json!({"p": 1}),
+            json!("a"),
+            json!([]),
+        ];
+        if seed % 3 == 0 {
+            rows[4]["items"] = odd[seed as usize % 5].clone();
+            rows[seed as usize % 9]["items"] = odd[seed as usize / 5 % 5].clone()
+        }
+        if seed % 7 == 0 {
+            rows[2].as_object_mut().unwrap().remove("items");
+        }
+        Case::agrees(json!({"nodes": nodes, "edges": edges}), &rows).await
+    }
+}
+
+#[tokio::test]
 async fn members_draw_in_turn() {
     let settings = lane::RuntimeOptions {
         seed: Some(42),

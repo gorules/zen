@@ -34,11 +34,15 @@ pub(super) trait Enclosing<'a> {
 struct Outer<'p, 'a> {
     rows: &'p dyn Enclosing<'a>,
     offsets: &'p [usize],
-    parents: OnceCell<Vec<usize>>,
+    parents: OnceCell<Cow<'p, [usize]>>,
 }
 impl Outer<'_, '_> {
+    fn parents(&self) -> &[usize] {
+        let parents = || Column::parents(self.offsets, 0..).into();
+        self.parents.get_or_init(parents)
+    }
     fn parent(&self, item: usize) -> usize {
-        (self.parents).get_or_init(|| Column::parents(self.offsets, 0..))[item]
+        self.parents()[item]
     }
 }
 
@@ -131,14 +135,27 @@ impl<'p, 'a> Bound<'p, 'a> {
     pub(super) fn item(&self, row: usize) -> Cell<'a> {
         self.base().at(self.physical(row))
     }
-    pub(super) fn within(mut self, rows: &'p dyn Enclosing<'a>, offsets: &'p [usize]) -> Self {
+    pub(super) fn within(self, rows: &'p dyn Enclosing<'a>, offsets: &'p [usize]) -> Self {
         let parents = OnceCell::new();
-        self.outer = Some(Outer {
+        let outer = Some(Outer {
             rows,
             offsets,
             parents,
         });
-        self
+        Self { outer, ..self }
+    }
+    /// As above, for items which are given with their rows.
+    pub(super) fn below(self, rows: &'p dyn Enclosing<'a>, parents: &'p [usize]) -> Self {
+        let parents = Cow::Borrowed(parents).into();
+        let outer = Some(Outer {
+            rows,
+            offsets: &[],
+            parents,
+        });
+        Self { outer, ..self }
+    }
+    pub(super) fn parents(&self) -> &[usize] {
+        self.outer.as_ref().map_or(&[], Outer::parents)
     }
     fn outer(&self, s: Read) -> Option<&Outer<'p, 'a>> {
         let outer = self.outer.as_ref()?;

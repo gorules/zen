@@ -1027,3 +1027,56 @@ fn a_used_runner_works_like_a_new_one() {
         );
     }
 }
+
+#[test]
+fn sums_keep_the_digits_and_scale_of_adding_one_at_a_time() {
+    let digits = [0, 1, 25, 1 << 40, i64::MAX];
+    let mut cells: Vec<_> = [0, 1, 4, 28]
+        .into_iter()
+        .flat_map(|scale| digits.map(|v| [v, -v].map(|v| Decimal::new(v, scale))))
+        .flatten()
+        .collect();
+    cells.extend([Decimal::MAX, Decimal::MIN]);
+    let n = cells.len();
+    let items: Vec<_> = (0..n * n * n)
+        .flat_map(|i| [i / n / n, i / n % n, i % n].map(|i| cells[i]))
+        .collect();
+    for size in [3, 7, 64] {
+        let ends: Vec<_> = (0..=items.len() / size).map(|r| r * size).collect();
+        let column = Column::Decimal(&items);
+        let rows = Columns::new(ends.len() - 1).with("items", Column::List(&ends, &column));
+        for source in ["sum(items)", "sum(map(items, #))", "sum(map(items, -#))"] {
+            let v1 = compile_expression(source).unwrap();
+            let program = Program::standard(source).unwrap();
+            let (mut vm, mut out) = (Runner::new(), Output::new());
+            vm.run(&program.bind(&rows), &mut out);
+            for (r, list) in items.chunks_exact(size).enumerate() {
+                let list = list.iter().map(|v| Variable::Number(*v)).collect();
+                let row = Variable::empty_object();
+                row.dot_insert("items", Variable::from_array(list));
+                let expected = v1.evaluate(row).map(|v| v.to_string());
+                let got = match vm.error(r) {
+                    Some(e) => Err(e.to_string()),
+                    None => Ok(out.at(r).materialize().to_string()),
+                };
+                assert_eq!(got, expected.map_err(|e| e.to_string()), "{source} {r}")
+            }
+        }
+    }
+    let edges = [i64::MAX, i64::MIN, 1 << 31, -(1 << 31), -1, 0, 1];
+    let items: Vec<_> = (0..7usize.pow(4))
+        .flat_map(|i| [1, 7, 49, 343].map(|k| edges[i / k % 7]))
+        .collect();
+    let ends: Vec<_> = (0..=items.len() / 4).map(|r| r * 4).collect();
+    let column = Column::I64(&items);
+    let rows = Columns::new(ends.len() - 1).with("items", Column::List(&ends, &column));
+    let mut out = Output::new();
+    Runner::new().run(
+        &Program::standard("sum(items)").unwrap().bind(&rows),
+        &mut out,
+    );
+    for (r, list) in items.chunks_exact(4).enumerate() {
+        let sum = list.iter().map(|&v| Decimal::from(v)).sum::<Decimal>();
+        assert_eq!(out.at(r).number(), Some(sum), "{list:?}")
+    }
+}

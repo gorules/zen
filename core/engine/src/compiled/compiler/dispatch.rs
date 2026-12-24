@@ -1,115 +1,99 @@
 use super::*;
 use rust_decimal::{prelude::ToPrimitive, Decimal};
-use std::{borrow::Cow, collections::BTreeMap};
+use std::collections::BTreeMap;
 
 pub(in crate::compiled) struct Dispatch {
     pub addresses: Vec<Address>,
     pub residual: Vec<u64>,
-    pub settled: Vec<bool>,
+    settled: Vec<bool>,
     pub lazy: bool,
-    pub single: bool,
-    grid: Option<Verdicts>,
+    single: bool,
+    /// What small tables hit for every combination of classes, unless a test
+    /// or a cell is left to run.
+    grid: Vec<Option<Hits>>,
 }
-#[derive(Clone)]
-pub(in crate::compiled) struct Verdicts {
-    width: usize,
-    words: Vec<(u64, u64)>,
-    pub hits: Vec<Hit>,
-}
-#[derive(Clone, Copy, PartialEq)]
-pub(in crate::compiled) enum Hit {
-    Miss,
-    Case(usize),
-    Undecided,
-}
-impl Verdicts {
-    fn words(&self, i: usize) -> &[(u64, u64)] {
-        &self.words[i * self.width..(i + 1) * self.width]
-    }
-    pub fn exact(&self, i: usize) -> bool {
-        self.words(i).iter().all(|(_, open)| *open == 0)
-    }
-}
+pub(in crate::compiled) type Hits = smallvec::SmallVec<[usize; 1]>;
 impl Dispatch {
     const GRID: usize = 4096;
 
-    fn tabulate(&mut self) {
+    fn tabulate(&mut self, s: &Switch) {
         let mut size = 1usize;
         for address in &mut self.addresses {
             address.stride = size;
             size = size.saturating_mul(address.marks.len())
         }
-        if size.saturating_mul(self.residual.len()) <= Self::GRID {
-            let classes = |a: &Address| (0..size).map(|i| i / a.stride % a.marks.len()).collect();
-            self.grid = Some(self.combine(&self.addresses.iter().map(classes).collect::<Vec<_>>()))
+        if size.saturating_mul(self.residual.len()) > Self::GRID {
+            return;
         }
+        let answer = |cell| {
+            let place = |a: &Address| cell / a.stride % a.marks.len();
+            let (mut hits, mut open) = (Hits::new(), false);
+            let class = |i: usize| place(&self.addresses[i]);
+            self.decide(s, class, &mut hits, |_, _| open = true);
+            Some(hits).filter(|_| !open)
+        };
+        self.grid = (0..size).map(answer).collect()
     }
-    fn combine(&self, found: &[Vec<usize>]) -> Verdicts {
-        let width = self.residual.len();
-        let mut words = vec![(!0, 0); found[0].len() * width];
-        // A test that may fail holds back the rest of its own cell. Another
-        // cell can still rule the case out.
-        let mut held = vec![0; words.len()];
-        let mut column = 0;
-        for (address, classes) in self.addresses.iter().zip(found) {
-            if std::mem::replace(&mut column, address.column) != address.column {
-                held.fill(0)
+    /// Add the cases that a row of these classes hits up to the first with a
+    /// test or a cell left to run. From there on, name those it can still hit
+    /// and whether they have to be tested.
+    pub fn decide(
+        &self,
+        s: &Switch,
+        class: impl Fn(usize) -> usize,
+        hits: &mut Hits,
+        mut open: impl FnMut(usize, bool),
+    ) {
+        if !self.grid.is_empty() {
+            let all = self.addresses.iter().enumerate();
+            let cell = all.fold(0, |cell, (i, a)| cell + class(i) * a.stride);
+            if let Some(found) = &self.grid[cell] {
+                return found.iter().for_each(|&case| hits.push(case));
             }
-            let rows = words
-                .chunks_exact_mut(width)
-                .zip(held.chunks_exact_mut(width));
-            for ((words, held), &class) in rows.zip(classes) {
-                let sets = address.sets(class);
-                for (((live, open), held), (pass, unknown)) in words.iter_mut().zip(held).zip(sets)
-                {
-                    *live &= pass | unknown | *held;
-                    *held |= unknown;
-                    *open |= unknown;
+        }
+        // The address with the fewest cases left leads. Only the first one of a
+        // cell rules out whatever it does not pass.
+        let all = &self.addresses;
+        let first = |&i: &usize| i == 0 || all[i - 1].column != all[i].column;
+        let reach = |&i: &usize| all[i].marks[class(i)].len() + all[i].loose.len();
+        let lead = (0..all.len()).filter(first).min_by_key(reach);
+        let lead = lead.expect("an address");
+        let mut direct = true;
+        for w in all[lead].words(class(lead)) {
+            // A test that may fail holds back the rest of its own cell. Another
+            // cell can still rule the case out.
+            let (mut live, mut unknown, mut held, mut column) = (!0, self.residual[w], 0, 0);
+            for (i, address) in all.iter().enumerate() {
+                if std::mem::replace(&mut column, address.column) != address.column {
+                    held = 0
+                }
+                let (pass, failing) = address.at(w, class(i));
+                live &= pass | failing | held;
+                held |= failing;
+                unknown |= failing;
+                if live == 0 {
+                    break;
+                }
+            }
+            for bit in Bits(live) {
+                let case = w * 64 + bit;
+                let sure = unknown >> bit & 1 == 0;
+                let last = sure && self.settled[case];
+                direct &= last;
+                match direct {
+                    true => hits.push(case),
+                    false => open(case, !sure),
+                }
+                if last && self.single || direct && s.satisfied(hits) {
+                    return;
                 }
             }
         }
-        let hits = words.chunks_exact(width).map(|row| self.hit(row)).collect();
-        Verdicts { width, words, hits }
     }
-    fn hit(&self, words: &[(u64, u64)]) -> Hit {
-        let Some(w) = words.iter().position(|(live, _)| *live != 0) else {
-            return Hit::Miss;
-        };
-        let (live, open) = words[w];
-        let bit = live.trailing_zeros() as usize;
-        let case = w * 64 + bit;
-        let sure = (open | self.residual[w]) >> bit & 1 == 0;
-        match sure && self.single && self.settled[case] {
-            true => Hit::Case(case),
-            false => Hit::Undecided,
-        }
-    }
-    pub fn resolve(&self, found: &[Vec<usize>]) -> (Cow<'_, Verdicts>, Vec<usize>) {
-        let n = found[0].len();
-        let Some(grid) = &self.grid else {
-            return (Cow::Owned(self.combine(found)), (0..n).collect());
-        };
-        let mut cells = vec![0; n];
-        for (address, classes) in self.addresses.iter().zip(found) {
-            for (cell, class) in cells.iter_mut().zip(classes) {
-                *cell += class * address.stride
-            }
-        }
-        (Cow::Borrowed(grid), cells)
-    }
-    /// The cases a row can still hit, and whether no test of them is left.
-    pub fn open<'v>(
-        &'v self,
-        verdicts: &'v Verdicts,
-        i: usize,
-        whole: bool,
-    ) -> impl Iterator<Item = (usize, bool)> + 'v {
-        let words = verdicts.words(i).iter().zip(&self.residual).enumerate();
-        let cases = words.flat_map(move |(w, (&(live, open), residual))| {
-            let live = if whole { !0 } else { live };
-            Bits(live).map(move |bit| (w * 64 + bit, !whole && (open | residual) >> bit & 1 == 0))
-        });
-        cases.take_while(|&(case, _)| case < self.settled.len())
+    /// Whether the classes answer all tests of the addresses.
+    pub fn exact(&self, class: impl Fn(usize) -> usize) -> bool {
+        let sure = |(i, a): (usize, &Address)| a.marks[class(i)].iter().all(|m| m.open == 0);
+        self.addresses.iter().enumerate().all(sure)
     }
 }
 struct Bits(u64);
@@ -134,7 +118,9 @@ pub(in crate::compiled) struct Address {
     pub column: usize,
     pub classes: Classes,
     stride: usize,
+    /// The cases without a test here, and the words which have any.
     untested: Vec<u64>,
+    loose: Vec<usize>,
     marks: Vec<Vec<Mark>>,
 }
 #[derive(Clone, Copy)]
@@ -225,17 +211,32 @@ impl Classes {
     }
 }
 impl Address {
-    pub fn sets(&self, class: usize) -> impl Iterator<Item = (u64, u64)> + '_ {
-        let mut marks = self.marks[class].iter().peekable();
-        (self.untested.iter().enumerate()).map(move |(word, untested)| {
-            let mark = marks.next_if(|mark| mark.word == word);
-            mark.map_or((*untested, 0), |mark| (mark.pass, mark.open))
+    fn at(&self, word: usize, class: usize) -> (u64, u64) {
+        let marks = &self.marks[class];
+        let near = marks.get(word).filter(|mark| mark.word == word);
+        let mark = near.or_else(|| {
+            let found = marks.binary_search_by_key(&word, |mark| mark.word);
+            found.ok().map(|i| &marks[i])
+        });
+        mark.map_or((self.untested[word], 0), |mark| (mark.pass, mark.open))
+    }
+    /// The words with a case that a class can hit.
+    fn words(&self, class: usize) -> impl Iterator<Item = usize> + '_ {
+        let (marks, loose) = (&self.marks[class], &self.loose);
+        let (mut i, mut j) = (0, 0);
+        std::iter::from_fn(move || {
+            let mark = marks.get(i).map_or(usize::MAX, |mark| mark.word);
+            let free = loose.get(j).map_or(usize::MAX, |&word| word);
+            let word = mark.min(free);
+            i += (mark == word) as usize;
+            j += (free == word) as usize;
+            Some(word).filter(|&word| word != usize::MAX)
         })
     }
     /// The cases with a test that this class does not pass.
     pub fn failed(&self, class: usize) -> impl Iterator<Item = usize> + '_ {
-        let sets = self.sets(class).enumerate();
-        sets.flat_map(|(w, (pass, _))| Bits(!pass).map(move |bit| w * 64 + bit))
+        let failed = move |w| Bits(!self.at(w, class).0).map(move |bit| w * 64 + bit);
+        (0..self.untested.len()).flat_map(failed)
     }
     fn build(subject: Subject, column: usize, rules: &[Rule], cases: usize) -> Self {
         let mut classes = Classes::default();
@@ -309,6 +310,7 @@ impl Address {
             column,
             classes,
             stride: 1,
+            loose: (0..untested.len()).filter(|&w| untested[w] != 0).collect(),
             untested,
             marks,
         }
@@ -380,10 +382,10 @@ impl Compiler {
             residual,
             single: matches!(s.mode, Mode::First | Mode::Route | Mode::Match)
                 && !s.outputs.iter().any(|f| f.collect),
-            grid: None,
+            grid: vec![],
         };
-        dispatch.tabulate();
-        s.dispatch = Some(Box::new(dispatch));
+        dispatch.tabulate(s);
+        s.dispatch = Some(Box::new(dispatch))
     }
     pub(super) fn chained(&self, s: &Switch) -> bool {
         let within = |a: Slot, b: Slot| self.slots.ancestors(a).any(|s| s == b);

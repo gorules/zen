@@ -347,3 +347,13 @@ async fn whole_results_which_are_equal_keep_their_nulls() {
     let nodes = nodes("a == null ? null : 5");
     differ(&[("main", joined, nodes)], &rows, &old, &new).await;
 }
+
+#[tokio::test]
+async fn a_loop_keeps_a_record_whose_only_field_is_null() {
+    let each = json!({"inputField":"items","executionMode":"loop","passThrough":true,"outputPath":"items"});
+    let rows = [json!({"items":[{"p":null},{"p":1}]})];
+    let expected = [json!({"items":[{"p":null,"r":{"s":null}},{"p":1,"r":{"s":1}}]})];
+    let first = sets("n0", each.clone(), &[("r.s", "p")]);
+    let nodes = vec![first, sets("n1", each, &[("r", "r ?? 5")])];
+    agree(&[("main", "i>n0 n0>n1 n1>o", nodes)], &rows, &expected).await;
+}

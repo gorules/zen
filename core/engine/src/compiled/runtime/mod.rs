@@ -17,6 +17,7 @@ use crate::policy::EvaluationError as PolicyError;
 use matching::Picks;
 use paths::Paths;
 use record::{Executions, Items, Note, Notes};
+use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::ops::Range;
 use std::rc::Rc;
@@ -42,6 +43,51 @@ struct Context<'s> {
     realms: &'s mut javascript::Realms,
     metrics: Option<&'s mut Diagnostics>,
     journal: Option<&'s mut Journal>,
+}
+
+/// A value for each row from the first to the last of some rows in order.
+#[derive(Default, Clone)]
+struct PerRow<T> {
+    first: usize,
+    list: SmallVec<[T; 1]>,
+}
+impl<T: Default + Clone> PerRow<T> {
+    fn over(rows: &[usize]) -> Self {
+        let first = rows.first().map_or(0, |&r| r);
+        let len = rows.last().map_or(0, |&r| r + 1 - first);
+        let list = SmallVec::from_elem(T::default(), len);
+        Self { first, list }
+    }
+    fn cover(&mut self, rows: &[usize]) {
+        let (Some(&first), Some(&last)) = (rows.first(), rows.last()) else {
+            return;
+        };
+        if self.list.is_empty() {
+            self.first = first
+        }
+        let before = self.first.saturating_sub(first);
+        self.list.insert_many(0, vec![T::default(); before]);
+        self.first -= before;
+        let len = self.list.len().max(last + 1 - self.first);
+        self.list.resize_with(len, T::default)
+    }
+    fn get(&self, row: usize) -> Option<&T> {
+        self.list.get(row.checked_sub(self.first)?)
+    }
+    fn get_mut(&mut self, row: usize) -> Option<&mut T> {
+        self.list.get_mut(row.checked_sub(self.first)?)
+    }
+}
+impl<T> std::ops::Index<usize> for PerRow<T> {
+    type Output = T;
+    fn index(&self, row: usize) -> &T {
+        &self.list[row - self.first]
+    }
+}
+impl<T> std::ops::IndexMut<usize> for PerRow<T> {
+    fn index_mut(&mut self, row: usize) -> &mut T {
+        &mut self.list[row - self.first]
+    }
 }
 
 pub(super) struct Frame<'a> {
@@ -204,15 +250,13 @@ impl<'a> Frame<'a> {
         cx: &mut Context,
     ) -> (Box<Self>, Vec<usize>, Vec<usize>, Vec<(usize, Cell<'a>)>) {
         let mut child = self.take_child();
-        let own = rows.iter().copied();
-        let (offsets, mut items, absent) = self.data.spread(list, own, &mut child.data);
+        let mut items = self.data.spread(list, rows, single);
+        let (offsets, absent) = (std::mem::take(&mut items.offsets), items.absent.clone());
         let mut parents = Column::parents(&offsets, rows.iter().copied());
-        for (r, v) in absent.iter().filter(|(_, v)| single && v.is_record()) {
-            items.push(v.clone());
-            parents.push(*r)
-        }
+        let singles = absent.iter().filter(|(_, v)| single && v.is_record());
+        parents.extend(singles.map(|(r, _)| *r));
         child.start_child(self, &parents, cx);
-        child.data.adopt(item, items);
+        child.data.adopt(item, &self.data, list, items);
         (child, offsets, parents, absent)
     }
     /// Take one row for each of these rows of the parent.

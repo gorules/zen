@@ -389,11 +389,14 @@ fn spread_lists_are_lent_or_gathered_alike() {
         (cells, vec![0, 2], vec![0, 2, 3], vec![]),
     ] {
         let mut child = Storage::new(&slots, 0);
-        let spread = data.spread(slot, rows.into_iter(), &mut child);
-        assert_eq!(spread.0, offsets);
-        assert_eq!(spread.2.iter().map(|v| v.0).collect::<Vec<_>>(), absent);
+        let spread = data.spread(slot, &rows, false);
+        assert_eq!(spread.offsets, offsets);
+        assert_eq!(
+            spread.absent.iter().map(|v| v.0).collect::<Vec<_>>(),
+            absent
+        );
         child.clear(3);
-        child.adopt(item, spread.1);
+        child.adopt(item, &data, slot, spread);
         let read = [0, 1, 2].map(|i| child.at(item, i).number().unwrap());
         assert_eq!(read, [1.into(), 2.into(), 3.into()]);
         let lent = child.input(item).is_some();
@@ -403,6 +406,48 @@ fn spread_lists_are_lent_or_gathered_alike() {
         Column::parents(&[0, 2, 2, 3], [4, 5, 6].into_iter()),
         [4, 4, 6]
     );
+}
+
+#[test]
+fn some_items_of_a_computed_list_keep_their_versions() {
+    let mut slots = Slots::new();
+    let lists = slots.intern("lists");
+    let (item, inner) = (slots.scope(), slots.scope());
+    let [a, b, prior] = ["a", "b", "prior"].map(|name| slots.field(item, name));
+    let c = slots.field(a, "c");
+    let mut below = Storage::new(&slots, 3);
+    below.bind(inner, Column::I64(&[7, 8, 9]));
+    let mut items = Storage::new(&slots, 4);
+    let records: Vec<_> = (0..4).map(|i| json!({"a": {"c": i, "d": i}})).collect();
+    items.bind(item, Column::Json(&records));
+    items.write(c, &[0, 1, 2, 3], |_, i| ValueRef::Number((10 * i).into()));
+    let whole = json!({"c": "whole"});
+    items.write(a, &[2], |_, _| (&whole).into());
+    items.publish_list(b, vec![0, 2, 2, 3, 3], &mut below, inner);
+    items.list_exceptions(b, vec![(1, ValueRef::Null), (3, ValueRef::Bool(true))]);
+    items.forward(prior, b);
+    let mut data = Storage::new(&slots, 3);
+    data.publish_list(lists, vec![0, 2, 2, 4], &mut items, item);
+    let expected = |data: &Storage, r| data.at(lists, r).materialize().to_value();
+    for rows in [
+        vec![0, 2],
+        vec![2, 0],
+        vec![2],
+        vec![0, 1],
+        vec![2, 2],
+        vec![1],
+    ] {
+        let spread = data.spread(lists, &rows, false);
+        let offsets = spread.offsets.clone();
+        let mut child = Storage::new(&slots, offsets[rows.len()]);
+        child.adopt(item, &data, lists, spread);
+        assert!(child.is_empty() || child.lists(b).is_some());
+        for (k, &r) in rows.iter().enumerate() {
+            let read = (offsets[k]..offsets[k + 1]).map(|i| child.at(item, i));
+            let read = read.map(|v| v.materialize().to_value());
+            assert_eq!(json!(read.collect::<Vec<_>>()), expected(&data, r))
+        }
+    }
 }
 
 #[test]

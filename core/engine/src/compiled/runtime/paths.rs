@@ -25,7 +25,7 @@ pub(super) struct Paths<'p, P: Plan> {
     /// The courses behind rows, if steps may ask for them: each with the
     /// place of the one before it, and the last one of each row.
     behind: Vec<(Option<usize>, Arc<Course<P::Cursor>>)>,
-    last: Vec<Option<usize>>,
+    last: PerRow<Option<usize>>,
 }
 impl<'p, P: Plan> Paths<'p, P> {
     pub fn new(plan: &'p P, rows: &'p [usize]) -> Self {
@@ -34,14 +34,13 @@ impl<'p, P: Plan> Paths<'p, P> {
             turn: 0,
             rows: rows.into(),
         };
-        let known = rows.iter().max().filter(|_| plan.remembers());
         Self {
             plan,
             all: vec![first],
             now: smallvec![],
             of: vec![],
             behind: vec![],
-            last: vec![None; known.map_or(0, |last| last + 1)],
+            last: PerRow::over(if plan.remembers() { rows } else { &[] }),
         }
     }
     /// Let each row go its own way, and count them.

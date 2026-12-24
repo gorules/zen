@@ -108,6 +108,80 @@ impl Random {
             "rules": rules,
         })
     }
+    /// Many rules with constants of their own, of which few suit one row.
+    fn wide(&mut self, prefix: &str, size: usize) -> Value {
+        let fields = [("x", 0), ("y", 1), ("x", 2), ("", 3), ("10 / x", 4)];
+        let inputs: Vec<_> = (0..1 + self.below(4))
+            .map(|_| fields[self.below(5)])
+            .collect();
+        let (blank, computed) = (self.below(4), self.below(3) == 0);
+        let spread = [size, size / 20 + 1, 5][self.below(3)];
+        let rules = (0..size).map(|k| {
+            let mut rule = json!({"_id": format!("r{k}")});
+            for (i, (_, kind)) in inputs.iter().enumerate() {
+                let n = [k % spread, self.below(spread)][self.below(2)];
+                let test = match (kind, self.below(8)) {
+                    _ if self.below(8) < blank => String::new(),
+                    (0, 0) => format!("> {}", size - size / 40),
+                    (0, 1) => format!("{n}, {}", n + 7),
+                    (0, 2) => format!("not in [{n}, 3]"),
+                    (0 | 2, 3) => format!("$ >= {n} and $ < {}.5", n + 2),
+                    (0 | 2, 4 | 5) => format!("[{n}..{})", n + 3),
+                    (0 | 2, _) => format!("{n}"),
+                    (1, 0) => format!("\"K{n}\", \"a\""),
+                    (1, 1) => format!("len($) > {}", n % 9),
+                    (1, _) => format!("\"K{n}\""),
+                    (4, 0..=3) => format!("$ > {} and {prefix}y == \"K{n}\"", n % 9),
+                    (4, _) => format!("> {n}"),
+                    (_, 0..=3) => format!("{prefix}x == {n} and {prefix}y == \"K{n}\""),
+                    (_, 4) => format!("{prefix}y != \"K{n}\" and {prefix}x > {}", size / 2),
+                    (_, 5) => format!("{prefix}x > {n} and {prefix}x + 1 > {n}"),
+                    (_, _) => format!("{prefix}x > {n} and {prefix}y == \"K{}\"", k % 9),
+                };
+                rule[format!("i{i}")] = json!(test)
+            }
+            let cell = match self.below(4) {
+                0 if computed => format!("{prefix}x + {k}"),
+                1 => String::new(),
+                _ => format!("\"R{k}\""),
+            };
+            rule["o0"] = json!(cell);
+            rule["o1"] = json!(k.to_string());
+            rule
+        });
+        let rules: Vec<_> = rules.collect();
+        let input = |(i, (f, _)): (usize, &(&str, _))| {
+            let field = match *f {
+                "" => String::new(),
+                f => f.replace(['x', 'y'], &format!("{prefix}{}", &f[f.len() - 1..])),
+            };
+            json!({"id": format!("i{i}"), "name": f, "field": field})
+        };
+        json!({
+            "hitPolicy": self.pick(&["first", "first", "collect"]),
+            "inputs": inputs.iter().enumerate().map(input).collect::<Vec<_>>(),
+            "outputs": [{"id": "o0", "name": "a", "field": "a"}, {"id": "o1", "name": "b", "field": "b"}],
+            "rules": rules,
+        })
+    }
+    /// One field of a kind for the rows of a wide table.
+    fn suited(&mut self, size: usize) -> Value {
+        let n = self.below(size + 2);
+        let x = match self.below(12) {
+            0 => json!(null),
+            1 => json!("K1"),
+            3 => json!(0),
+            2 => json!(n as f64 + 0.5),
+            _ => json!(n),
+        };
+        let y = [
+            json!(format!("K{n}")),
+            json!(format!("K{}", n % 9)),
+            json!("a"),
+            json!(null),
+        ];
+        json!({"x": x, "y": y[self.below(4).min(self.below(4))]})
+    }
     fn graph(&mut self) -> Value {
         let mut table = self.table("");
         table["passThrough"] = json!(self.below(2) == 0);
@@ -233,6 +307,9 @@ impl Case {
             let one = Self::answers(&program, std::slice::from_ref(row), Default::default()).await;
             assert_eq!(one[0], many, "{row} {document}");
             let Ok(expected) = engine.evaluate("main", row.into()).await else {
+                // Another cell can rule out a case whose own cell fails.
+                let hidden = many.is_ok() && document.to_string().contains("\"10 / ");
+                assert!(many.is_err() || hidden, "{many:?} {row} {document}");
                 continue;
             };
             let expected = serde_json::to_string(&expected.result).unwrap();
@@ -390,5 +467,44 @@ async fn random_policy_tables_answer_as_v1() {
         let document = random.policy();
         let rows: Vec<_> = (0..12).map(|_| json!({"order": random.record()})).collect();
         Case::agrees(document, &rows, false).await
+    }
+}
+
+#[tokio::test]
+async fn wide_tables_answer_as_v1() {
+    for seed in 1..240 {
+        let mut random = Random::new(seed);
+        let most = [5, 70, 400, 1500, 5000][seed as usize % 5];
+        let size = 1 + random.below(most);
+        let rows: Vec<_> = (0..24).map(|_| random.suited(size)).collect();
+        if seed % 2 == 0 {
+            let table = Case::node("t", "decisionTableNode", random.wide("", size));
+            Case::agrees(Case::line(vec![table]), &rows, true).await
+        } else {
+            let table = random.wide("order.", size);
+            let table = json!({"id": "t", "type": "decisionTable", "props": {"data": table}});
+            let rows: Vec<_> = rows.iter().map(|row| json!({"order": row})).collect();
+            Case::agrees(Case::policy(table), &rows, false).await
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_failing_field_is_not_hidden_by_the_rest_of_its_cell() {
+    let rows = [(0, "b"), (0, "K1"), (1, "K1"), (1, "b")];
+    let rows = rows.map(|(x, y)| json!({"order": {"x": x, "y": y}}));
+    for size in [1, 100, 3000] {
+        let rule = |k: usize| {
+            let test = format!("$ > 5 and order.y == \"K{k}\"");
+            json!({"_id": k.to_string(), "in": test, "out": k.to_string()})
+        };
+        let table = json!({"hitPolicy": "first", "rules": (1..=size).map(rule).collect::<Vec<_>>(),
+            "inputs": [{"id": "in", "name": "in", "field": "10 / order.x"}],
+            "outputs": [{"id": "out", "name": "out", "field": "out"}]});
+        let table = json!({"id": "t", "type": "decisionTable", "props": {"data": table}});
+        let program = Case::program(Case::policy(table)).await;
+        let answers = Case::answers(&program, &rows, Default::default()).await;
+        let failed: Vec<_> = answers.iter().map(Result::is_err).collect();
+        assert_eq!(failed, [true, true, false, false], "{size}")
     }
 }

@@ -297,7 +297,13 @@ impl<'a> Frame<'a> {
         time
     }
 
-    pub(super) fn record(&mut self, node: &Node, live: &[usize], picks: &Picks, items: &[Items]) {
+    pub(super) fn record(
+        &mut self,
+        node: &Node,
+        live: &[usize],
+        picks: &Picks,
+        items: &PerRow<Items>,
+    ) {
         let labels = node.model.labels();
         let notes = self.notes.take();
         let Self {
@@ -433,10 +439,10 @@ impl<'a> Frame<'a> {
         offsets: &[usize],
         frame: &mut Self,
         picks: &Picks,
-    ) -> Vec<Items> {
+    ) -> PerRow<Items> {
         let labels = node.model.labels();
         let notes = frame.notes.take();
-        let mut items = vec![0; self.data.len()];
+        let mut items = PerRow::over(rows);
         let all: Vec<usize> = (0..frame.data.len()).collect();
         let scan = Scan::new(&all);
         let batch = Batch {

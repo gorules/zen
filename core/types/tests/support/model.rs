@@ -380,6 +380,38 @@ impl<'s> Model<'s> {
             _ => None,
         })
     }
+    /// Where some lists have their items, if all of those are in one domain.
+    pub fn picks(&self, s: Slot, rows: &[usize]) -> Option<(usize, Vec<usize>)> {
+        let (domain, mut picks) = (self.domain(s)?, vec![]);
+        for &r in rows {
+            let mut from = s;
+            while let Base::Link(source) = &self.base[from.index()][r] {
+                from = *source
+            }
+            match &self.base[from.index()][r] {
+                Base::List(d, _, range) if *d == domain => picks.extend(range.clone()),
+                _ if matches!(self.value(s, r), Ok(V::List(items)) if !items.is_empty()) => {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        Some((domain, picks))
+    }
+    /// A copy of some rows. Lists in them become values.
+    pub fn select(&self, rows: &[usize]) -> Self {
+        let mut model = Self::new(self.slots, rows.len());
+        for (s, _) in self.slots.iter() {
+            let row = |&r: &usize| match &self.base[s.index()][r] {
+                Base::List(..) => self.below(s, r).map_or(Base::Unknown, Base::Value),
+                base => base.clone(),
+            };
+            model.base[s.index()] = rows.iter().map(row).collect()
+        }
+        model.order.clone_from(&self.order);
+        model.pinned.clone_from(&self.pinned);
+        model
+    }
     pub fn values(&self, s: Slot, rows: &[usize]) -> Option<Vec<V>> {
         let values = rows.iter().map(|&r| self.value(s, r).ok());
         values.collect()

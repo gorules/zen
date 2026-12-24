@@ -41,7 +41,6 @@ impl<'a> Runner<'a> {
     pub(super) fn scalar(&mut self, b: &Bound<'_, 'a>, op: &Op, row: usize) -> Result<Cell<'a>> {
         let vectors = &self.vectors;
         let get = |r: Reg| vectors[r.index()].cell(b, row);
-        self.captured.0.clear();
         Ok(match op {
             Op::PointerError => {
                 return Err(Kernel::error("Pointer", "Scope depth 0 out of bounds"));
@@ -68,7 +67,7 @@ impl<'a> Runner<'a> {
             }
             Op::Slice(a, f, t) => Kernel::slice(&get(*a), &get(*f), &get(*t))?,
             Op::Array(args) => {
-                let items = args.iter().map(|r| self.captured.take(&get(*r)));
+                let items = args.iter().map(|r| get(*r).materialize());
                 Variable::from_array(items.collect()).into()
             }
             Op::Object(pairs) => {
@@ -77,7 +76,7 @@ impl<'a> Runner<'a> {
                     let key = get(*k);
                     let key = key.text();
                     let key = key.ok_or_else(|| Kernel::error("Object", "Unexpected key value"))?;
-                    map.insert(key.into(), self.captured.take(&get(*v)));
+                    map.insert(key.into(), get(*v).materialize());
                 }
                 Variable::from_object(map).into()
             }
@@ -93,7 +92,7 @@ impl<'a> Runner<'a> {
                 for (key, r, maybe) in &over.fields {
                     let value = get(*r);
                     if !maybe || !matches!(value, Cell::Missing) {
-                        map.insert(key.as_str().into(), self.captured.take(&value));
+                        map.insert(key.as_str().into(), value.materialize());
                     }
                 }
                 Variable::Object(record).into()
@@ -125,26 +124,5 @@ impl<'a> Runner<'a> {
             Op::Within(a, test, op) => Kernel::within(*op, &get(*a), test, self.timezone)?,
             _ => unreachable!("runs by column"),
         })
-    }
-}
-
-/// Repeated references in one container refer to one object, even when the
-/// input came from immutable JSON or columns.
-#[derive(Default)]
-pub(super) struct Captured<'a>(SmallVec<[(Cell<'a>, Variable); 2]>);
-impl<'a> Captured<'a> {
-    fn take(&mut self, value: &Cell<'a>) -> Variable {
-        if !matches!(
-            value,
-            Cell::Record(..) | Cell::Json(_) | Cell::List(..) | Cell::Items(..)
-        ) {
-            return value.materialize();
-        }
-        if let Some((_, v)) = self.0.iter().find(|(key, _)| key.same_source(value)) {
-            return v.clone();
-        }
-        let v = value.materialize();
-        self.0.push((value.clone(), v.clone()));
-        v
     }
 }

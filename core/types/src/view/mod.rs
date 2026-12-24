@@ -23,7 +23,7 @@ use crate::variable::{DynamicVariable, Variable, VariableMap};
 use rust_decimal::Decimal;
 use serde_json::Value;
 use smallvec::SmallVec;
-use std::cell::OnceCell;
+use std::cell::LazyCell;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -220,26 +220,30 @@ impl<'a> ValueRef<'a> {
         match (self, other) {
             (Self::Number(a), Self::Number(b)) => a == b,
             (Self::Bool(a), Self::Bool(b)) => a == b,
-            (Self::Dynamic(a), Self::Dynamic(b)) => Rc::ptr_eq(a, b),
+            (Self::Dynamic(a), Self::Dynamic(b)) => {
+                Rc::ptr_eq(a, b) || a.to_value() == b.to_value()
+            }
             (a, b) if a.is_null() || b.is_null() => a.is_null() && b.is_null(),
             (a, b) if a.text().is_some() || b.text().is_some() => a.text() == b.text(),
-            (Self::Object(a), Self::Object(b)) => a == b,
-            (Self::Array(a), Self::Array(b)) => a == b,
             (a, b) if a.same_source(b) => true,
             (a, b) => match (a.list_len(), b.list_len()) {
                 (Some(x), Some(y)) => x == y && (0..x).all(|i| a.element(i).equals(&b.element(i))),
                 (None, None) if a.is_record() && b.is_record() => {
-                    let present = |v: &Self| !matches!(v, Self::Missing);
-                    a.pairs(b)
-                        .iter()
-                        .all(|(_, v, w)| present(v) == present(w) && v.equals(w))
+                    let own = a.fields();
+                    let same = |(k, v): &(Text, Self)| match b.field(k) {
+                        Self::Missing => false,
+                        w => v.equals(&w),
+                    };
+                    own.iter().all(same) && own.len() == b.fields().len()
                 }
                 _ => false,
             },
         }
     }
     /// The fields of two records in order of their keys. Fields known
-    /// to be equal are left out.
+    /// to be equal are left out. Inlined, it would need too much stack in
+    /// callers which go down deep records.
+    #[inline(never)]
     pub fn pairs(&self, other: &Self) -> SmallVec<[(Text<'a>, Self, Self); 4]> {
         let split = |v: &Self| match v {
             Self::Patched(p, row) => (p.base.at(*row), p.own.as_slice()),
@@ -357,28 +361,6 @@ impl<'a> ValueRef<'a> {
             _ => false,
         }
     }
-    /// Merging a record over itself keeps its nulls, which only values
-    /// built once can tell apart from a merge with an equal record.
-    pub fn nested_nulls(&self, depth: usize) -> bool {
-        match self {
-            Self::Null => depth > 1,
-            Self::Json(v) => Self::json_nulls(v, depth),
-            Self::Object(_) => false,
-            v => v.any_field(|_, v| v.nested_nulls(depth + 1)),
-        }
-    }
-    fn json_nulls(v: &Value, depth: usize) -> bool {
-        match v {
-            Value::Null => depth > 1,
-            Value::Object(o) => o.values().any(|v| Self::json_nulls(v, depth + 1)),
-            Value::Array(a) => a.iter().any(|v| Self::json_nulls(v, depth)),
-            _ => false,
-        }
-    }
-    fn nullable(&self) -> bool {
-        let fields = self.fields();
-        fields.iter().any(|(_, v)| v.is_null() || v.nullable())
-    }
     /// Write a whole result over this one. Only records and lists count:
     /// nulls, scalars and missing results leave it as it is.
     pub fn overlay(self, next: Self) -> Self {
@@ -390,19 +372,39 @@ impl<'a> ValueRef<'a> {
             _ => self,
         }
     }
-    /// Write one field of a result over this one. Null removes the field
-    /// and missing leaves it alone. A record that nothing changes stays the
-    /// same object, and only that object keeps its nulls when merged again.
+    /// Write one field of a result over this one. An equal one changes nothing,
+    /// not even its nulls. Null removes the field and missing leaves it alone.
     pub fn merge(self, next: Self) -> Self {
         match next {
             Self::Missing => self,
             Self::Null => Self::Missing,
             next if self.same_source(&next) => self,
-            next if self.is_record() && next.is_record() => {
-                self.materialize().merge_clone(&next.materialize()).into()
-            }
+            next if self.is_record() && next.is_record() => self.merge_fields(&next),
+            next if self.equals(&next) => self,
             next => next,
         }
+    }
+    /// Only a null over a null can tell whether the records are equal.
+    fn merge_fields(&self, next: &Self) -> Self {
+        let equal = LazyCell::new(|| self.equals(next));
+        let Variable::Object(fields) = self.materialize() else {
+            unreachable!("a record")
+        };
+        let mut fields = Rc::unwrap_or_clone(fields).into_inner();
+        for (key, v) in next.fields() {
+            let prior = fields.get_str(&key).cloned();
+            let prior = prior.map(Self::from).unwrap_or_default();
+            match v {
+                Self::Null if matches!(prior, Self::Null) && *equal => {}
+                Self::Null => {
+                    fields.remove_str(&key);
+                }
+                v => {
+                    fields.insert_str(&key, prior.merge(v).into());
+                }
+            }
+        }
+        Variable::from_object(fields).into()
     }
     pub fn materialize(&self) -> Variable {
         self.build(None)
@@ -429,8 +431,10 @@ impl<'a> ValueRef<'a> {
             Self::Object(o) => Variable::Object(o.clone()),
             Self::Array(a) if omit.is_none() => Variable::Array(a.clone()),
             Self::Dynamic(d) => Variable::Dynamic(d.clone()),
-            Self::Record(c, row) if omit.is_none() && c.nullable() => c.kept(*row),
-            Self::Record(c, row) => c.record(*row, omit),
+            Self::Record(c, row) => {
+                let fields = c.fields.iter().map(|(k, v)| (k.clone(), v.at(*row)));
+                Self::record(fields, omit)
+            }
             Self::Patched(..) => {
                 let fields = self.fields().into_iter();
                 Self::record(fields.map(|(k, v)| (k.as_str().into(), v)), omit)
@@ -545,33 +549,6 @@ impl<'a> Column<'a> {
             _ => self.primitive().then_some(Kinds::SCALAR),
         }
     }
-    /// Does a row hold nulls in a record that is not built once for all
-    /// readers? Columns keep theirs.
-    pub fn loose_nulls(self) -> bool {
-        self.loose(0)
-    }
-    fn loose(self, depth: usize) -> bool {
-        match self {
-            Self::Struct(c) => c.fields.iter().any(|(_, v)| v.loose(depth + 1)),
-            Self::List(_, v)
-            | Self::Dictionary(_, v)
-            | Self::Nullable(v, _)
-            | Self::Present(v, _) => v.loose(depth),
-            Self::Json(v) => v.iter().any(|v| ValueRef::json_nulls(v, depth)),
-            Self::Refs(v) => v.iter().any(|v| v.nested_nulls(depth)),
-            _ => false,
-        }
-    }
-    fn nullable(self) -> bool {
-        match self {
-            Self::Struct(c) => c.nullable(),
-            Self::Nullable(v, valid) => valid.contains(&false) || v.nullable(),
-            Self::Dictionary(_, v) | Self::Present(v, _) => v.nullable(),
-            Self::Native(_) => true,
-            Self::List(..) | Self::Groups(..) | Self::Utf8(..) => false,
-            _ => !self.primitive(),
-        }
-    }
     pub fn plain(self) -> bool {
         match self {
             Self::Struct(c) => c.fields.iter().all(|(_, v)| v.plain()),
@@ -668,34 +645,13 @@ impl<'a> Column<'a> {
 pub struct Columns<'a> {
     len: usize,
     fields: Vec<(Symbol, Column<'a>)>,
-    nullable: OnceCell<bool>,
-    kept: OnceCell<Box<[OnceCell<Variable>]>>,
 }
 impl<'a> Columns<'a> {
     pub fn new(len: usize) -> Self {
         Self {
             len,
             fields: Vec::new(),
-            nullable: OnceCell::new(),
-            kept: OnceCell::new(),
         }
-    }
-    fn nullable(&self) -> bool {
-        let null = |(_, v): &(_, Column)| v.nullable();
-        *self.nullable.get_or_init(|| self.fields.iter().any(null))
-    }
-    fn record(&self, row: usize, omit: Omit) -> Variable {
-        let fields = self.fields.iter();
-        ValueRef::record(fields.map(|(k, v)| (k.clone(), v.at(row))), omit)
-    }
-    /// The same object for every reader, if the row holds a null.
-    fn kept(&self, row: usize) -> Variable {
-        if !ValueRef::Record(self, row).nullable() {
-            return self.record(row, None);
-        }
-        let rows = || (0..self.len).map(|_| OnceCell::new()).collect();
-        let cell = &self.kept.get_or_init(rows)[row];
-        cell.get_or_init(|| self.record(row, None)).clone()
     }
     pub fn len(&self) -> usize {
         self.len
@@ -704,8 +660,6 @@ impl<'a> Columns<'a> {
         self.len == 0
     }
     pub fn with(mut self, key: &str, column: Column<'a>) -> Self {
-        self.nullable.take();
-        self.kept.take();
         if let Some((_, c)) = self.fields.iter_mut().find(|(k, _)| k.as_str() == key) {
             *c = column;
         } else {

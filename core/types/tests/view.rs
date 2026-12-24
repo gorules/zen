@@ -1,6 +1,7 @@
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
-use zen_types::variable::Variable;
+use std::rc::Rc;
+use zen_types::variable::{DynamicVariable, Variable};
 use zen_types::view::rows::{ByRow, BySlot, Observe};
 use zen_types::view::*;
 
@@ -180,7 +181,6 @@ fn merged_results_keep_order_and_never_share_the_stored_version() {
     data.bind(nodes, Column::I64(&[7, 7]));
     data.bind(deep, Column::I64(&[3, 4]));
     data.bind(hidden, Column::I64(&[8, 8]));
-    data.retain(record);
     let text = |v: Variable| v.to_string();
     let omit = Some(&["$nodes"][..]);
     assert_eq!(
@@ -204,7 +204,6 @@ fn merged_results_keep_order_and_never_share_the_stored_version() {
         r#"{"b":1,"a":true,"n":{"deep":3}}"#
     );
     assert_eq!(kept.dot("a"), Some(Variable::Null));
-    data.retain(next);
     data.at(next, 1).materialize();
     data.merged(next, 1, None).dot_remove("b");
     assert_eq!(data.at(next, 1).field("b").number(), Some(2.into()));
@@ -244,7 +243,6 @@ fn a_column_answers_for_its_rows_what_each_row_answers() {
     data.bind_view(Slot::ROOT, (&input).into());
     data.forward(first, Slot::ROOT);
     data.bind(a, Column::Json(&cells));
-    data.retain(first);
     data.forward(last, first);
     data.write(b, &[1], |_, _| ValueRef::Bool(true));
     let mut items = Storage::new(&slots, 1);
@@ -282,7 +280,10 @@ fn whole_results_overlay_like_v1() {
     let v1 = |base: &Variable, next: &Variable| base.clone().merge_clone(next).to_value();
     for base in &cells {
         for next in &cells.clone() {
-            let expected = v1(&base.into(), &next.into());
+            let expected = match base == next {
+                true => base.clone(),
+                false => v1(&base.into(), &next.into()),
+            };
             let result = ValueRef::from(base).overlay(next.into());
             assert_eq!(result.materialize().to_value(), expected, "{base} {next}");
         }
@@ -292,6 +293,83 @@ fn whole_results_overlay_like_v1() {
         let alone = ValueRef::from(base).overlay(ValueRef::Missing);
         assert_eq!(alone.materialize().to_value(), *base);
     }
+}
+
+struct Day(&'static str);
+impl std::fmt::Display for Day {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl DynamicVariable for Day {
+    fn type_name(&self) -> &'static str {
+        "date"
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn to_value(&self) -> Value {
+        self.0.into()
+    }
+}
+
+#[test]
+fn an_equal_record_changes_nothing_at_any_depth() {
+    let dated = |text: &'static str| {
+        let record = Variable::from(json!({"gone": null}));
+        record.dot_insert("day", Variable::Dynamic(Rc::new(Day(text))));
+        ValueRef::from(record)
+    };
+    for (base, next, expected) in [
+        (json!({"a": null}), json!({"a": null}), json!({"a": null})),
+        (
+            json!({"a": null, "b": 1}),
+            json!({"a": null}),
+            json!({"b": 1}),
+        ),
+        (
+            json!({"a": null}),
+            json!({"a": null, "b": 1}),
+            json!({"b": 1}),
+        ),
+        (
+            json!({"r": {"a": null, "s": {"b": null}}, "n": 1}),
+            json!({"n": 2, "r": {"s": {"b": null}, "a": null}}),
+            json!({"r": {"a": null, "s": {"b": null}}, "n": 2}),
+        ),
+        (
+            json!({"r": {"a": null, "s": {"b": null}}}),
+            json!({"r": {"a": null, "s": {"b": null}, "c": 1}}),
+            json!({"r": {"s": {"b": null}, "c": 1}}),
+        ),
+        (
+            json!({"a": null, "l": [{"b": null}]}),
+            json!({"a": null, "l": [{"b": null}]}),
+            json!({"a": null, "l": [{"b": null}]}),
+        ),
+    ] {
+        let built = [&base, &next].map(Variable::from);
+        for a in [ValueRef::from(&base), built[0].shallow_clone().into()] {
+            for b in [ValueRef::from(&next), built[1].shallow_clone().into()] {
+                let result = a.clone().overlay(b).materialize();
+                assert_eq!(result.to_value(), expected, "{base} {next}");
+            }
+        }
+        assert_eq!(built.map(|v| v.to_value()), [base, next]);
+    }
+    let kept = |a, b| dated(a).overlay(dated(b)).fields().len() == 2;
+    assert!(kept("x", "x") && !kept("x", "y"));
+    let scaled = |scale, other: i64| {
+        let record = Variable::empty_object();
+        record.dot_insert(
+            "r.n",
+            Variable::Number(Decimal::new(10_i64.pow(scale), scale)),
+        );
+        record.dot_insert("r.m", Variable::Number(other.into()));
+        ValueRef::from(record)
+    };
+    let merged = scaled(2, 1).overlay(scaled(1, 2)).materialize();
+    assert_eq!(merged.to_string(), r#"{"r":{"n":1.00,"m":2}}"#)
 }
 
 #[test]

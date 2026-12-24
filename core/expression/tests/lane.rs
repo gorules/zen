@@ -210,12 +210,12 @@ fn segmented_loops_and_selection() {
 }
 
 #[test]
-fn materialized_aliases_are_local_to_the_request() {
+fn a_changed_result_leaves_the_others_alone() {
     let input = json!({"obj":{"value":1}});
     let p = Program::standard("[obj, obj]").unwrap();
     let pair = p.evaluate(&input).unwrap().as_array().unwrap();
     pair.borrow()[0].dot_insert("value", Variable::Number(8.into()));
-    assert_eq!(pair.borrow()[1].to_value(), json!({"value":8}));
+    assert_eq!(pair.borrow()[1].to_value(), json!({"value":1}));
     assert_eq!(
         p.evaluate(&input).unwrap().to_value(),
         json!([{"value":1},{"value":1}])

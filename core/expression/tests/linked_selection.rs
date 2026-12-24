@@ -202,7 +202,7 @@ fn local_writes_do_not_publish_and_clocks_do_not_order_rows() {
 }
 
 #[test]
-fn retention_and_invalidation_are_scoped_and_row_local() {
+fn a_later_write_changes_only_its_rows() {
     let mut layout = Slots::new();
     let root = layout.scope();
     let obj = layout.field(root, "obj");
@@ -222,8 +222,6 @@ fn retention_and_invalidation_are_scoped_and_row_local() {
     );
     let mut data = Storage::new(&layout, 3);
     data.bind(x, Column::I64(&[1, 2, 3]));
-    data.retain(obj);
-    let before = data.at(obj, 1).materialize();
     let mut out = Output::new();
     out.integers().extend([7, 8, 9]);
     data.publish_selected(x, &[2, 0, 2], &out);
@@ -231,11 +229,7 @@ fn retention_and_invalidation_are_scoped_and_row_local() {
         json!(data.at(root, 2).materialize()),
         json!({"obj":{"x":9}})
     );
-    let after = data.at(obj, 1).materialize();
-    assert!(std::rc::Rc::ptr_eq(
-        &before.as_object().unwrap(),
-        &after.as_object().unwrap()
-    ));
+    assert_eq!(json!(data.at(obj, 1).materialize()), json!({"x":2}));
     data.bind(obj, Column::Bool(&[true, true, false]));
     assert!(matches!(data.at(x, 2), ValueRef::Missing));
 }

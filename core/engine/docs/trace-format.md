@@ -27,11 +27,9 @@ A short form is only used where it is exact. Everything else is a plain value.
 `merge(a, b)` puts `b` over `a`:
 
 - a list replaces `a`; a scalar changes nothing;
+- a record equal to `a` changes nothing, so the nulls of `a` stay;
 - in records, `null` removes the key, two records merge, and anything else
   replaces the value. A key that `a` does not have takes the value as it is.
-
-The engine keeps nulls of a record that is merged over itself. A nested one can
-therefore survive in a run and be missing after a replay.
 
 ## Graph nodes
 

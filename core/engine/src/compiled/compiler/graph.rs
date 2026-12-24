@@ -48,7 +48,6 @@ impl Program {
             modules,
             slots: linker.slots,
             body: Body::Graph(graph),
-            merges: linker.merges,
             host,
             steps,
             links: recorder.links(),
@@ -164,7 +163,6 @@ impl Compiler {
         let Some(Ok(child)) = child else {
             self.effects += 1;
             self.shared_state = true;
-            self.merges = true;
             return Child::Dynamic(key.clone());
         };
         let DecisionContent::Graph(child) = child.as_ref() else {
@@ -646,27 +644,9 @@ impl Compiler {
             };
             let join =
                 (sources.len() > 1).then(|| self.join(&nodes, &shapes, sources, input, routed));
-            self.merges |= attrs.pass_through || join.is_some();
-            let retain = matches!(node.kind, InputNode { .. })
-                && model.edges.len() >= model.nodes.len()
-                || out[id.0].len() > 1;
-            let rereads = |a: &Assignment| {
-                let keys = a.target.path.split('.').map(|k| Step::Field(k.into()));
-                let head = keys.clone().next();
-                let start = scope.nodes.zip(head).map(|(n, key)| n.version(input, &key));
-                let own = keys.fold(start.or(Some(input)), |s, key| self.slots.get(s?, key));
-                own.is_some_and(|slot| a.source.reads().any(|s| s == slot))
-            };
-            let merges = attrs.pass_through
-                && match &op {
-                    Op::Call(_) => true,
-                    op => op.assignments().is_some_and(|a| a.iter().any(rereads)),
-                };
             let effects = self.effects - prior_effects;
             nodes.push(Node {
                 effects,
-                retain,
-                merges,
                 model: Arc::new(node.into()),
                 edges,
                 incoming,

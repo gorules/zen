@@ -147,7 +147,8 @@ impl Documents {
                     continue;
                 }
                 let outputs = self.results(Self::upto(graph, id, false), &rows).await;
-                let inputs = match node["type"] == "inputNode" {
+                let first = node["type"] == "inputNode";
+                let inputs = match first {
                     true => rows.iter().cloned().map(Some).collect(),
                     false => self.results(Self::upto(graph, id, true), &rows).await,
                 };
@@ -155,11 +156,13 @@ impl Documents {
                 for (i, node) in found.into_iter().enumerate() {
                     let Some(node) = node else { continue };
                     let context = || format!("{id} {} {graph}", rows[i]);
-                    let input = inputs[i].clone().map(bare);
-                    assert_eq!(Some(bare(node.input)), input, "input of {}", context());
-                    let output = outputs[i].clone().map(bare);
-                    let returned = node.output.map(|v| bare(replay::merge(json!({}), v)));
-                    assert_eq!(returned, output, "output of {}", context());
+                    let input = match first {
+                        true => node.input,
+                        false => replay::merge(json!({}), node.input),
+                    };
+                    assert_eq!(Some(input), inputs[i], "input of {}", context());
+                    let returned = node.output.map(|v| replay::merge(json!({}), v));
+                    assert_eq!(returned, outputs[i], "output of {}", context());
                     calls.extend(node.calls.into_iter().map(|c| (c.input, c.nodes)));
                     count += 1
                 }
@@ -193,19 +196,6 @@ impl Documents {
         };
         let read = rows.iter().enumerate().map(read).collect();
         self.check(graph, read).await
-    }
-}
-
-/// Which nested nulls survive a merge depends on whether both sides hold the
-/// same object.
-fn bare(v: Value) -> Value {
-    match v {
-        Value::Object(o) => {
-            let fields = o.into_iter().filter(|(_, v)| !v.is_null());
-            fields.map(|(k, v)| (k, bare(v))).collect()
-        }
-        Value::Array(list) => list.into_iter().map(bare).collect(),
-        v => v,
     }
 }
 
@@ -680,7 +670,7 @@ async fn random_policies_replay() {
             for (path, v) in executions.iter().flat_map(|e| e.writes.clone()) {
                 replay::set(&mut replayed, &path, v)
             }
-            assert_eq!(bare(replayed), bare(result), "{document} {row} {trace}");
+            assert_eq!(replayed, result, "{document} {row} {trace}");
             for (k, (_, member, _)) in alone.iter().enumerate().filter(|(_, v)| v.0 == row) {
                 if single.result(k).is_err() {
                     continue;

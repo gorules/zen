@@ -108,20 +108,7 @@ impl<'a> Session<'a> {
         let f = &mut self.frame;
         f.reset(n, options.trace);
         f.instrument(&mut cx);
-        if self.plan.merges && input.base().loose_nulls() {
-            use zen_expression::lane::rows::ByRow;
-            let mut out = f.data.buffer();
-            let values = out.values();
-            values.extend((0..n).map(|i| match input.at(i) {
-                v if !v.nested_nulls(0) => v,
-                v => v.materialize().into(),
-            }));
-            let built = |v: &&Cell| matches!(v, Cell::Object(_));
-            cx.observe(|d| d.records += values.iter().filter(built).count());
-            f.publish(Slot::ROOT, out);
-        } else {
-            f.data.bind_view(Slot::ROOT, input)
-        }
+        f.data.bind_view(Slot::ROOT, input);
         if let Body::Policy(p) = &self.plan.body {
             f.admit(p, &mut cx);
             self.rows.retain(|&i| f.live(i));

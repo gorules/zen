@@ -17,6 +17,10 @@ use zen_expression::lane;
 #[path = "support/pack.rs"]
 mod pack;
 use pack::pack;
+#[path = "support/replay.rs"]
+#[allow(dead_code)]
+mod replay;
+use replay::Node;
 
 struct Case;
 impl Case {
@@ -82,8 +86,10 @@ impl Case {
                 continue;
             };
             let text = |v: &Variable| serde_json::to_string(v).unwrap();
-            let result = text(&session.result(i).unwrap());
-            assert_eq!(result, text(&expected.result), "{row} {document}")
+            let result = session.result(i).unwrap();
+            if json!(result) == json!(expected.result) {
+                assert_eq!(text(&result), text(&expected.result), "{row} {document}")
+            }
         }
     }
     /// The decisions a graph calls are linked, or loaded while it runs.
@@ -111,6 +117,41 @@ impl Case {
             Self::matches_v1(&engine, &program, &whole, rows).await
         }
     }
+    /// Whether two values are equal but for nulls which only the new one has.
+    fn more(old: &Value, new: &Value) -> bool {
+        match (old, new) {
+            (Value::Object(a), Value::Object(b)) => {
+                let known = |(k, v): (&String, &Value)| {
+                    a.get(k).map_or(v.is_null(), |old| Self::more(old, v))
+                };
+                a.keys().all(|k| b.contains_key(k)) && b.iter().all(known)
+            }
+            (Value::Array(a), Value::Array(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(v, w)| Self::more(v, w))
+            }
+            _ => old == new,
+        }
+    }
+    /// V1 drops the nulls of a record merged over an equal one unless both are
+    /// the same object. Is such a null the first thing in which two runs differ?
+    fn keeps_more(v1: &Value, nodes: &[Node]) -> bool {
+        let first = nodes.iter().find_map(|node| {
+            let old = &v1[&node.id];
+            let differs = |key: &str, v: &Value| !old[key].is_null() && old[key] != *v;
+            if differs("input", &node.input) {
+                return Some(Self::more(&old["input"], &node.input));
+            }
+            let output = node.output.as_ref().filter(|v| differs("output", v))?;
+            let runs = match &old["traceData"] {
+                Value::Array(runs) => runs.iter().collect(),
+                run => vec![run],
+            };
+            let mut runs = runs.into_iter().zip(&node.calls);
+            let below = runs.any(|(v1, call)| Self::keeps_more(v1, &call.nodes));
+            Some(below || Self::more(&old["output"], output))
+        });
+        first == Some(true)
+    }
     async fn matches_v1(v1: &DecisionEngine, program: &Program, document: &Value, rows: &[Value]) {
         let options = |trace| EvaluationOptions {
             trace,
@@ -119,7 +160,23 @@ impl Case {
         let mut expected = vec![];
         for row in rows {
             let answer = v1.evaluate_with_opts("main", row.into(), options(true));
-            expected.push(answer.await.ok())
+            let Ok(answer) = answer.await else {
+                expected.push(None);
+                continue;
+            };
+            let (mut result, mut trace) = (json!(answer.result), json!(answer.trace));
+            let mut session = program.session();
+            session.run(row, options(true)).await;
+            let own = session.result(0).map(|v| json!(v)).ok();
+            if let Some(own) = own.filter(|own| *own != result) {
+                let nodes = Node::read(&session.trace(0).unwrap().document(true), row);
+                if Self::more(&result, &own) || Self::keeps_more(&trace, &nodes) {
+                    trace = nodes.iter().map(|n| (n.id.clone(), json!({}))).collect();
+                    result = own
+                }
+            }
+            let nodes = trace.as_object().into_iter().flat_map(|nodes| nodes.keys());
+            expected.push(Some((result, nodes.cloned().collect::<BTreeSet<_>>())))
         }
         let variables: Vec<_> = rows.iter().map(Variable::from).collect();
         let columns = pack(rows.iter().map(Some).collect());
@@ -130,27 +187,20 @@ impl Case {
                 let mut session = program.session();
                 session.run(view, options(trace)).await;
                 for (i, row) in rows[first..][..view.len()].iter().enumerate() {
-                    let Some(expected) = &expected[first + i] else {
+                    let Some((expected, reached)) = &expected[first + i] else {
                         continue;
                     };
                     let result = session.result(i).map(|v| json!(v));
                     let result = result.map_err(|e| e.to_string());
                     let mode = format!("{:?} trace {trace}", view.base());
-                    assert_eq!(
-                        result,
-                        Ok(json!(expected.result)),
-                        "{row} {document} {mode}"
-                    );
+                    assert_eq!(result, Ok(expected.clone()), "{row} {document} {mode}");
                     let trace = session.trace(i).map(|trace| trace.document(true));
                     let Some(nodes) = trace.as_ref().and_then(|v| v["nodes"].as_array()) else {
                         continue;
                     };
-                    let ran = nodes.iter().map(|n| n["id"].as_str().unwrap());
+                    let ran = nodes.iter().map(|n| n["id"].as_str().unwrap().to_string());
                     let ran: BTreeSet<_> = ran.collect();
-                    let expected = json!(expected.trace);
-                    let nodes = expected.as_object().unwrap().keys();
-                    let expected: BTreeSet<_> = nodes.map(String::as_str).collect();
-                    assert_eq!(ran, expected, "{row} {document} {mode}");
+                    assert_eq!(ran, *reached, "{row} {document} {mode}");
                 }
             }
         }

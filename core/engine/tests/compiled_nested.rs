@@ -1,11 +1,15 @@
 use serde_json::{json, Value};
 use std::sync::Arc;
 use zen_engine::{
-    compiled::{Column, Columns, Version},
+    compiled::{Column, Columns, Version, View},
     loader::{ClosureLoader, DecisionLoader, DynamicLoader, MemoryLoader},
     model::GraphContent,
     DecisionEngine, EvaluationOptions,
 };
+
+#[path = "support/pack.rs"]
+mod pack;
+use pack::pack;
 
 type Doc<'a> = (&'a str, &'a str, Vec<Value>);
 
@@ -57,6 +61,10 @@ fn pass() -> Value {
     json!({"passThrough":true})
 }
 async fn agree(docs: &[Doc<'_>], rows: &[Value], expected: &[Value]) {
+    differ(docs, rows, expected, expected).await
+}
+/// V1 answers one thing, and all ways to run V2 the other.
+async fn differ(docs: &[Doc<'_>], rows: &[Value], old: &[Value], new: &[Value]) {
     let loader = Arc::new(MemoryLoader::default());
     for (key, edges, nodes) in docs {
         loader.add(*key, graph(edges, nodes))
@@ -68,27 +76,39 @@ async fn agree(docs: &[Doc<'_>], rows: &[Value], expected: &[Value]) {
     });
     let loaders: [DynamicLoader; 2] = [loader, Arc::new(unlinked)];
     for loader in loaders {
-        agree_with(loader, rows, expected).await
+        agree_with(loader, rows, old, new).await
     }
 }
-async fn agree_with(loader: DynamicLoader, rows: &[Value], expected: &[Value]) {
+async fn agree_with(loader: DynamicLoader, rows: &[Value], old: &[Value], new: &[Value]) {
     let engine = DecisionEngine::default().with_loader(loader);
     let v1 = engine.get_decision("main").await.unwrap().unwrap();
     let plan = v1.prepare().await.unwrap();
     let v2 = v1.clone().with_version(Version::V2);
     let mut run = plan.session();
+    let Column::Struct(columns) = pack(rows.iter().map(Some).collect()) else {
+        panic!("records")
+    };
     for trace in [false, true] {
         let options = || EvaluationOptions {
             trace,
             ..Default::default()
         };
-        run.run(rows, options()).await;
-        for (i, (row, expected)) in rows.iter().zip(expected).enumerate() {
-            for decision in [&v1, &v2] {
+        for (i, row) in rows.iter().enumerate() {
+            for (decision, expected) in [(&v1, old), (&v2, new)] {
                 let response = decision.evaluate_with_opts(row.into(), options()).await;
-                assert_eq!(&json!(response.unwrap().result), expected)
+                let v2 = std::ptr::eq(decision, &v2);
+                assert_eq!(
+                    json!(response.unwrap().result),
+                    expected[i],
+                    "V2 {v2} {row}"
+                )
             }
-            assert_eq!(&json!(run.result(i).unwrap()), expected)
+        }
+        for view in [View::from(rows), View::from(columns)] {
+            run.run(view, options()).await;
+            for (i, expected) in new.iter().enumerate() {
+                assert_eq!(&json!(run.result(i).unwrap()), expected)
+            }
         }
     }
 }
@@ -151,7 +171,8 @@ async fn history_and_table_cells_are_copies() {
     for last in [sets("n1", pass(), &[("r", "$nodes.n0.r")]), cell] {
         let child = ("child", "i>n0 n0>n1", nodes(last));
         let main = ("main", "i>n0", vec![call("n0", "child", json!({}))]);
-        agree(&[main, child], &[json!({})], &[json!({"r":{"a":{}}})]).await;
+        let (old, new) = (json!({"r":{"a":{}}}), json!({"r":{"a":{"c":null}}}));
+        differ(&[main, child], &[json!({})], &[old], &[new]).await;
     }
 }
 
@@ -207,12 +228,6 @@ async fn untouched_records_keep_their_nested_nulls() {
     let main = ("main", "i>n n>o", vec![call("n", "inner", pass())]);
     let docs = [main, ("inner", "i>o", vec![])];
     agree(&docs, &rows, &expected).await;
-
-    let loose = [json!({"r": {"x": null}}), json!({"r": {"x": 1}})];
-    assert!(Column::Json(&loose).loose_nulls());
-    assert!(!Column::Json(&loose[1..]).loose_nulls());
-    let mixed = Columns::new(2).with("p", Column::Json(&loose));
-    assert!(Column::Struct(&mixed).loose_nulls());
 }
 
 #[tokio::test]
@@ -249,9 +264,86 @@ async fn one_nested_null_leaves_the_other_rows_alone() {
             assert_eq!(&json!(run.result(i).unwrap()), row)
         }
         run.run(&rows, Default::default()).await;
-        assert_eq!(run.diagnostics().unwrap().records, 1);
+        assert_eq!(run.diagnostics().unwrap().records, 0);
         for (i, row) in rows.iter().enumerate() {
             assert_eq!(&json!(run.result(i).unwrap()), row)
         }
     }
+}
+
+#[tokio::test]
+async fn a_record_over_an_equal_one_changes_nothing() {
+    let rows = [
+        json!({"r":{"a":null,"b":{"c":null}},"list":[{"k":{"n":null}},{"k":{"n":1}}]}),
+        json!({"r":{"a":1,"b":{"c":null}},"list":[{"k":{"n":2}}]}),
+        json!({"r":{"a":null,"b":{"c":3}},"list":[]}),
+    ];
+    let same = "{a: r.a, b: {c: r.b.c}}";
+    let bare = |id, value| sets(id, json!({}), &[("r", value)]);
+    let keep = |id, value| sets(id, pass(), &[("r", value)]);
+    let joined = "i>n0 i>n1 n0>o n1>o";
+    let kept = |i: usize| json!({"r":rows[i]["r"]});
+    let expect = |old: [Value; 3], new: [Value; 3]| {
+        let whole = |r| json!({"r":r});
+        (old.map(whole), new.map(whole))
+    };
+    let stripped = [json!({"b":{}}), json!({"a":1,"b":{}}), json!({"b":{"c":3}})];
+    let (old, _) = expect(stripped, Default::default());
+    let new = [kept(0), kept(1), kept(2)];
+    let given: Vec<_> = (0..3).map(kept).collect();
+
+    let nodes = vec![bare("n0", same), bare("n1", same)];
+    differ(&[("main", joined, nodes)], &given, &old, &new).await;
+    let nodes = vec![keep("n0", same), keep("n1", same)];
+    differ(&[("main", joined, nodes)], &given, &old, &new).await;
+    let nodes = vec![keep("n0", same)];
+    differ(&[("main", "i>n0", nodes)], &given, &old, &new).await;
+
+    let child = ("child", "i>n0", vec![keep("n0", same)]);
+    let nodes = vec![call("n0", "child", pass()), call("n1", "child", pass())];
+    let main = ("main", "i>n0 n0>n1", nodes);
+    agree(&[main, child], &given, &given).await;
+
+    let other = "{a: r.a, b: {c: r.b.c}, d: 1}";
+    let nodes = vec![bare("n0", same), bare("n1", other)];
+    let (old, new) = expect(
+        [
+            json!({"b":{},"d":1}),
+            json!({"a":1,"b":{},"d":1}),
+            json!({"b":{"c":3},"d":1}),
+        ],
+        [
+            json!({"b":{"c":null},"d":1}),
+            json!({"a":1,"b":{"c":null},"d":1}),
+            json!({"b":{"c":3},"d":1}),
+        ],
+    );
+    differ(&[("main", joined, nodes)], &given, &old, &new).await;
+
+    let each =
+        json!({"inputField":"list","executionMode":"loop","passThrough":true,"outputPath":"list"});
+    let lists: Vec<_> = rows.iter().map(|r| json!({"list":r["list"]})).collect();
+    let nodes = vec![sets("n0", each, &[("k", "{n: k.n}")])];
+    let mut old = lists.clone();
+    old[0]["list"][0] = json!({"k":{}});
+    differ(&[("main", "i>n0", nodes)], &lists, &old, &lists).await;
+}
+
+#[tokio::test]
+async fn whole_results_which_are_equal_keep_their_nulls() {
+    let rows = [json!({"a":null}), json!({"a":1}), json!({})];
+    let nodes = |last: &str| {
+        let own = |id, value| sets(id, json!({}), &[("x", value), ("y", "2")]);
+        let seen = sets("n2", json!({}), &[("seen", "$root")]);
+        vec![own("n0", "a"), own("n1", last), seen]
+    };
+    let joined = "i>n0 i>n1 n0>n2 n1>n2 n2>o";
+    let seen = |v: Value| json!({"seen":v});
+    let bare = || seen(json!({"y":2}));
+    let null = || seen(json!({"x":null,"y":2}));
+    let of = |x: i64| seen(json!({"x":x,"y":2}));
+    let (old, new) = ([bare(), of(1), bare()], [null(), of(1), null()]);
+    differ(&[("main", joined, nodes("a"))], &rows, &old, &new).await;
+    let nodes = nodes("a == null ? null : 5");
+    differ(&[("main", joined, nodes)], &rows, &old, &new).await;
 }

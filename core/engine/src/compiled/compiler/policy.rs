@@ -301,7 +301,6 @@ impl Program {
             sites: compiler.sites,
             modules: 0,
             slots: compiler.slots,
-            merges: false,
             host: None,
             steps: false,
             links: Default::default(),

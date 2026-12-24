@@ -93,9 +93,6 @@ impl<'a> Frame<'a> {
             let before = self.failed;
             let mut out = self.eval(&a.source, &active, site, cx);
             out.resolve_missing();
-            if record.is_some() || a.source.reads_context && matches!(site, Site::Node(_)) {
-                out.detach()
-            }
             let stepped = |p: &&lane::Program| traced && p.has_steps();
             let stepped = a.source.program.as_ref().ok().filter(stepped);
             let position = || op.iter().position(|other| std::ptr::eq(other, a));

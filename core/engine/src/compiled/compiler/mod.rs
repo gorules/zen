@@ -27,7 +27,6 @@ struct Compiler {
     scripts: HashMap<(Name, Name), Script>,
     js_compiler: Option<rquickjs::Context>,
     shared_state: bool,
-    merges: bool,
     nodes: usize,
 }
 

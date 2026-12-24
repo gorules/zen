@@ -126,9 +126,7 @@ impl V {
         match (self.open(), next.open()) {
             (_, Self::Missing) => self.clone(),
             (_, Self::Null) => Self::Missing,
-            _ if matches!((self, &next), (Self::Live(a), Self::Live(b)) if Rc::ptr_eq(a, b)) => {
-                next
-            }
+            (Self::Record(_), Self::Record(_)) if *self == next => self.clone(),
             (mut record @ Self::Record(_), Self::Record(fields)) => {
                 for (key, v) in fields
                     .into_iter()
@@ -141,15 +139,6 @@ impl V {
             }
             _ => next,
         }
-    }
-    /// Would a merge of equal records differ from one of the same record?
-    pub fn murky(&self, next: &V) -> bool {
-        let (Self::Record(a), Self::Record(b)) = (self.open(), next.open()) else {
-            return false;
-        };
-        self.text() == next.text() && self.merge(next.clone()).text() != self.text()
-            || b.iter()
-                .any(|(k, v)| a.iter().any(|(l, w)| k == l && w.murky(v)))
     }
     fn reaches(&self, cell: &Rc<RefCell<V>>, seen: &mut Vec<*const RefCell<V>>) -> bool {
         match self {
@@ -306,7 +295,6 @@ pub struct Model<'s> {
     /// The written fields of each record, in order of their first write.
     order: Vec<Vec<Slot>>,
     pub domains: Vec<Domain<'s>>,
-    pub retained: Vec<Slot>,
     pub shared: Option<(Slot, Vec<Rc<RefCell<V>>>)>,
     /// Slots which a list outside shows, and whether their fields are final.
     pub pinned: Vec<Slot>,
@@ -320,7 +308,6 @@ impl<'s> Model<'s> {
             base: vec![vec![Base::Inherit; rows]; slots.len()],
             order: vec![vec![]; slots.len()],
             domains: vec![],
-            retained: vec![],
             shared: None,
             pinned: vec![],
             locked: false,
@@ -399,7 +386,7 @@ impl<'s> Model<'s> {
     }
     /// May its lists change without a copy of them elsewhere?
     pub fn private(&self) -> bool {
-        !self.locked && self.shared.is_none() && self.retained.is_empty()
+        !self.locked && self.shared.is_none()
     }
     /// Is it part of the shared record, or read before its own row is?
     pub fn reflects(&self, s: Slot) -> bool {
@@ -424,9 +411,7 @@ impl<'s> Model<'s> {
                     .find_map(shows)
                     .filter(|_| !changed.contains(&t));
                 let Some(source) = shown else { continue };
-                if shared != Some(source) && k == 0
-                    || self.retained.iter().any(|&s| self.related(s, t))
-                {
+                if shared != Some(source) && k == 0 {
                     return false;
                 }
                 changed.push(t)
@@ -600,9 +585,8 @@ impl<'s> Model<'s> {
             None => vec![V::Missing; rows.len()],
         };
         let pairs: Vec<_> = prior.into_iter().zip(self.values(value, rows)?).collect();
-        let murky = pairs.iter().any(|(a, b)| a.murky(b));
         let inside = self.slots.ancestors(target).any(|s| s == value);
-        if murky || inside || self.reflects(target) || !self.opens(target, rows) {
+        if inside || self.reflects(target) || !self.opens(target, rows) {
             return None;
         }
         let fresh = self.base[target.index()]
@@ -617,8 +601,8 @@ impl<'s> Model<'s> {
                     if value.index() < target.index() && pairs[k].1.kind() != Kinds::MISSING =>
                 {
                     let (a, b) = &pairs[k];
-                    let copied = a.kind() == Kinds::RECORD && b.kind() == Kinds::RECORD;
-                    if !copied && a.merge(b.clone()).text() == b.text() {
+                    let records = a.kind() == Kinds::RECORD && b.kind() == Kinds::RECORD;
+                    if (!records || a == b) && a.merge(b.clone()).text() == b.text() {
                         self.base[target.index()][r] = Base::Link(value)
                     }
                 }

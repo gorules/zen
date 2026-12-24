@@ -18,7 +18,6 @@ pub struct Program {
     pub(super) modules: usize,
     pub(super) slots: Slots,
     pub(super) body: Body,
-    pub(super) merges: bool,
     pub(super) host: Option<Host>,
     pub(super) steps: bool,
     pub(super) links: cache::Links,
@@ -221,12 +220,6 @@ pub(super) struct Script {
     pub draws: bool,
 }
 impl Op {
-    pub fn assignments(&self) -> Option<&Assign> {
-        match self {
-            Self::Assign(list) => Some(list),
-            _ => None,
-        }
-    }
     /// The items of a request share its draws and its host. Whether each one
     /// has to finish before the next one starts.
     pub fn in_turn(&self) -> bool {
@@ -589,8 +582,6 @@ pub(super) struct Node {
     pub needs_history: bool,
     pub join: Option<Join>,
     pub publish: Publish,
-    pub retain: bool,
-    pub merges: bool,
     pub changes: Option<Vec<Step>>,
     /// The quoted path of the part of its input it works on, if it selects
     /// nothing but plain fields.

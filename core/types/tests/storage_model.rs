@@ -90,7 +90,6 @@ struct Each {
     list: Slot,
     rows: Vec<usize>,
     item: Slot,
-    merges: bool,
     result: Slot,
     target: Slot,
 }
@@ -102,7 +101,6 @@ enum Op {
     Forward(Slot, Slot, Vec<usize>),
     /// Target, prior version and the value written over it.
     Merge(Slot, Option<Slot>, Slot, Vec<usize>),
-    Retain(Slot, bool),
     /// Items with the row they belong to, in order of arrival.
     Group(Slot, Vec<usize>, Vec<(usize, V)>, bool),
     /// Run the items of a list and publish one of their slots as a list.
@@ -150,8 +148,7 @@ impl Op {
                 let prior = (!random.one(4)).then(|| near(random, &all));
                 Self::Merge(slot, prior, near(random, &all), random.rows())
             }
-            13 => Self::Retain(slot, random.one(3)),
-            14 | 15 => {
+            13..=15 => {
                 let (active, records) = (random.rows(), random.one(2));
                 let item = |random: &mut Random| match records {
                     true => random.record(1),
@@ -170,7 +167,6 @@ impl Op {
                     list: near(random, &all),
                     rows: random.rows(),
                     item: *random.pick(&scopes[1..]),
-                    merges: random.one(2),
                     result: *random.pick(&all),
                     target: slot,
                 };
@@ -519,7 +515,7 @@ impl<'a> State<'a> {
         let legal = |test: bool| test.then_some(());
         match op {
             Op::Bind(slot, values, seed) => {
-                let values = &values[..n];
+                let values = values.get(..n)?;
                 legal(self.model.opens(*slot, &whole) && !self.model.reflects(*slot))?;
                 let mut random = Random::new(*seed);
                 if random.one(2) {
@@ -568,15 +564,7 @@ impl<'a> State<'a> {
             Op::Merge(target, prior, value, rows) => {
                 let rows = within(rows);
                 self.model.merge(*target, *prior, *value, &rows)?;
-                self.data.merge_field(*target, *prior, *value, &rows)
-            }
-            Op::Retain(slot, patched) => {
-                legal(self.model.shared.is_none())?;
-                match patched {
-                    true => self.data.retain_patched(*slot),
-                    false => self.data.retain(*slot),
-                }
-                self.model.retained.push(*slot)
+                self.data.merge_field(*target, *prior, *value, &rows, &[])
             }
             Op::Group(slot, active, items, records) => {
                 let active = within(active);
@@ -639,8 +627,7 @@ impl<'a> State<'a> {
                 let (mut data, mut model) = (self.spare(), Model::new(slots, 0));
                 self.data.exchange_list(*slot, &mut data);
                 std::mem::swap(&mut model, &mut self.model.domains[d].model);
-                let locked = self.model.locked || !self.model.retained.is_empty();
-                self.enter(&mut data, &mut model, locked, ops);
+                self.enter(&mut data, &mut model, self.model.locked, ops);
                 if *unshare && !data.escaped() {
                     data.unshare();
                     model.shared = None
@@ -675,7 +662,6 @@ impl<'a> State<'a> {
         let &Each {
             list,
             item,
-            merges,
             result,
             target,
             ..
@@ -708,10 +694,6 @@ impl<'a> State<'a> {
             data.clear(items.len());
             data.adopt(item, spread.1);
             model.set(item, items.into_iter().map(Base::Value).collect())
-        }
-        if merges && model.shared.is_none() {
-            data.retain_patched(item);
-            model.retained.push(item)
         }
         self.enter(&mut data, &mut model, lent || self.model.locked, ops);
         let all: Vec<_> = (0..model.rows).collect();
@@ -1081,13 +1063,11 @@ fn subset(data: &Storage, model: &Model, s: Slot, rows: &[usize], values: &[Know
         let rows: Vec<_> = rows.iter().copied().filter(known).collect();
         for &r in data.flat(s, &rows, Some(a)).iter() {
             let (prior, v) = (model.value(a, r).unwrap(), value(r));
-            if !prior.murky(v) {
-                assert_eq!(
-                    prior.merge(v.clone()).text(),
-                    v.text(),
-                    "flat {s:?} over {a:?} row {r}"
-                )
-            }
+            let merged = match v.kind().has(Kinds::NESTED) {
+                true => prior.merge(v.clone()),
+                false => prior,
+            };
+            assert_eq!(merged.text(), v.text(), "flat {s:?} over {a:?} row {r}")
         }
     }
 }

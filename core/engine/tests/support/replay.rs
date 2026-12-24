@@ -43,9 +43,13 @@ pub fn plain(v: &Value) -> Value {
         v => v.clone(),
     }
 }
-/// A list replaces what it is merged over, a scalar changes nothing.
+/// A list replaces what it is merged over. A scalar changes nothing, and
+/// neither does an equal record.
 pub fn merge(base: Value, next: Value) -> Value {
     fn fields(mut base: Fields, next: Fields) -> Value {
+        if base == next {
+            return base.into();
+        }
         for (key, v) in next {
             let v = match (base.remove(&key), v) {
                 (_, Value::Null) => continue,

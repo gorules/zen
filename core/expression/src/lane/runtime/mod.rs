@@ -17,7 +17,6 @@ pub use bind::{Bound, Projection, Records};
 pub(super) use columns::Vector;
 use columns::{Flags, Location};
 use loops::Run;
-use scalar::Captured;
 use std::rc::Rc;
 
 /// Zero denotes a live row. Allocate the index only on the first fault.
@@ -116,7 +115,6 @@ pub struct Runner<'a> {
     children: Faults,
     runs: Vec<Run<'a>>,
     scratch: Scratch,
-    captured: Captured<'a>,
     spare: Output<'a>,
     /// Intermediate results as (step, row, value), when they are asked for.
     notes: Option<Vec<(u32, usize, Variable)>>,

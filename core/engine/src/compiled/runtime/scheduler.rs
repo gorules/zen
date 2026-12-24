@@ -87,9 +87,6 @@ impl<'a> Frame<'a> {
             self.join(join, &node.edges, node.input, g, paths, live, cx)
         }
         self.receive(node, live);
-        if node.merges {
-            self.data.retain_patched(node.input)
-        }
         let view = history::Published {
             graph: g,
             paths,
@@ -122,9 +119,6 @@ impl<'a> Frame<'a> {
                     node.transform(data, r, value).into()
                 })
             }
-        }
-        if node.retain || cx.options.trace {
-            self.data.retain(node.output)
         }
         if let Some((start, time)) = start {
             time.set(start.elapsed().as_nanos() as u64);
@@ -184,8 +178,20 @@ impl<'a> Frame<'a> {
             Some(rows) => rows.len() == selected.len() || rows.binary_search(&r).is_ok(),
             None => true,
         };
+        // Only whole records can tell whether a null over a null stays.
+        let null = |s: &&(usize, Slot)| self.data.reader(s.1).kinds(selected).has(Kinds::NULL);
+        let twice = |f: &&JoinField| f.sources.iter().filter(null).count() > 1;
+        let nulls = join.fields.iter().filter(|_| several && !join.fresh);
+        let nulls: Vec<_> = nulls.filter(twice).collect();
+        let open = |r: usize| {
+            let live = |s: &&(usize, Slot)| incoming(r).contains(&s.0);
+            let null = |s: &&(usize, Slot)| live(s) && kind(s.1, r) == Kinds::NULL;
+            nulls
+                .iter()
+                .any(|f| f.sources.iter().filter(null).count() > 1)
+        };
         let regular = |rows: &[usize]| match shared {
-            _ if !rows.iter().all(|&r| ordered(r)) => false,
+            _ if !rows.iter().all(|&r| ordered(r) && !open(r)) => false,
             Some(base) => {
                 self.data.reader(base).records(rows) && rows.iter().all(|&r| flat(r) || !merged(r))
             }
@@ -290,8 +296,11 @@ impl<'a> Frame<'a> {
                     return false;
                 }
                 self.data.forward(node.output, input);
+                let fields = patches.iter().filter_map(|p| Some((p.prior?, p.value)));
+                let equal = self.data.equal(input, fields, rows);
                 for p in patches {
-                    self.data.merge_field(p.target, p.prior, p.value, rows)
+                    self.data
+                        .merge_field(p.target, p.prior, p.value, rows, &equal)
                 }
             }
             Publish::Value
@@ -359,7 +368,7 @@ impl<'a> Frame<'a> {
                     self.write(g.value, rows, |_, _| Cell::EmptyRecord)
                 }
                 for p in &g.exports {
-                    self.data.merge_field(p.target, p.prior, p.value, rows)
+                    self.data.merge_field(p.target, p.prior, p.value, rows, &[])
                 }
                 for &r in rows {
                     if let Some(err) = self.errors[r].take() {
@@ -409,9 +418,6 @@ impl<'a> Frame<'a> {
             self.fail(r, node.error("Expected an array"))
         }
         let len = parents.len();
-        if node.merges {
-            frame.data.retain_patched(item)
-        }
         let mut picks = Picks::default();
         let domain: Vec<_> = (0..len).collect();
         if len > 0 {

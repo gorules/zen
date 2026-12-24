@@ -402,19 +402,6 @@ impl<'a> Output<'a> {
             }
         }
     }
-    /// Records with nulls get objects of their own: merging a record over
-    /// the same object keeps its nulls.
-    pub fn detach(&mut self) {
-        if self.column().primitive() {
-            return;
-        }
-        for i in 0..self.len() {
-            let v = self.at(i);
-            if v.nullable() {
-                self.replace(i, v.materialize().deep_clone().into())
-            }
-        }
-    }
     pub(super) fn at(&self, row: usize) -> ValueRef<'a> {
         if let Some(cell) = self.exception(row) {
             return cell.clone();
@@ -568,15 +555,13 @@ pub struct Storage<'a> {
     bindings: Vec<Binding<'a>>,
     patched: Vec<bool>,
     pub(super) children: Vec<Vec<Slot>>,
-    // Opt-in identity for stable versions. Allocate cell storage on the
-    // first whole-value read, never on a projected field read.
-    retained: Vec<Option<OnceCell<Vec<OnceCell<Variable>>>>>,
     published: Vec<bool>,
     dirty: Vec<bool>,
     written: Vec<Slot>,
     buffers: Vec<Output<'a>>,
-    retaining: bool,
-    shared: Option<Slot>,
+    /// A record whose readers all get one object, which shows later writes.
+    /// The cells are there once somebody has read it whole.
+    shared: Option<(Slot, OnceCell<Vec<OnceCell<Variable>>>)>,
     // Empty masks mean all rows. Sparse parent stores can invalidate an
     // older descendant for just one row without rewriting the others.
     active: Vec<Vec<bool>>,
@@ -599,12 +584,10 @@ impl<'a> Storage<'a> {
             bindings: (0..layout.len()).map(|_| Binding::Unbound).collect(),
             patched: vec![false; layout.len()],
             children: vec![vec![]; layout.len()],
-            retained: vec![None; layout.len()],
             published: vec![false; layout.len()],
             dirty: vec![false; layout.len()],
             written: Vec::new(),
             buffers: Vec::new(),
-            retaining: false,
             shared: None,
             active: vec![Vec::new(); layout.len()],
             domains: Vec::new(),
@@ -624,11 +607,9 @@ impl<'a> Storage<'a> {
             self.patched[i] = false;
             self.children[i].clear();
             self.active[i].clear();
-            self.retained[i] = None;
             self.dirty[i] = false;
             self.published[i] = false;
         }
-        self.retaining = false;
         self.shared = None;
         for domain in &mut self.domains[..self.used] {
             debug_assert!(!domain.lent);
@@ -674,7 +655,6 @@ impl<'a> Storage<'a> {
         rows: &[usize],
         mut change: impl FnMut(usize, ValueRef<'a>) -> ValueRef<'a>,
     ) {
-        self.invalidate(slot, Some(rows));
         let Binding::Calculated(out) = &mut self.bindings[slot.index()] else {
             unreachable!("only a written slot is changed")
         };
@@ -701,44 +681,21 @@ impl<'a> Storage<'a> {
         }
         self.reflect(slot, None)
     }
-    /// Build each record or list of a version once for all whole reads. A
-    /// version which only forwards is kept by its source.
-    pub fn retain(&mut self, slot: Slot) {
-        let slot = self.origin(slot);
-        self.touch(slot);
-        self.retaining = true;
-        if self.retained[slot.index()].is_none() {
-            self.retained[slot.index()] = Some(OnceCell::new());
-            if let Binding::Forward(source, _) = self.bindings[slot.index()] {
-                self.retain_patched(source)
-            }
-        }
-        for i in 0..self.children[slot.index()].len() {
-            self.retain_patched(self.children[slot.index()][i])
-        }
-    }
-    pub fn retain_patched(&mut self, slot: Slot) {
-        if self.patched[self.origin(slot).index()] {
-            self.retain(slot)
-        }
-    }
     pub fn share(&mut self, record: Slot) {
-        self.retain(record);
-        self.shared = Some(record);
+        self.shared = Some((record, OnceCell::new()))
     }
     pub fn unshare(&mut self) {
-        if let Some(record) = self.shared.filter(|_| !self.escaped()) {
-            self.retained[record.index()] = None;
-            self.shared = None;
-        }
+        self.shared.take_if(|(_, cells)| cells.get().is_none());
     }
     pub fn escaped(&self) -> bool {
-        self.shared
-            .and_then(|s| self.retained[s.index()].as_ref())
-            .is_some_and(|cells| cells.get().is_some())
+        self.shared.as_ref().is_some_and(|s| s.1.get().is_some())
+    }
+    fn shares(&self, slot: Slot) -> bool {
+        self.shared.as_ref().is_some_and(|s| s.0 == slot)
     }
     fn reflect(&mut self, slot: Slot, rows: Option<&[usize]>) {
-        let Some(record) = self.shared.filter(|_| self.escaped()) else {
+        let shared = self.shared.as_ref();
+        let Some((&record, cells)) = shared.and_then(|(s, cells)| Some((s, cells.get()?))) else {
             return;
         };
         let Some(field) = std::iter::once(slot)
@@ -747,12 +704,7 @@ impl<'a> Storage<'a> {
         else {
             return;
         };
-        let (Step::Field(key), Some(cells)) = (
-            &self.layout[field].step,
-            self.retained[record.index()]
-                .as_ref()
-                .and_then(OnceCell::get),
-        ) else {
+        let Step::Field(key) = &self.layout[field].step else {
             return;
         };
         let mut links = vec![];
@@ -803,33 +755,6 @@ impl<'a> Storage<'a> {
             rows.push(r)
         }
         self.publish_selected(field, &rows, &plain)
-    }
-    fn invalidate(&mut self, slot: Slot, rows: Option<&[usize]>) {
-        if !self.retaining {
-            return;
-        }
-        for s in std::iter::once(slot)
-            .chain(self.layout.ancestors(slot))
-            .chain(self.layout.descendants(slot))
-        {
-            if s != slot && self.shared == Some(s) {
-                continue;
-            }
-            let Some(cache) = self.retained[s.index()].as_mut() else {
-                continue;
-            };
-            if let Some(rows) = rows {
-                if let Some(cells) = cache.get_mut() {
-                    for &r in rows {
-                        if let Some(cell) = cells.get_mut(r) {
-                            cell.take();
-                        }
-                    }
-                }
-            } else {
-                cache.take();
-            }
-        }
     }
     pub fn bind_view(&mut self, slot: Slot, view: View<'a, 'a>) {
         assert_eq!(view.len(), self.rows);
@@ -896,7 +821,7 @@ impl<'a> Storage<'a> {
         self.assembled(s) || !matches!(self.bindings[s.index()], Binding::Unbound)
     }
     fn assembled(&self, s: Slot) -> bool {
-        self.patched[s.index()] || self.retained[s.index()].is_some()
+        self.patched[s.index()] || self.shares(s)
     }
     fn place(&self, start: Slot, below: bool) -> Option<(Slot, SmallVec<[&'a Step; 4]>)> {
         let mut s = start;
@@ -971,7 +896,6 @@ impl<'a> Storage<'a> {
         if rows.is_empty() {
             return;
         }
-        self.invalidate(slot, Some(rows));
         let index = slot.index();
         let mut initialized = 0;
         if !matches!(self.bindings[index], Binding::Calculated(_)) {
@@ -1302,21 +1226,59 @@ impl<'a> Storage<'a> {
             _ => s,
         }
     }
-    /// Null removes an existing field in a merge. Missing leaves it alone.
+    /// The rows on which a record equals the one it is merged into, given all
+    /// of its fields and the ones they replace, if any nulls could tell.
+    pub fn equal(
+        &self,
+        record: Slot,
+        fields: impl Iterator<Item = (Slot, Slot)> + Clone,
+        rows: &[usize],
+    ) -> Vec<usize> {
+        let null = |s| self.reader(s).kinds(rows).has(Kinds::NULL);
+        if !fields.clone().any(|(v, w)| null(w) && null(v)) {
+            return vec![];
+        }
+        let fields: Vec<_> = fields
+            .map(|(v, w)| (self.reader(v), self.reader(w)))
+            .collect();
+        let same = |&r: &usize| {
+            let mut known = 0;
+            let mut fields = fields.iter().map(|(v, w)| (v.observe(r), w.observe(r)));
+            fields.all(|(v, w)| {
+                known += usize::from(!matches!(v, ValueRef::Missing));
+                v.kind() == w.kind() && v.equals(&w)
+            }) && self.observe(record, r).fields().len() == known
+        };
+        rows.iter().copied().filter(same).collect()
+    }
+    /// Null removes an existing field in a merge, but for the rows where whole
+    /// records are equal. Missing leaves it alone.
     /// Reuse a complete immutable version when no recursive merge is needed.
-    pub fn merge_field(&mut self, target: Slot, prior: Option<Slot>, value: Slot, rows: &[usize]) {
+    pub fn merge_field(
+        &mut self,
+        target: Slot,
+        prior: Option<Slot>,
+        value: Slot,
+        rows: &[usize],
+        equal: &[usize],
+    ) {
         let whole = rows.len() == self.rows && rows.iter().copied().eq(0..self.rows);
+        let stays = |r: usize| equal.binary_search(&r).is_ok();
         if (whole || !self.stored(target)) && value.index() < target.index() {
             let next = self.reader(value);
             let prior = LazyCell::new(|| prior.map(|p| self.reader(p)).unwrap_or_default());
-            let clash = |&r: &usize| {
-                let v = next.observe(r);
-                v.is_null() || v.is_record() && prior.observe(r).is_record()
+            let clash = |&r: &usize| match next.observe(r) {
+                ValueRef::Null => !stays(r),
+                v if v.is_record() => {
+                    let prior = prior.observe(r);
+                    prior.is_record() && !prior.same_source(&v)
+                }
+                v => v.is_null(),
             };
             let settled = || {
                 let kinds = next.kinds(rows);
-                let nested = || prior.kinds(rows).has(Kinds::RECORD) && rows.iter().any(clash);
-                !kinds.has(Kinds::ABSENT) && !(kinds.has(Kinds::RECORD) && nested())
+                let nested = || kinds.has(Kinds::RECORD) && prior.kinds(rows).has(Kinds::RECORD);
+                !kinds.has(Kinds::ABSENT) && !nested() || !rows.iter().any(clash)
             };
             if !rows.first().is_some_and(clash) && (rows.len() == 1 || settled()) {
                 drop((prior, next));
@@ -1327,6 +1289,7 @@ impl<'a> Storage<'a> {
         let next = self.reader(value);
         let prior = prior.map(|p| self.reader(p)).unwrap_or_default();
         out.collect_typed(rows.len(), |i| match next.at(rows[i]) {
+            ValueRef::Null if stays(rows[i]) => ValueRef::Null,
             v if !v.is_null() && !v.is_record() => v,
             v => prior.at(rows[i]).merge(v),
         });
@@ -1338,12 +1301,13 @@ impl<'a> Storage<'a> {
     pub fn flat<'r>(&self, s: Slot, rows: &'r [usize], ancestor: Option<Slot>) -> Cow<'r, [usize]> {
         let mut flat = Cow::Borrowed(rows);
         let ancestor = ancestor.map(|a| self.origin(a));
-        let mut last = s;
+        let (mut last, mut changed) = (s, false);
         for layer in self.layers(s) {
             if !self.active[layer.index()].is_empty() {
                 return Cow::Borrowed(&[]);
             }
             last = layer;
+            changed |= Some(layer) != ancestor && !self.children[layer.index()].is_empty();
             for &child in &self.children[layer.index()] {
                 let next = self.reader(child);
                 let kinds = next.kinds(&flat);
@@ -1367,8 +1331,10 @@ impl<'a> Storage<'a> {
                 break;
             }
         }
-        if ancestor.is_some_and(|a| a != last) {
-            return Cow::Borrowed(&[]);
+        match ancestor {
+            Some(a) if a != last => return Cow::Borrowed(&[]),
+            Some(_) if !changed => return Cow::Borrowed(rows),
+            _ => {}
         }
         let Some(base) = self.resolve(last, true) else {
             return Cow::Borrowed(&[]);
@@ -1384,7 +1350,6 @@ impl<'a> Storage<'a> {
     }
     fn replace(&mut self, slot: Slot, next: Binding<'a>) -> Binding<'a> {
         self.touch(slot);
-        self.invalidate(slot, None);
         if self.patched[slot.index()] {
             for s in self.layout.descendants(slot) {
                 let index = s.index();
@@ -1593,12 +1558,7 @@ impl<'a> Storage<'a> {
         if row >= self.rows {
             return ValueRef::Missing;
         }
-        match self.find::<false>(s, row) {
-            Found::Node(..) if self.retained[s.index()].is_some() => {
-                ValueRef::Computed(self, s, row)
-            }
-            found => found.borrow(),
-        }
+        self.find::<false>(s, row).borrow()
     }
     fn present(&self, mut s: Slot, row: usize) -> bool {
         loop {
@@ -1717,15 +1677,14 @@ impl<'a> Storage<'a> {
     pub(super) fn at(&self, s: Slot, row: usize) -> ValueRef<'a> {
         self.read(s, row, None)
     }
-    /// Retains what it reads, but not a row which its source has yet to write.
     pub fn read(&self, s: Slot, row: usize, omit: Omit) -> ValueRef<'a> {
         if row >= self.rows {
             return ValueRef::Missing;
         }
         if omit.is_none()
-            && let Some(cache) = &self.retained[s.index()]
+            && let Some((_, cells)) = self.shared.as_ref().filter(|shared| shared.0 == s)
         {
-            let cells = cache.get_or_init(|| (0..self.rows).map(|_| OnceCell::new()).collect());
+            let cells = cells.get_or_init(|| (0..self.rows).map(|_| OnceCell::new()).collect());
             if let Some(v) = cells[row].get() {
                 return v.clone().into();
             }
@@ -1733,9 +1692,7 @@ impl<'a> Storage<'a> {
                 ValueRef::Missing => return ValueRef::Missing,
                 v => v.into(),
             };
-            if let Variable::Object(record) = &mut v
-                && self.shared == Some(s)
-            {
+            if let Variable::Object(record) = &mut v {
                 Rc::make_mut(record);
             }
             return cells[row].get_or_init(|| v).clone().into();
@@ -1767,7 +1724,7 @@ impl<'a> Storage<'a> {
             }
             layers.push(prior);
             prior = source;
-            if omit.is_none() && self.retained[prior.index()].is_some() {
+            if omit.is_none() && self.shares(prior) {
                 break;
             }
         }
@@ -1793,9 +1750,7 @@ impl<'a> Storage<'a> {
                     break;
                 }
                 leaf = *child;
-                if !matches!(self.bindings[leaf.index()], Binding::Unbound)
-                    || self.retained[leaf.index()].is_some()
-                {
+                if !matches!(self.bindings[leaf.index()], Binding::Unbound) || self.shares(leaf) {
                     break;
                 }
             }
@@ -1827,7 +1782,6 @@ impl<'a> Storage<'a> {
             .flat_map(|layer| &self.children[layer.index()])
             .filter(|c| self.active(**c, row) || self.patched[c.index()])
             .map(|&child| (child, &self.layout[child].step));
-        let mut kept = None;
         let mut fields = match base {
             Variable::Array(mut items) => {
                 let cells = Rc::make_mut(&mut items).get_mut();
@@ -1840,10 +1794,7 @@ impl<'a> Storage<'a> {
                 }
                 return Variable::Array(items).into();
             }
-            Variable::Object(fields) => {
-                kept = (Rc::strong_count(&fields) > 1).then(|| fields.clone());
-                Rc::unwrap_or_clone(fields).into_inner()
-            }
+            Variable::Object(fields) => Rc::unwrap_or_clone(fields).into_inner(),
             _ => VariableMap::with_capacity(self.children[s.index()].len()),
         };
         let mut present = !absent;
@@ -1856,7 +1807,6 @@ impl<'a> Storage<'a> {
             }
             match self.read(child, row, omit) {
                 ValueRef::Missing => {
-                    kept.take_if(|_| fields.get_str(key).is_some());
                     fields.remove_str(key);
                 }
                 v => {
@@ -1864,20 +1814,17 @@ impl<'a> Storage<'a> {
                     if hidden {
                         continue;
                     }
-                    let v = v.into();
-                    kept.take_if(|_| fields.get_str(key) != Some(&v));
                     if distinct {
-                        fields.append(key, v);
+                        fields.append(key, v.into());
                     } else {
-                        fields.insert_str(key, v);
+                        fields.insert_str(key, v.into());
                     }
                 }
             }
         }
-        match kept {
-            Some(same) => Variable::Object(same).into(),
-            None if present => Variable::from_object(fields).into(),
-            None => ValueRef::Missing,
+        if !present {
+            return ValueRef::Missing;
         }
+        Variable::from_object(fields).into()
     }
 }

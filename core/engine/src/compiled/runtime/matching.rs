@@ -349,7 +349,6 @@ impl<'a> Frame<'a> {
                 }
                 let mut out = self.eval(cell, &active, Site::Quiet, cx);
                 out.resolve_missing();
-                out.detach();
                 for (k, &r) in active.iter().enumerate() {
                     matched[r] = self.reason(cell, k).is_none()
                 }

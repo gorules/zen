@@ -584,6 +584,8 @@ pub(super) struct Policy {
     pub schema: Arc<EvalArtifact>,
     pub goals: Vec<Name>,
     pub required: Vec<Required>,
+    /// Every step of the required paths once, by record.
+    pub asked: Vec<(Slot, Vec<Slot>)>,
     pub roots: Vec<BlockId>,
     pub blocks: Vec<Block>,
     pub lists: Vec<EntityList>,

@@ -1,5 +1,6 @@
 use serde_json::{json, Value};
 use std::fmt::{Display, Formatter};
+use zen_expression::lane::rows::ByRow;
 use zen_expression::lane::{Column, Columns, Output, Program, Runner, Slot, Slots, Storage, View};
 use zen_expression::{evaluate_expression, Variable};
 

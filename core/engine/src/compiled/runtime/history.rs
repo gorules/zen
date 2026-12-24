@@ -4,6 +4,7 @@ use super::scheduler::{Outcomes, Route};
 use super::*;
 use lane::Projection;
 use std::cell::{Cell as Counter, RefCell};
+use zen_expression::lane::rows::BySlot;
 
 pub(super) trait History {
     fn read(
@@ -93,7 +94,6 @@ impl Published<'_> {
         path: &[Step],
         whole: &Counter<usize>,
     ) -> Variable {
-        // Project a linked field before asking Storage for a patched parent.
         if !path.is_empty() && !matches!(&path[0], Step::Field(k) if k.as_str()=="$nodes") {
             if let Some(field) = path
                 .iter()

@@ -81,7 +81,7 @@ impl<'a> Session<'a> {
     pub fn journal(&self) -> Option<&Journal> {
         self.journal.as_ref()
     }
-    pub async fn run(&mut self, input: impl Into<View<'a>>, options: EvaluationOptions) {
+    pub async fn run(&mut self, input: impl Into<View<'a, 'a>>, options: EvaluationOptions) {
         let evaluation = RuntimeOptions {
             now: options.now,
             timezone: options.timezone,
@@ -111,8 +111,8 @@ impl<'a> Session<'a> {
         let f = &mut self.frame;
         f.reset(n, options.trace);
         f.instrument(&mut cx);
-        let rows = input.column();
-        if self.plan.merges && rows.loose_nulls() {
+        if self.plan.merges && input.base().loose_nulls() {
+            use zen_expression::lane::rows::ByRow;
             let mut out = f.data.buffer();
             let values = out.values();
             values.extend((0..n).map(|i| match input.at(i) {
@@ -148,8 +148,6 @@ impl Context<'_> {
             .expect("graph extensions")
             .extensions(Default::default(), self.evaluation)
     }
-    // An enclosing ordered phase already owns the extension state in
-    // nested calls. Otherwise open it for exactly one logical request.
     fn enter(&mut self, serial: bool) -> bool {
         if !serial || self.request.is_some() {
             return false;
@@ -256,6 +254,10 @@ impl<'a> Frame<'a> {
     ) {
         self.changed(target);
         self.data.write(target, rows, get)
+    }
+    fn copy(&mut self, target: Slot, source: Slot, rows: &[usize]) {
+        self.changed(target);
+        self.data.copy(target, source, rows)
     }
 }
 

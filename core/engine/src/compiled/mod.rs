@@ -2,6 +2,7 @@
 //! addresses. A session owns the scratch and borrows the program and inputs.
 mod cache;
 mod compiler;
+mod intake;
 mod output;
 mod program;
 mod runtime;

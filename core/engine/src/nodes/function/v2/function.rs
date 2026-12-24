@@ -7,7 +7,7 @@ use crate::nodes::function::v2::limits::Limits;
 use crate::nodes::function::v2::listener::{RuntimeEvent, RuntimeListener};
 use crate::nodes::function::v2::module::console::{Console, Log};
 use crate::nodes::function::v2::module::ModuleLoader;
-use crate::nodes::function::v2::serde::{JsValue, JsValueWithNodes};
+use crate::nodes::function::v2::serde::{JsValue, JsValueWithNodes, Names};
 use rquickjs::prelude::This;
 use rquickjs::promise::{MaybePromise, PromiseState};
 use rquickjs::{
@@ -34,7 +34,7 @@ pub struct Function {
     limits: Option<Rc<Limits>>,
 }
 
-type Kept = Persistent<Value<'static>>;
+pub(crate) type Kept = Persistent<Value<'static>>;
 pub(crate) type Handler = Persistent<rquickjs::Function<'static>>;
 
 impl Debug for Function {
@@ -129,8 +129,6 @@ impl Function {
         source: &str,
         code: Option<&Bytecode>,
     ) -> FunctionResult {
-        // The bytecode embeds its original module name. QuickJS may assign
-        // a different one for later registrations in the same request.
         let code = code.filter(|m| m.name() == name);
         let maybe_error: Option<FunctionError> = async_with!(&self.ctx => |ctx| {
             let module=match code {
@@ -212,30 +210,53 @@ impl Function {
         handler: &Handler,
         data: impl for<'js> IntoJs<'js>,
     ) -> FunctionResult<Variable> {
-        let finish = |ctx: &Ctx, value: Value| -> FunctionResult<Variable> {
-            let value: JsValue = MaybePromise::from_value(value).finish().catch(ctx)?;
+        let call = |ctx: Ctx| {
+            let handler = handler.clone().restore(&ctx)?;
+            Self::call(&ctx, limits, &handler, data, &mut Names::default())
+        };
+        match self.ctx.with(call).await? {
+            Ok(value) => Ok(value),
+            Err(promise) => self.wait(limits, promise).await,
+        }
+    }
+
+    /// Call a handler. Gives its promise if that needs more than the jobs
+    /// which are ready. All of them run, as they can still change the result.
+    pub(crate) fn call<'js>(
+        ctx: &Ctx<'js>,
+        limits: &Limits,
+        handler: &rquickjs::Function<'js>,
+        data: impl IntoJs<'js>,
+        names: &mut Names<'js>,
+    ) -> FunctionResult<Result<Variable, Kept>> {
+        let value: Value = handler.call((data, 5)).catch(ctx)?;
+        let pending = |p: &Promise| p.state() == PromiseState::Pending;
+        if let Some(promise) = value.as_promise().filter(|p| pending(p)) {
+            let settled = rquickjs::Function::new(ctx.clone(), || {}).catch(ctx)?;
+            let then = promise.then().catch(ctx)?;
+            then.call::<_, ()>((This(promise.clone()), settled.clone(), settled))
+                .catch(ctx)?;
+            while limits.exceeded().is_none() && ctx.execute_pending_job() {}
+            if pending(promise) {
+                limits.check()?;
+                return Ok(Err(Persistent::save(ctx, value)));
+            }
+        }
+        limits.check()?;
+        let value = match value.as_promise() {
+            Some(promise) => promise.finish().catch(ctx)?,
+            None => value,
+        };
+        Ok(Ok(names.read(ctx, value).catch(ctx)?))
+    }
+
+    pub(crate) async fn wait(&self, limits: &Limits, promise: Kept) -> FunctionResult<Variable> {
+        self.settle(limits, &promise).await?;
+        let finish = |ctx: Ctx| -> FunctionResult<Variable> {
+            let value = MaybePromise::from_value(promise.restore(&ctx)?);
+            let value: JsValue = value.finish().catch(&ctx)?;
             Ok(value.0)
         };
-        let call = |ctx: Ctx| -> FunctionResult<Result<Variable, Kept>> {
-            let handler = handler.clone().restore(&ctx)?;
-            let value: Value = handler.call((data, 5)).catch(&ctx)?;
-            let pending = |p: &&Promise| p.state() == PromiseState::Pending;
-            let Some(promise) = value.as_promise().filter(pending) else {
-                limits.check()?;
-                return finish(&ctx, value).map(Ok);
-            };
-            let settled = rquickjs::Function::new(ctx.clone(), || {}).catch(&ctx)?;
-            let then = promise.then().catch(&ctx)?;
-            then.call::<_, ()>((This(promise.clone()), settled.clone(), settled))
-                .catch(&ctx)?;
-            Ok(Err(Persistent::save(&ctx, value)))
-        };
-        let value = match self.ctx.with(call).await? {
-            Ok(value) => return Ok(value),
-            Err(promise) => promise,
-        };
-        self.settle(limits, &value).await?;
-        let finish = |ctx: Ctx| finish(&ctx, value.restore(&ctx)?);
         self.ctx.with(finish).await
     }
 

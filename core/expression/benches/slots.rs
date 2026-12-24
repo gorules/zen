@@ -3,6 +3,7 @@ use rust_decimal::Decimal;
 use serde_json::json;
 use std::hint::black_box;
 use std::time::{Duration, Instant};
+use zen_expression::lane::rows::ByRow;
 use zen_expression::lane::{Column, Columns, Output, Program, Runner, View};
 use zen_expression::{compile_expression, vm::VM, Scope, Variable};
 
@@ -209,7 +210,6 @@ fn main() {
                 runner.run(&bound, &mut out);
                 black_box(&out);
             }) / size;
-            // A compiled expression, one new binding, and no retained buffers.
             let fresh = median(|| {
                 let mut result = Output::new();
                 let mut fresh_runner = Runner::new();

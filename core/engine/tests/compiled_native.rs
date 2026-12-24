@@ -6,6 +6,7 @@ use zen_engine::{
     model::DecisionContent,
     DecisionEngine, EvaluationOptions, Variable,
 };
+use zen_expression::lane::rows::ByRow;
 
 struct Case;
 impl Case {

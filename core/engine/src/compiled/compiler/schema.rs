@@ -6,6 +6,7 @@ use crate::nodes::{
 };
 use jsonschema::Validator;
 use serde_json::Value;
+use zen_expression::lane::rows::ByRow;
 
 /// A proof that rows are valid as they are. Rows without one still go through
 /// NodeContext::validate, including its null retry.
@@ -74,7 +75,7 @@ impl Validation {
         rows: &[usize],
     ) -> Vec<usize> {
         let mut passed = vec![true; rows.len()];
-        self.root.test(data.view(root).column(), rows, &mut passed);
+        self.root.test(data.view(root), rows, &mut passed);
         let rows = rows.iter().zip(passed);
         rows.filter_map(|(&r, passed)| (!passed).then_some(r))
             .collect()
@@ -194,27 +195,27 @@ impl Property {
     }
     /// Strike out the rows which do not pass. Records in columns are tested a
     /// field at a time, whole ones a row at a time.
-    fn test(&self, column: Column, rows: &[usize], passed: &mut [bool]) {
-        let records = |rows| match column {
-            Column::Computed(data, slot) => data.reader(slot).records(rows),
-            Column::Any(_) | Column::Json(_) | Column::Refs(_) => false,
-            column => lane::Reader::from(View::from(column)).records(rows),
+    fn test(&self, view: View, rows: &[usize], passed: &mut [bool]) {
+        let records = |rows| match view.whole() {
+            Some(Column::Computed(data, slot)) => data.reader(slot).records(rows),
+            Some(Column::Any(_) | Column::Json(_) | Column::Refs(_)) => false,
+            _ => lane::Reader::from(view).records(rows),
         };
         let strike = |passed: &mut [bool], test: &dyn Fn(usize) -> bool| {
             let rows = passed.iter_mut().zip(rows);
             rows.for_each(|(passed, &r)| *passed = *passed && test(r))
         };
         match &self.check {
-            Some(check) if check.covers(column) && rows.iter().all(|&r| r < column.len()) => {}
+            Some(check) if check.covers(view.base()) && rows.iter().all(|&r| r < view.len()) => {}
             Some(Check::Record(fields)) if records(rows) => {
                 for f in fields {
-                    match column.field(&f.key) {
-                        Some(column) => f.test(column, rows, passed),
-                        None => strike(passed, &|r| f.accepts(&column.at(r).field(&f.key))),
+                    match view.field(&f.key) {
+                        Some(field) => f.test(field, rows, passed),
+                        None => strike(passed, &|r| f.accepts(&view.at(r).field(&f.key))),
                     }
                 }
             }
-            _ => strike(passed, &|r| self.accepts(&column.at(r))),
+            _ => strike(passed, &|r| self.accepts(&view.at(r))),
         }
     }
 }

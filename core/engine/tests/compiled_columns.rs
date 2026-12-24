@@ -105,7 +105,10 @@ async fn passed_columns_are_borrowed_and_written_fields_are_typed() {
         if matches!(n.buffer(), Buffer::Float64([_, _, _]))));
     let (offsets, items) = session.columns().field("codes").unwrap().items();
     assert_eq!(*offsets, [0, 2, 2, 3]);
-    assert!(matches!(items.borrowed(), Some(Column::Text(_))));
+    assert!(matches!(
+        items.borrowed().and_then(View::whole),
+        Some(Column::Text(_))
+    ));
     session
         .run(View::from(&input).select(&[2, 0, 2]), Default::default())
         .await;
@@ -294,4 +297,199 @@ async fn a_failure_belongs_to_the_block_that_caused_it() {
     assert_eq!(failed, [false, true, true, false]);
     assert_eq!(Case::entry(&session, &["rate"]).failed, [1]);
     assert_eq!(Case::entry(&session, &["fee"]).failed, [2]);
+}
+
+/// Columns by type, with gaps and nulls around them, as a table would give them.
+struct Packed;
+impl Packed {
+    fn column(rows: &[Option<&Value>]) -> Column<'static> {
+        fn leak<T>(rows: impl IntoIterator<Item = T>) -> &'static [T] {
+            Box::leak(rows.into_iter().collect())
+        }
+        let given = leak(rows.iter().map(Option::is_some));
+        let valid = leak(rows.iter().map(|v| v.is_some_and(|v| !v.is_null())));
+        let held: Vec<_> = rows.iter().map(|v| v.filter(|v| !v.is_null())).collect();
+        let all = |test: fn(&Value) -> bool| held.iter().flatten().all(|v| test(v));
+        let column = if all(Value::is_string) {
+            let text = |v: &Option<&Value>| Some(&*v.as_ref()?.as_str()?.to_owned().leak());
+            Column::Text(leak(held.iter().map(|v| text(v).unwrap_or(""))))
+        } else if all(Value::is_i64) {
+            let number = |v: &Option<&Value>| v.and_then(Value::as_i64).unwrap_or(0);
+            Column::I64(leak(held.iter().map(number)))
+        } else if all(Value::is_array) {
+            let lists = held.iter().map(|v| v.and_then(Value::as_array));
+            let ends = lists.clone().scan(0, |end, list| {
+                *end += list.map_or(0, Vec::len);
+                Some(*end)
+            });
+            let items: Vec<_> = lists.flatten().flatten().map(Some).collect();
+            let offsets = leak(std::iter::once(0).chain(ends));
+            Column::List(offsets, Box::leak(Self::column(&items).into()))
+        } else if all(Value::is_object) {
+            let mut columns = Columns::new(rows.len());
+            for key in held
+                .iter()
+                .flatten()
+                .flat_map(|v| v.as_object().unwrap().keys())
+            {
+                if columns.get(key).is_none() {
+                    let field: Vec<_> = held.iter().map(|v| v.and_then(|v| v.get(key))).collect();
+                    columns = columns.with(key, Self::column(&field))
+                }
+            }
+            Column::Struct(Box::leak(columns.into()))
+        } else {
+            Column::Json(leak(held.iter().map(|v| v.cloned().unwrap_or(Value::Null))))
+        };
+        let column = match valid.contains(&false) {
+            true => Column::Nullable(Box::leak(column.into()), valid),
+            false => column,
+        };
+        match given.contains(&false) {
+            true => Column::Present(Box::leak(column.into()), given),
+            false => column,
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_policy_checks_columns_like_single_requests() {
+    let property = |name: &str, kind: &str, more: Value| {
+        let mut p = json!({"id": name, "name": name, "type": kind, "optional": true});
+        p.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        p
+    };
+    let model = |name: &str, properties: Value| json!({"id": name, "type": "dataModel", "props": {"data": {"name": name, "scope": "entity", "properties": properties}}});
+    let block = |key: &str, value: &str| json!({"id": key, "type": "expression", "props": {"data": {"key": key, "value": value}}});
+    let policy = |written: bool| {
+        let mut blocks = vec![
+            model(
+                "order",
+                json!([
+                    property("day", "date", json!({})),
+                    property("size", "number", json!({"optional": false})),
+                    property("stops", "date", json!({"array": true})),
+                    property(
+                        "lines",
+                        "relationship",
+                        json!({"target": "line", "array": true})
+                    ),
+                    property("owner", "relationship", json!({"target": "person"})),
+                ]),
+            ),
+            model(
+                "line",
+                json!([
+                    property("due", "date", json!({})),
+                    property("price", "number", json!({}))
+                ]),
+            ),
+            model(
+                "person",
+                json!([
+                    property("born", "date", json!({})),
+                    property("name", "string", json!({}))
+                ]),
+            ),
+            block(
+                "order.next",
+                "order.day == null ? 'none' : d(order.day).add(1, 'day').format('%Y-%m-%d')",
+            ),
+            block(
+                "order.total",
+                "sum(map(order.lines ?? [], #.price ?? 0)) + order.size",
+            ),
+            block(
+                "order.dues",
+                "map(order.lines ?? [], #.due == null ? 'none' : d(#.due).format('%d.%m.%Y'))",
+            ),
+            block("order.ends", "map(order.stops ?? [], #.format('%d.%m.%Y'))"),
+            block(
+                "order.age",
+                "order.owner.born == null ? 0 : d(order.owner.born).year()",
+            ),
+        ];
+        if written {
+            blocks.push(block(
+                "line.month",
+                "line.due == null ? 0 : d(line.due).month()",
+            ))
+        }
+        json!({ "blocks": blocks })
+    };
+    let mut state = 11u64;
+    let mut random = move |n: usize| {
+        state = state
+            .wrapping_mul(0x5851F42D4C957F2D)
+            .wrapping_add(0x14057B7EF767814F);
+        (state >> 33) as usize % n
+    };
+    let programs = [
+        Case::prepare(&[("main", policy(false))], &[]).await,
+        Case::prepare(&[("main", policy(true))], &[]).await,
+    ];
+    let (mut failed, mut passed) = (0, 0);
+    for round in 0..300 {
+        let odd = [0, 0, 30, 6][round % 4];
+        let mut date = |random: &mut dyn FnMut(usize) -> usize| match random(12) {
+            0 => json!(null),
+            _ if odd > 0 && random(odd) == 0 => {
+                [json!(""), json!("soon"), json!(7)][random(3)].clone()
+            }
+            n => json!(format!("2025-{:02}-{:02}", n % 12 + 1, random(28) + 1)),
+        };
+        let rows: Vec<Value> = (0..1 + random(7))
+            .map(|_| {
+                let lines = (0..random(4)).map(|_| match random(9) {
+                    0 => json!({"price": random(9)}),
+                    1 if odd > 0 => json!(null),
+                    _ => json!({"due": date(&mut random), "price": random(9)}),
+                });
+                let lines: Vec<_> = lines.collect();
+                let stops: Vec<_> = (0..random(3)).map(|_| date(&mut random)).collect();
+                let stops: Vec<_> = stops.into_iter().filter(|v| !v.is_null()).collect();
+                let mut order = json!({"day": date(&mut random), "lines": lines, "stops": stops,
+                    "size": random(9), "owner": {"born": date(&mut random), "name": "a"}});
+                let fields = order.as_object_mut().unwrap();
+                for key in ["day", "size", "stops", "lines", "owner"] {
+                    match random(40) {
+                        0 => drop(fields.remove(key)),
+                        1 => drop(fields.insert(key.into(), json!(null))),
+                        2 if odd > 0 => drop(fields.insert(key.into(), json!("text"))),
+                        _ => {}
+                    }
+                }
+                json!({ "order": order })
+            })
+            .collect();
+        for program in &programs {
+            let whole: Vec<_> = rows.iter().map(Some).collect();
+            let mut columns = program.session();
+            columns
+                .run(View::from(Packed::column(&whole)), Default::default())
+                .await;
+            for (r, row) in rows.iter().enumerate() {
+                let mut single = program.session();
+                single
+                    .run(std::slice::from_ref(row), Default::default())
+                    .await;
+                let answer = |s: &Session, r| match s.error(r) {
+                    Some(e) => json!(format!("{e:?}")),
+                    None => s.result(r).unwrap().to_value(),
+                };
+                let (want, got) = (answer(&single, 0), answer(&columns, r));
+                assert_eq!(got, want, "round {round}, row {r}: {row}");
+                match want.is_string() {
+                    true => failed += 1,
+                    false => passed += 1,
+                }
+            }
+        }
+    }
+    assert!(
+        passed > 1000 && failed > 200,
+        "{passed} passed, {failed} failed"
+    );
 }

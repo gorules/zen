@@ -108,14 +108,16 @@ impl Slots {
     pub fn descendants(&self, s: Slot) -> impl Iterator<Item = Slot> + '_ {
         let mut stack = smallvec::SmallVec::<[std::slice::Iter<'_, Slot>; 8]>::new();
         stack.push(self.children(s).iter());
-        std::iter::from_fn(move || loop {
-            if let Some(&id) = stack.last_mut()?.next() {
-                if !self.children(id).is_empty() {
-                    stack.push(self.children(id).iter())
+        std::iter::from_fn(move || {
+            loop {
+                if let Some(&id) = stack.last_mut()?.next() {
+                    if !self.children(id).is_empty() {
+                        stack.push(self.children(id).iter())
+                    }
+                    return Some(id);
                 }
-                return Some(id);
+                stack.pop();
             }
-            stack.pop();
         })
     }
     /// Dotted object fields. Use field for a literal key containing a dot.
@@ -208,8 +210,6 @@ impl Mapping {
         item: Slot,
     ) -> Option<Self> {
         assert_eq!(self.source, local.id);
-        // Only the item scope is accessible to an independent closure.
-        // The other outer addresses may belong to a different layout.
         let mut addresses = if self.target == enclosing.id {
             self.addresses.clone()
         } else {

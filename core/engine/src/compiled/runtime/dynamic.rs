@@ -1,5 +1,6 @@
 use super::*;
 use crate::model::{DecisionContent, GraphContent};
+use zen_expression::lane::rows::BySlot;
 
 // The loader is observable. Coalesce a run only after each logical call
 // returned the same immutable graph. No key cache crosses loader calls.
@@ -45,8 +46,6 @@ impl Resolved {
         };
         let mut nodes = g.nodes.iter();
         let pure = nodes.all(|n| n.effects == 0 && direct(&n.op));
-        // An item failure prevents loading later items of that parent.
-        // Only simple direct reads on a record can continue without a barrier.
         let projections = pure
             && g.nodes.iter().all(|n| {
                 n.each.is_none()
@@ -111,7 +110,6 @@ impl Frame<'_> {
                 skip = end;
                 continue;
             }
-            // One request sees one version of the child.
             if begins {
                 let result = loader
                     .load(key)
@@ -193,8 +191,6 @@ impl Frame<'_> {
         f.start_child(rows.len(), cx);
         f.descend(self, rows.iter().copied());
         let from = node.each.map_or(node.arg, |e| e.item);
-        // Resolved plans borrow the caller's live view until this invocation
-        // returns.
         let view = self.data.view(from);
         let selected = if rows.len() == view.len() {
             view

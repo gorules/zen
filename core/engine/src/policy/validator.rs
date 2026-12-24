@@ -3,11 +3,10 @@ use std::sync::Arc;
 use ahash::{HashMap, HashMapExt, HashSet};
 use zen_expression::context::Timezone;
 use zen_expression::variable::Variable;
-use zen_types::view::ValueRef;
 
 use crate::nodes::input::dates::DeclaredDates;
 use crate::policy::ir::{DataModelIr, DictionaryIr, Property, PropertyTypeIr};
-use crate::policy::refs::{Pools, RefPoolIndex};
+use crate::policy::refs::RefPoolIndex;
 use crate::policy::MAX_RECURSION_DEPTH;
 use crate::workspace::db::Db;
 use crate::workspace::types::InputValidationError;
@@ -19,7 +18,23 @@ impl Db {
         let visible_dms = self.visible_data_models(policy_path);
         let (roots, ref_targets) =
             DataModelIr::classify_roots(visible_dms.iter().map(|dm| dm.as_ref()));
+        let entity = |name: &Arc<str>, array| Property {
+            id: name.clone(),
+            name: name.clone(),
+            kind: PropertyTypeIr::Relationship {
+                target: name.clone(),
+            },
+            array,
+            optional: true,
+        };
+        let pools = ref_targets.iter().map(|name| entity(name, true));
+        let single = roots.iter().map(|name| entity(name, false));
+        let inputs = pools
+            .chain(single)
+            .chain(globals.values().cloned())
+            .collect();
         InputSchema {
+            inputs,
             entities,
             globals,
             roots,
@@ -70,143 +85,16 @@ impl Db {
 }
 
 pub(crate) struct InputSchema {
-    entities: Arc<HashMap<Arc<str>, Arc<DataModelIr>>>,
+    pub(crate) entities: Arc<HashMap<Arc<str>, Arc<DataModelIr>>>,
     globals: HashMap<Arc<str>, Property>,
     roots: HashSet<Arc<str>>,
     ref_targets: HashSet<Arc<str>>,
-    dictionaries: HashMap<Arc<str>, Arc<DictionaryIr>>,
+    pub(crate) dictionaries: HashMap<Arc<str>, Arc<DictionaryIr>>,
+    /// The fields of an input: pools, entities and globals.
+    pub(crate) inputs: Vec<Property>,
 }
 
 impl InputSchema {
-    /// Prove an entire native layout valid when the declared fields are dense
-    /// primitives. Irregular cells, dates and relationships use the validator.
-    pub(crate) fn accepts_columns(&self, columns: &zen_types::view::Columns<'_>) -> bool {
-        use zen_types::view::Column;
-        fn valid(
-            schema: &InputSchema,
-            c: &zen_types::view::Columns<'_>,
-            p: &Property,
-            depth: usize,
-        ) -> bool {
-            let Some(field) = c.get(&p.name) else {
-                return true;
-            };
-            if depth >= MAX_RECURSION_DEPTH || field.len() != c.len() {
-                return false;
-            }
-            let field = match (p.array, field) {
-                (true, Column::List(o, items))
-                    if o.first() == Some(&0)
-                        && o.last() == Some(&items.len())
-                        && o.windows(2).all(|w| w[0] <= w[1]) =>
-                {
-                    *items
-                }
-                (true, _) => return false,
-                (false, c) => c,
-            };
-            match (&p.kind, field) {
-                (PropertyTypeIr::Boolean, Column::Bool(_))
-                | (PropertyTypeIr::Number, Column::I64(_) | Column::Decimal(_))
-                | (PropertyTypeIr::String, Column::Text(_)) => true,
-                (PropertyTypeIr::Relationship { target }, Column::Struct(child)) => {
-                    schema.entities.get(target).is_some_and(|m| {
-                        m.properties
-                            .iter()
-                            .all(|p| valid(schema, child, p, depth + 1))
-                    })
-                }
-                _ => false,
-            }
-        }
-        self.ref_targets.is_empty()
-            && self.globals.values().all(|p| valid(self, columns, p, 0))
-            && self.roots.iter().all(|name| match columns.get(name) {
-                None => true,
-                Some(Column::Struct(c)) if c.len() == columns.len() => self
-                    .entities
-                    .get(name)
-                    .is_some_and(|m| m.properties.iter().all(|p| valid(self, c, p, 1))),
-                _ => false,
-            })
-    }
-    pub(crate) fn accepts(&self, input: &ValueRef<'_>, pools: &Pools) -> bool {
-        input.is_null()
-            || input.is_record()
-                && self.ref_targets.iter().all(|name| {
-                    Self::accepts_items(&input.field(name), |item| {
-                        self.accepts_entity(item, name, 0, pools)
-                    })
-                })
-                && self.roots.iter().all(|name| {
-                    let value = input.field(name);
-                    value.is_null() || self.accepts_entity(&value, name, 0, pools)
-                })
-                && self
-                    .globals
-                    .values()
-                    .all(|p| self.accepts_property(&input.field(&p.name), p, 0, pools))
-    }
-
-    fn accepts_items(list: &ValueRef<'_>, accepts: impl Fn(&ValueRef<'_>) -> bool) -> bool {
-        list.is_null()
-            || list.list_len().is_some_and(|len| {
-                (0..len).all(|i| {
-                    let item = list.element(i);
-                    item.is_null() || accepts(&item)
-                })
-            })
-    }
-
-    fn accepts_entity(
-        &self,
-        value: &ValueRef<'_>,
-        name: &str,
-        depth: usize,
-        pools: &Pools,
-    ) -> bool {
-        depth < MAX_RECURSION_DEPTH
-            && value.is_record()
-            && self.entities.get(name).is_none_or(|model| {
-                let mut properties = model.properties.iter();
-                properties
-                    .all(|p| self.accepts_property(&value.field(&p.name), p, depth + 1, pools))
-            })
-    }
-
-    fn accepts_property(
-        &self,
-        value: &ValueRef<'_>,
-        property: &Property,
-        depth: usize,
-        pools: &Pools,
-    ) -> bool {
-        let accepts = |v: &ValueRef<'_>| match &property.kind {
-            PropertyTypeIr::String => v.text().is_some(),
-            PropertyTypeIr::Number => v.number().is_some(),
-            PropertyTypeIr::Boolean => matches!(v, ValueRef::Bool(_)),
-            PropertyTypeIr::Date => {
-                matches!(v, ValueRef::Dynamic(d) if d.type_name() == "date")
-            }
-            PropertyTypeIr::Enum(values) => {
-                (v.text()).is_some_and(|text| values.iter().any(|v| **v == *text))
-            }
-            PropertyTypeIr::Reference { target } => {
-                v.text().is_some_and(|id| pools.find(target, id).is_some())
-            }
-            PropertyTypeIr::Relationship { target } => match self.dictionaries.get(target) {
-                Some(dict) if !self.entities.contains_key(target) => {
-                    (v.text()).is_some_and(|text| dict.values().any(|v| **v == *text))
-                }
-                _ => self.accepts_entity(v, target, depth, pools),
-            },
-        };
-        match property.array {
-            true => Self::accepts_items(value, accepts),
-            false => value.is_null() || accepts(value),
-        }
-    }
-
     pub(crate) fn validate(&self, input: &Variable) -> Vec<InputValidationError> {
         let ref_pools = RefPoolIndex::from_input(input, self.ref_targets.iter().cloned());
         let mut validator = InputValidator {
@@ -276,7 +164,7 @@ impl InputSchema {
         })
     }
 
-    fn convert_property(
+    pub(crate) fn convert_property(
         &self,
         value: &Variable,
         property: &Property,

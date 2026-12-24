@@ -70,6 +70,7 @@ impl Program {
                 owner: s.owner.clone(),
             })
             .collect();
+        schema.input_schema.place(&mut compiler.slots, &lists);
         let references: Vec<_> = schema
             .reference_fields
             .iter()
@@ -117,6 +118,18 @@ impl Program {
             });
         }
         required.sort_by(|a, b| a.path.cmp(&b.path));
+        let mut asked: Vec<(Slot, Vec<Slot>)> = vec![];
+        for &slot in required
+            .iter()
+            .flat_map(|r| r.steps.iter().chain(&r.fallback))
+        {
+            let parent = compiler.slots[slot].parent;
+            match asked.iter_mut().find(|(record, _)| *record == parent) {
+                Some((_, fields)) if fields.contains(&slot) => {}
+                Some((_, fields)) => fields.push(slot),
+                None => asked.push((parent, vec![slot])),
+            }
+        }
         let mut demand = Demand {
             schema: &schema,
             ids: HashMap::default(),
@@ -255,7 +268,10 @@ impl Program {
                 members.any(|m| m.list == i)
             })
             .collect();
-        for list in written.iter().map(|&i| &lists[i]) {
+        for (i, list) in lists.iter().enumerate() {
+            if !written.contains(&i) && compiler.slots.children(list.item).is_empty() {
+                continue;
+            }
             let fields = compiler.slots.fields(list.entity);
             compiler.slots.adopt(list.item, list.entity, &fields);
             compiler.widen(list.source, list.item);
@@ -263,8 +279,6 @@ impl Program {
         let mut pools: Vec<_> = references.iter().map(|r| r.target.clone()).collect();
         pools.sort();
         pools.dedup();
-        // Guarded writers count even if only a subset of rows will need
-        // them. Keep the visited mask across phases so each runs once.
         let span = if compiler.effects == 0 {
             Span::default()
         } else {
@@ -298,6 +312,7 @@ impl Program {
             schema,
             goals,
             required,
+            asked,
             roots,
             blocks,
             lists,

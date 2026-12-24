@@ -1,5 +1,6 @@
 use rust_decimal::Decimal;
 use serde_json::{json, Value};
+use zen_expression::lane::rows::{ByRow, BySlot};
 use zen_expression::lane::*;
 use zen_expression::{compile_expression, compile_unary_expression, Variable};
 
@@ -72,10 +73,10 @@ fn independently_linked_slots() {
     data.bind(c[field(&dynamic, "useTotal")], Column::Bool(&[true, false]));
     let mut vm = Runner::new();
     run_into(&mut vm, &line, &a, &mut data, dst);
-    assert!(matches!(data.column(dst), Some(Column::I64([6, 20]))));
+    assert!(matches!(data.view(dst).whole(), Some(Column::I64([6, 20]))));
     run_into(&mut vm, &quote, &b, &mut data, final_slot);
     assert!(matches!(
-        data.column(final_slot),
+        data.view(final_slot).whole(),
         Some(Column::I64([9, 25]))
     ));
     run_into(&mut vm, &dynamic, &c, &mut data, final_slot);
@@ -466,7 +467,7 @@ fn csv_oracle() {
     println!("{count} expression CSV cases");
 }
 
-fn verify_rows<'a>(src: &str, view: View<'a>) -> Output<'a> {
+fn verify_rows<'a>(src: &str, view: View<'_, 'a>) -> Output<'a> {
     let v1 = compile_expression(src).unwrap();
     let p = Program::standard(src).unwrap();
     let mut r = Runner::new();
@@ -716,7 +717,7 @@ fn integer_results_with_dynamic_exceptions_are_reusable() {
     run_into(&mut r, &first, &a, &mut storage, product);
     assert!(r.error(1).is_some());
     assert!(
-        matches!(storage.column(product),Some(Column::Overlay(o)) if matches!(o.base(),Column::I64(_)))
+        matches!(storage.view(product).whole(),Some(Column::Overlay(o)) if matches!(o.base(),Column::I64(_)))
     );
     run_into(&mut r, &second, &b, &mut storage, sum);
     assert_eq!(storage.at(sum, 0).number(), Some(6.into()));
@@ -920,5 +921,125 @@ fn steps_name_each_read_between_assignments() {
         let reads = steps.iter().filter(|s| s.expression.ends_with(']'));
         let reads = reads.filter(|s| !s.expression.starts_with('['));
         assert_eq!(reads.count(), expected, "{source}");
+    }
+}
+
+fn answers<'a>(runner: &mut Runner<'a>, bound: &Bound<'_, 'a>) -> Vec<Value> {
+    let mut out = Output::new();
+    runner.run(bound, &mut out);
+    let answer = |i| match runner.error(i) {
+        Some(e) => json!([e.to_string()]),
+        None => out.at(i).materialize().to_value(),
+    };
+    (0..bound.len()).map(answer).collect()
+}
+
+/// Registers keep what the last expression left in them, which may be of
+/// another type, of other rows or behind the slots of another program.
+#[test]
+fn a_used_runner_works_like_a_new_one() {
+    let mixed = [
+        json!(5),
+        json!(null),
+        json!("a"),
+        json!([1, "b"]),
+        json!({"v": 1}),
+        json!(true),
+    ];
+    let mixed: Vec<_> = mixed.into_iter().map(Variable::from).collect();
+    let items = Columns::new(5)
+        .with("v", Column::I64(&[4, 5, 6, 7, 8]))
+        .with("ok", Column::Bool(&[true, false, true, true, false]));
+    let (items, numbers) = (Column::Struct(&items), Column::I64(&[1, 2, 3, 4, 5, 6]));
+    let decimals = [15, 25, 35, 45, 55, 65].map(|n| Decimal::new(n, 1));
+    let columns = Columns::new(6)
+        .with("n", numbers)
+        .with("d", Column::Decimal(&decimals))
+        .with("b", Column::Bool(&[true, false, false, true, false, true]))
+        .with(
+            "s",
+            Column::Text(&["a", "b", "", "2024-01-31", "a", "zeta"]),
+        )
+        .with("m", Column::Any(&mixed))
+        .with(
+            "o",
+            Column::Nullable(&numbers, &[false, true, true, false, true, true]),
+        )
+        .with("xs", Column::List(&[0, 2, 2, 3, 3, 5, 5], &items));
+    let values = [
+        "n",
+        "d",
+        "s",
+        "m",
+        "o",
+        "b",
+        "1",
+        "'x'",
+        "null",
+        "n + 1",
+        "n / 0",
+        "upper(s)",
+        "[n, m]",
+        "{a: n}",
+        "d(s)",
+        "filter(xs, #.ok)",
+        "map(xs, #.v * n)",
+        "sum(map(xs, #.v))",
+        "missing",
+        "xs[0].v",
+        "m ?? n",
+        "o ?? d",
+        "len(m)",
+        "not m",
+        "m ? n : s",
+        "map(xs, m ? #.v : n)",
+    ];
+    let tests = [
+        "b",
+        "m",
+        "s",
+        "n > 3",
+        "m == null",
+        "not b",
+        "m > 2",
+        "missing",
+        "true",
+    ];
+    let mut state = 7u64;
+    let mut random = move |n: usize| {
+        state = (state.wrapping_mul(0x5851F42D4C957F2D)).wrapping_add(0x14057B7EF767814F);
+        (state >> 33) as usize % n
+    };
+    let mut programs = vec![];
+    for _ in 0..600 {
+        let (test, one, two) = (tests[random(9)], values[random(26)], values[random(26)]);
+        let source = match random(6) {
+            0 => one.to_owned(),
+            1 => format!("({one}) ?? ({two})"),
+            2 => format!("{test} and ({one})"),
+            3 => format!("{test} ? ({one}) : ({test} ? 1 : ({two}))"),
+            4 => format!("map(xs, {test} ? ({one}) : #.v)"),
+            _ => format!("{test} ? ({one}) : ({two})"),
+        };
+        programs.push((Program::standard(&source).unwrap(), source));
+    }
+    let picks: Vec<Vec<usize>> = (0..40)
+        .map(|_| (0..random(9)).map(|_| random(6)).collect())
+        .collect();
+    let mut used = Runner::new();
+    for _ in 0..20_000 {
+        let (program, source) = &programs[random(600)];
+        let rows = &picks[random(40)];
+        let view = View::from(&columns);
+        let bound = match random(3) {
+            0 => program.bind(view),
+            1 => program.bind(view.select(rows)),
+            _ => program.bind(view).select(rows),
+        };
+        assert_eq!(
+            answers(&mut used, &bound),
+            answers(&mut Runner::new(), &bound),
+            "{source} {rows:?}"
+        );
     }
 }

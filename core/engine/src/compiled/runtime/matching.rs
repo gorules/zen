@@ -1,4 +1,5 @@
 use super::*;
+use zen_expression::lane::rows::{ByRow, BySlot};
 
 #[derive(Default)]
 pub(super) struct Pick {
@@ -61,7 +62,7 @@ impl<'a> Frame<'a> {
         cx: &mut Context,
     ) {
         if let Some((dollar, given)) = s.reference {
-            self.write(dollar, rows, |data, r| data.at(given, r))
+            self.copy(dollar, given, rows)
         }
         let mut cells: Vec<_> = s.outputs.iter().map(|_| Cells::new()).collect();
         let found = self.dispatch(s, rows, picks, site, cx, &mut cells);
@@ -273,7 +274,6 @@ impl<'a> Frame<'a> {
             if !any && !extras {
                 break;
             }
-            // A failed cell only counts if no other cell rules the case out.
             let mut faults = std::collections::BTreeMap::new();
             for (j, test) in case.tests.iter().enumerate() {
                 let Some(test) = test else { continue };
@@ -303,7 +303,7 @@ impl<'a> Frame<'a> {
                     if !pending.is_empty() {
                         let mut out = self.eval(source, &pending, Site::Quiet, cx);
                         for (k, &r) in pending.iter().enumerate() {
-                            if matches!(out.at(k), Cell::Missing) {
+                            if out.vacant(k) {
                                 let err = source.linked.as_ref().err().or_else(|| self.vm.error(k));
                                 if let Some(err) = err {
                                     match predicate.error(source, err.clone()) {
@@ -326,7 +326,7 @@ impl<'a> Frame<'a> {
                         test_rows.retain(|&r| ready[j][r]);
                     }
                     if let Some((dollar, _)) = s.reference {
-                        self.write(dollar, &test_rows, |data, r| data.at(input.slot, r));
+                        self.copy(dollar, input.slot, &test_rows);
                     }
                 }
                 if test_rows.is_empty() {
@@ -351,7 +351,7 @@ impl<'a> Frame<'a> {
                 }
                 let out = self.eval(test, &test_rows, Site::Quiet, cx);
                 for (k, &r) in test_rows.iter().enumerate() {
-                    let passed = matches!(out.at(k), Cell::Bool(true));
+                    let passed = out.holds(k);
                     if let Some(slot) = test.predicate {
                         if self.vm.error(k).is_none() {
                             cache[slot][r] = Some(passed)
@@ -379,7 +379,6 @@ impl<'a> Frame<'a> {
                 }
             }
             if extras && s.mode == Mode::Match {
-                // Random conditions after the match are not drawn.
                 let drawn = case.tests.iter().flatten().any(|e| e.draws);
                 for &r in rows {
                     let failed = picks[r].failed.iter().any(|&(a, _)| a == i);
@@ -388,8 +387,6 @@ impl<'a> Frame<'a> {
                 }
             }
             if graph_table {
-                // A bad output rejects the whole case, so nothing is published
-                // before every table row has its hits.
                 for (j, cell) in case.values.iter().enumerate() {
                     let Some(cell) = cell.as_ref().filter(|e| e.literal(cx.code).is_none()) else {
                         continue;

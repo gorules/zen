@@ -2,6 +2,7 @@ use super::*;
 use crate::nodes::function::v2::strip::TypeStripper;
 use rquickjs::context::intrinsic;
 use std::collections::HashSet;
+use std::ops::Range;
 use swc_common::{Mark, SyntaxContext, GLOBALS};
 use swc_ecma_ast as ast;
 use swc_ecma_transforms_base::resolver;
@@ -16,13 +17,23 @@ impl Compiler {
             return script.clone();
         }
         let source = TypeStripper::strip(source);
-        let mut script = TypeStripper::parse(&source).map_or_else(Script::default, Facts::read);
-        let parts = script.parts.join(", ");
-        let code = match script.sharing {
-            Sharing::Module => &format!("{source}\nexport const $parts = () => [{parts}];"),
-            _ => source.as_ref(),
-        };
-        script.code = self.bytecode(id, code);
+        let mut code = source.to_string();
+        let mut script = Script::default();
+        if let Some(module) = TypeStripper::parse(&source) {
+            let facts = Facts::read(module);
+            if let Some(at) = facts
+                .idle()
+                .filter(|at| code.get(at.clone()) == Some("async"))
+            {
+                code.replace_range(at, "     ")
+            }
+            script = facts.script
+        }
+        if script.sharing == Sharing::Module {
+            let parts = script.parts.join(", ");
+            code += &format!("\nexport const $parts = () => [{parts}];")
+        }
+        script.code = self.bytecode(id, &code);
         if script.code.is_none() {
             script.sharing = Sharing::Nothing
         }
@@ -63,48 +74,68 @@ struct Facts {
     open: bool,
     /// Its top level holds more than values which can be frozen.
     state: bool,
+    /// Where the handler is said to be async.
+    handler: Option<Range<usize>>,
+    /// The handler could need its promise.
+    waits: bool,
 }
 impl Facts {
-    fn read(mut module: ast::Module) -> Script {
+    fn read(mut module: ast::Module) -> Self {
         GLOBALS.set(&Default::default(), || {
             let unresolved = Mark::new();
             module.visit_mut_with(&mut resolver(unresolved, Mark::new(), false));
+            let handler = module.body.iter().find_map(Self::handler);
+            let (input, handler) = handler.unwrap_or_default();
             let mut facts = Self {
                 globals: SyntaxContext::empty().apply_mark(unresolved),
-                input: module.body.iter().find_map(Self::input),
+                input: input.and_then(|p| p.as_ident()).map(|name| name.to_id()),
+                handler,
                 ..Self::default()
             };
             module.visit_with(&mut facts);
             let state = facts.state || !facts.written.is_subset(&facts.locals);
-            Script {
-                sharing: match (facts.open, state) {
-                    (true, _) => Sharing::Nothing,
-                    (_, true) => Sharing::Realm,
-                    _ => Sharing::Module,
-                },
-                fields: (facts.input.is_some() && !facts.whole).then_some(facts.fields),
-                ..facts.script
-            }
+            facts.script.sharing = match (facts.open, state) {
+                (true, _) => Sharing::Nothing,
+                (_, true) => Sharing::Realm,
+                _ => Sharing::Module,
+            };
+            let read = facts.input.is_some() && !facts.whole;
+            facts.script.fields = read.then(|| std::mem::take(&mut facts.fields));
+            facts
         })
     }
 
-    /// The name of the first parameter of the handler.
-    fn input(item: &ast::ModuleItem) -> Option<ast::Id> {
-        let decl = &item.as_module_decl()?.as_export_decl()?.decl;
-        let pat = match decl {
-            ast::Decl::Fn(f) if f.ident.sym == "handler" => &f.function.params.first()?.pat,
+    /// The async keyword of a handler which never waits, so that its rows
+    /// need no promise.
+    fn idle(&self) -> Option<Range<usize>> {
+        self.handler.clone().filter(|_| !self.waits && !self.open)
+    }
+
+    /// The first parameter of the handler, and its place if it is async.
+    fn handler(item: &ast::ModuleItem) -> Option<(Option<&ast::Pat>, Option<Range<usize>>)> {
+        let plain = |f: &ast::Function| (f.is_async && !f.is_generator, f.span);
+        let (input, (is_async, span)) = match &item.as_module_decl()?.as_export_decl()?.decl {
+            ast::Decl::Fn(f) if f.ident.sym == "handler" => {
+                let f = &f.function;
+                (f.params.first().map(|p| &p.pat), plain(f))
+            }
             ast::Decl::Var(v) => {
                 let var = v.decls.first()?;
                 var.name.as_ident().filter(|name| name.sym == "handler")?;
                 match var.init.as_deref()? {
-                    ast::Expr::Arrow(f) => f.params.first()?,
-                    ast::Expr::Fn(f) => &f.function.params.first()?.pat,
+                    ast::Expr::Arrow(f) => (f.params.first(), (f.is_async, f.span)),
+                    ast::Expr::Fn(named) => {
+                        let (is_async, span) = plain(&named.function);
+                        let input = named.function.params.first().map(|p| &p.pat);
+                        (input, (is_async && named.ident.is_none(), span))
+                    }
                     _ => return None,
                 }
             }
             _ => return None,
         };
-        pat.as_ident().map(|name| name.to_id())
+        let start = span.lo.0 as usize;
+        Some((input, is_async.then_some(start..start + "async".len())))
     }
 
     fn is_global(&self, name: &ast::Ident) -> bool {
@@ -168,6 +199,7 @@ impl Visit for Facts {
         let own = matches!(&*name.sym, "config" | "console");
         let (id, global) = (name.to_id(), self.is_global(name));
         self.script.console |= global && own;
+        self.waits |= matches!(&*name.sym, "handler" | "then");
         self.whole |= self.input.as_ref() == Some(&id) || global && name.sym == "arguments";
         self.open |= global && hidden;
         if self.writing {
@@ -176,10 +208,12 @@ impl Visit for Facts {
         }
     }
     fn visit_ident_name(&mut self, name: &ast::IdentName) {
-        self.script.draws |= name.sym == "random"
+        self.script.draws |= name.sym == "random";
+        self.waits |= name.sym == "then"
     }
     fn visit_str(&mut self, text: &ast::Str) {
-        self.script.draws |= text.value == *"random"
+        self.script.draws |= text.value == *"random";
+        self.waits |= text.value == *"then"
     }
     fn visit_binding_ident(&mut self, name: &ast::BindingIdent) {
         self.script.draws |= name.sym == "random";
@@ -237,7 +271,12 @@ impl Visit for Facts {
     }
     fn visit_await_expr(&mut self, e: &ast::AwaitExpr) {
         self.open |= self.functions == 0;
+        self.waits = true;
         e.visit_children_with(self)
+    }
+    fn visit_for_of_stmt(&mut self, s: &ast::ForOfStmt) {
+        self.waits |= s.is_await;
+        s.visit_children_with(self)
     }
 
     fn visit_fn_decl(&mut self, f: &ast::FnDecl) {

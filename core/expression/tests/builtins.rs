@@ -1,11 +1,12 @@
 use std::rc::Rc;
 use strum::IntoEnumIterator;
+use zen_expression::context::system_timezone;
 use zen_expression::functions::{
     DateMethod, DeprecatedFunction, FunctionKind, FunctionRegistry, InternalFunction, MethodKind,
     MethodRegistry,
 };
+use zen_expression::lane::rows::ByRow;
 use zen_expression::lane::*;
-use zen_expression::context::system_timezone;
 use zen_expression::{compile_expression, DateValue, Variable};
 
 const VALUES: &[&str] = &[

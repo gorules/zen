@@ -1,14 +1,16 @@
 use super::*;
 use crate::lane::builtins::Rows;
 use crate::lane::compiler::Lookup;
-use crate::lane::{Kinds, Lent, Mapping, Reader, Selection, Step, Storage};
+use crate::lane::kernels::Numbers;
+use crate::lane::{Kinds, Lists, Mapping, Reader, Selection, Step, Storage};
+use std::borrow::Cow;
 use std::cell::OnceCell;
+use zen_types::view::rows::{ByRow, Observe};
 
-#[derive(Clone, Copy)]
 enum Backing<'p, 'a> {
-    Input(View<'a>),
-    Items(&'p Output<'a>),
-    Linked(&'p Storage<'a>, &'p Mapping, Selection<'p>),
+    /// The record or item at the root, from which fields are projected.
+    Root(Reader<'p, 'a>),
+    Linked(&'p Storage<'a>, &'p Mapping),
 }
 
 /// Optional projections on a record supplied by the caller. A provider can
@@ -52,6 +54,8 @@ pub struct Bound<'p, 'a> {
     pub(super) evaluation: Option<&'p EvaluationContext>,
     origins: &'p [usize],
     source: Backing<'p, 'a>,
+    /// The rows of the source which are evaluated, in order.
+    rows: Selection<'p>,
     pub(super) records: Option<&'p dyn Records>,
     pub(super) root: Slot,
     readers: Vec<OnceCell<Reader<'p, 'a>>>,
@@ -59,29 +63,29 @@ pub struct Bound<'p, 'a> {
 }
 
 impl Program {
-    pub fn bind<'p, 'a>(&'p self, view: impl Into<View<'a>>) -> Bound<'p, 'a> {
-        Bound::over(self, Backing::Input(view.into()), Slot::ROOT, None)
+    pub fn bind<'p, 'a>(&'p self, view: impl Into<View<'p, 'a>>) -> Bound<'p, 'a> {
+        Bound::over(self, Backing::Root(view.into().into()), Slot::ROOT, None)
     }
     pub fn link<'p, 'a>(&'p self, map: &'p Mapping, storage: &'p Storage<'a>) -> Bound<'p, 'a> {
         assert!(
             map.connects(self.slots(), storage.layout()),
             "incompatible slot mapping"
         );
-        let source = Backing::Linked(storage, map, Selection::All);
-        Bound::over(self, source, Slot::ROOT, None)
+        Bound::over(self, Backing::Linked(storage, map), Slot::ROOT, None)
     }
-    pub fn evaluate_with<'a>(
+    pub fn evaluate_with<'s, 'a>(
         &self,
-        view: impl Into<View<'a>>,
+        view: impl Into<View<'s, 'a>>,
         options: RuntimeOptions,
     ) -> std::result::Result<Variable, IsolateError> {
         let evaluation = options.start();
+        let view: View = view.into();
         let binding = self.bind(view).with_context(&evaluation);
         Runner::new().one(&binding).map(|v| v.materialize())
     }
-    pub fn evaluate<'a>(
+    pub fn evaluate<'s, 'a>(
         &self,
-        view: impl Into<View<'a>>,
+        view: impl Into<View<'s, 'a>>,
     ) -> std::result::Result<Variable, IsolateError> {
         self.evaluate_with(view, RuntimeOptions::default())
     }
@@ -102,15 +106,30 @@ impl<'p, 'a> Bound<'p, 'a> {
             records: None,
             outer: None,
             source,
+            rows: Selection::All,
             readers: vec![OnceCell::new(); program.slots().len()],
         }
     }
-    pub(super) fn view<'b>(&'b self, column: Column<'a>, root: Slot) -> Bound<'b, 'a> {
-        let source = Backing::Input(column.into());
-        Bound::over(self.program, source, root, self.evaluation)
+    /// The items of lists as rows of their own.
+    pub(super) fn items<'b>(
+        &'b self,
+        items: Reader<'b, 'a>,
+        rows: Selection<'b>,
+        root: Slot,
+    ) -> Bound<'b, 'a> {
+        let source = Backing::Root(items);
+        Bound {
+            rows,
+            ..Bound::over(self.program, source, root, self.evaluation)
+        }
     }
-    pub(super) fn items<'b>(&'b self, rows: &'b Output<'a>, root: Slot) -> Bound<'b, 'a> {
-        Bound::over(self.program, Backing::Items(rows), root, self.evaluation)
+    /// Some of the same items.
+    pub(super) fn picked<'b>(&'b self, rows: &'b [usize]) -> Bound<'b, 'a> {
+        self.items(
+            self.reader(self.root).clone(),
+            Selection::Indices(rows),
+            self.root,
+        )
     }
     pub(super) fn within(mut self, rows: &'p dyn Enclosing<'a>, offsets: &'p [usize]) -> Self {
         let parents = OnceCell::new();
@@ -132,10 +151,9 @@ impl<'p, 'a> Bound<'p, 'a> {
     pub(super) fn reader(&self, s: Slot) -> &Reader<'p, 'a> {
         self.readers[s.index()].get_or_init(|| {
             let path = &self.program.slots()[s];
-            match self.source {
-                Backing::Linked(storage, map, _) => storage.reader(map[s]),
-                Backing::Input(view) if s == self.root => view.into(),
-                Backing::Items(rows) if s == self.root => rows.into(),
+            match &self.source {
+                Backing::Linked(storage, map) => storage.reader(map[s]),
+                Backing::Root(root) if s == self.root => root.clone(),
                 _ if matches!(path.step, Step::Scope) => Reader::default(),
                 _ => self.reader(path.parent).clone().project(&path.step),
             }
@@ -155,10 +173,7 @@ impl<'p, 'a> Bound<'p, 'a> {
         self
     }
     pub(super) fn physical(&self, row: usize) -> usize {
-        match self.source {
-            Backing::Linked(_, _, Selection::Indices(rows)) => rows[row],
-            _ => row,
-        }
+        self.rows.index(row).unwrap_or(usize::MAX)
     }
     pub(super) fn known_record(&self, s: Slot, row: usize) -> bool {
         self.records
@@ -176,77 +191,57 @@ impl<'p, 'a> Bound<'p, 'a> {
     }
     /// Selection is in caller slot order, independent of input view layout.
     pub fn select(mut self, indices: &'p [usize]) -> Self {
-        let Backing::Linked(storage, map, _) = self.source else {
-            panic!("select input views before binding")
-        };
-        self.source = Backing::Linked(storage, map, Selection::Indices(indices));
+        self.rows = Selection::Indices(indices);
         self
     }
     pub fn program(&self) -> &Program {
         self.program
     }
     pub fn len(&self) -> usize {
-        match self.source {
-            Backing::Input(v) => v.len(),
-            Backing::Items(rows) => rows.len(),
-            Backing::Linked(s, _, Selection::All) => s.len(),
-            Backing::Linked(_, _, Selection::Indices(rows)) => rows.len(),
+        match (self.rows, &self.source) {
+            (Selection::Indices(rows), _) => rows.len(),
+            (Selection::All, Backing::Root(root)) => root.len(),
+            (Selection::All, Backing::Linked(data, _)) => data.len(),
         }
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
-    pub(super) fn aligned(&self) -> bool {
-        !matches!(self.source, Backing::Linked(_, _, Selection::Indices(_)))
+    /// The rows of a column behind a slot, unless some have to be looked up.
+    pub(super) fn view(&self, s: Slot) -> Option<View<'_, '_>> {
+        if self.records.is_some() && s == self.root || self.outer(s).is_some() {
+            return None;
+        }
+        let view = self.reader(s).view()?;
+        match (self.rows, view.selection()) {
+            (Selection::All, _) => Some(view),
+            (Selection::Indices(rows), Selection::All) => Some(view.select(rows)),
+            (Selection::Indices(_), Selection::Indices(_)) => None,
+        }
     }
     pub(super) fn column(&self, s: Slot) -> Option<Column<'_>> {
-        if self.records.is_some() && s == self.root || !self.aligned() {
-            return None;
-        }
-        self.reader(s).column().filter(|c| c.len() >= self.len())
+        self.view(s)?.whole().filter(|c| c.len() >= self.len())
     }
     pub(super) fn observe(&self, s: Slot, row: usize) -> Cell<'_> {
-        match self.source {
-            Backing::Linked(..) => self.reader(s).observe(self.physical(row)),
-            _ => self.direct(s, row),
+        match self.outer(s) {
+            Some(_) => self.direct(s, row),
+            None => self.reader(s).observe(self.physical(row)),
         }
     }
-    pub(super) fn lists(&self, s: Slot) -> Option<(&'p [usize], Lent<'p, 'a>)> {
-        let lists = self.reader(s).lists().filter(|_| self.aligned());
-        lists.filter(|(offsets, _)| offsets.len() == self.len() + 1)
-    }
-    pub(super) fn stored_rows(
-        &self,
-        s: Slot,
-    ) -> Option<(
-        &'p [usize],
-        &'p Storage<'a>,
-        Slot,
-        &'p Mapping,
-        Selection<'p>,
-        &'p [(usize, Cell<'a>)],
-    )> {
-        let Backing::Linked(storage, map, selection) = self.source else {
+    pub(super) fn lists(&self, s: Slot) -> Option<Lists<'_, 'a>> {
+        if self.outer(s).is_some() || self.records.is_some() && s == self.root {
             return None;
-        };
-        let (offsets, child, item, exceptions) = storage.list_rows(map[s])?;
-        Some((offsets, child, item, map, selection, exceptions))
+        }
+        Some(self.reader(s).lists()?.among(self.rows))
     }
     pub(super) fn element(&self, s: Slot, row: usize, i: usize) -> Option<Cell<'a>> {
-        match self.source {
-            Backing::Linked(storage, map, _) if self.records.is_none() => {
-                storage.element(map[s], self.physical(row), i)
-            }
-            _ => None,
+        if self.records.is_some() || self.outer(s).is_some() {
+            return None;
         }
-    }
-    pub(super) fn dense_offsets(&self, s: Slot) -> Option<&'p [usize]> {
-        let (offsets, _, _, _, _, exceptions) = self.stored_rows(s)?;
-        exceptions.is_empty().then_some(offsets)
+        self.reader(s).element(self.physical(row), i)
     }
     pub(super) fn gather(&self, s: Slot, domain: Domain, out: &mut Output<'a>) -> bool {
         if let Some(outer) = self.outer(s) {
-            // Items in a row share the value of their parent.
             let mut last = (usize::MAX, Cell::Missing);
             out.collect_typed(domain.len, |i| {
                 if !domain.active(i) {
@@ -264,67 +259,68 @@ impl<'p, 'a> Bound<'p, 'a> {
         if self.records.is_some() || reader.stored() {
             return false;
         }
-        let Some(column) = reader.column() else {
-            out.collect_typed(domain.len, |i| {
-                if domain.active(i) {
-                    self.direct(s, i)
-                } else {
-                    Cell::Missing
-                }
+        let Some(view) = reader.view() else {
+            let mut rows = (0..domain.len).filter(|&i| domain.active(i));
+            let first = rows.next().map(|i| self.observe(s, i));
+            if !matches!(first, Some(Cell::Number(_) | Cell::Bool(_))) {
+                return false;
+            }
+            out.collect_typed(domain.len, |i| match domain.active(i) {
+                true => self.direct(s, i),
+                false => Cell::Missing,
             });
             return true;
         };
-        let Backing::Linked(storage, _, Selection::Indices(indices)) = self.source else {
-            return false;
+        let rows = match (self.rows, view.selection()) {
+            (Selection::All, Selection::All) => return false,
+            (Selection::Indices(rows), Selection::All) => Cow::Borrowed(rows),
+            (Selection::All, Selection::Indices(rows)) => Cow::Borrowed(rows),
+            (Selection::Indices(rows), below) => {
+                let mut all = vec![];
+                below.compose(rows, &mut all);
+                Cow::Owned(all)
+            }
         };
-        let len = storage.len();
-        if column.len() < len || indices.iter().any(|&i| i >= len) {
+        let column = view.base();
+        let len = column.len();
+        if rows.iter().any(|&i| i >= len) {
             return false;
         }
-        match column {
-            Column::I64(v) => out.integers().extend(indices.iter().map(|&i| v[i])),
-            Column::Decimal(v) => out.decimals().extend(indices.iter().map(|&i| v[i])),
-            Column::Bool(v) => out.booleans().extend(indices.iter().map(|&i| v[i])),
-            _ => {
-                let Some(numbers) =
-                    crate::lane::kernels::Numbers::column(column).filter(|v| v.integer_base())
-                else {
-                    return false;
-                };
-                out.collect_integers(indices.len(), |row| {
-                    numbers
-                        .checked_integer(indices[row])
-                        .ok_or_else(|| self.direct(s, row))
-                })
-            }
+        if !out.copy(column, rows.iter().copied()) {
+            let Some(numbers) = Numbers::column(column).filter(|v| v.integer_base()) else {
+                return false;
+            };
+            out.collect_integers(rows.len(), |i| {
+                let number = numbers.checked_integer(rows[i]);
+                number.ok_or_else(|| self.direct(s, i))
+            })
         }
         true
     }
     pub(super) fn in_input(&self, s: Slot) -> bool {
-        match self.source {
-            Backing::Linked(data, map, _) => {
+        match &self.source {
+            Backing::Linked(data, map) => {
                 let path = &self.program.slots()[s];
                 let stored = !matches!(data.layout()[map[s]].step, Step::Scope);
                 path.parent == self.root && stored
                     || matches!(&path.step, Step::Field(k) if k == "$")
             }
-            _ => true,
+            Backing::Root(_) => true,
         }
     }
     pub(super) fn check_records(&self, s: Slot, mode: Lookup, domain: Domain, faults: &mut Faults) {
         if mode != Lookup::Identifier {
             return;
         }
-        let known = match self.source {
+        let settled = |root: &Reader| {
+            let rows = (0..domain.len).filter(|&i| domain.active(i));
+            let rows = || rows.map(|i| self.physical(i)).collect::<Vec<_>>();
+            root.scoped() || !self.in_input(s) || !root.kinds(&rows()).has(Kinds::FIELDLESS)
+        };
+        let known = match &self.source {
             _ if self.outer(s).is_some() => false,
-            Backing::Linked(data, map, selection) => map.record.is_none_or(|root| {
-                let rows = (0..domain.len).filter(|&i| domain.active(i));
-                let rows = || rows.filter_map(|i| selection.index(i)).collect::<Vec<_>>();
-                let root = data.reader(root);
-                root.scoped() || !self.in_input(s) || !root.kinds(&rows()).has(Kinds::FIELDLESS)
-            }),
-            Backing::Input(v) => matches!(v.column(), Column::Struct(_)),
-            Backing::Items(_) => false,
+            Backing::Linked(data, map) => map.record.is_none_or(|root| settled(&data.reader(root))),
+            Backing::Root(root) => settled(root),
         };
         if known {
             return;

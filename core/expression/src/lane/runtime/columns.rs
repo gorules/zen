@@ -1,64 +1,99 @@
 use super::*;
 use crate::lane::builtins::{Input, Lane};
 use crate::lane::kernels::Numbers;
-use crate::lane::{Lent, Reader};
+use crate::lane::{Lent, Lists, Reader, Texts};
 use crate::lexer::{ComparisonOperator as C, Operator};
 use crate::vm::VmDate;
 use smallvec::SmallVec;
+use std::cell::OnceCell;
 use std::rc::Rc;
 
 #[derive(Default, Copy, Clone)]
 pub(super) enum Location {
     Input(Slot),
-    Filtered(Slot),
+    /// Some items of lists which stay where they are.
+    Filtered,
     Constant,
     Dates,
     #[default]
     Buffer,
 }
 
+/// Whose items a filter picked. A register can outlive the binding, so items
+/// of the storage are found again by the slot of their list.
+#[derive(Clone)]
+pub(super) enum Kept<'a> {
+    Input(&'a Column<'a>),
+    Computed(Rc<Output<'a>>),
+    Stored(Slot),
+}
+impl Default for Kept<'_> {
+    fn default() -> Self {
+        Self::Stored(Slot::ROOT)
+    }
+}
+
 #[derive(Default)]
-pub(super) struct SelectionBuffer<'a> {
+pub(super) struct Picked<'a> {
+    pub items: Kept<'a>,
     pub offsets: Vec<usize>,
     pub rows: Vec<usize>,
-    pub cached: std::cell::OnceCell<Output<'a>>,
+    pub cached: OnceCell<Output<'a>>,
 }
+impl<'a> Picked<'a> {
+    pub fn clear(&mut self) {
+        self.cached.take();
+        self.rows.clear();
+        self.offsets.clear();
+        self.offsets.push(0)
+    }
+    fn lists<'s>(&'s self, b: &'s Bound<'_, 'a>) -> Lists<'s, 'a> {
+        let items = match &self.items {
+            Kept::Input(items) => Lent::Input(items),
+            Kept::Computed(items) => Lent::Computed(items),
+            Kept::Stored(s) => b.lists(*s).expect("a filtered list").items(),
+        };
+        Lists::new(&self.offsets, items).picked(&self.rows)
+    }
+    pub(super) fn export<'s>(&'s self, b: &'s Bound<'_, 'a>, out: &mut Output<'a>) {
+        let items = self.lists(b).items().reader();
+        out.lists(&self.offsets).gather(&items, &self.rows)
+    }
+}
+
 #[derive(Default)]
 pub(in crate::lane) struct Vector<'a> {
     pub(super) location: Location,
     pub output: Output<'a>,
-    literal: Cell<'a>,
-    dates: Vec<VmDate>,
-    pub(super) selection: Option<Box<SelectionBuffer<'a>>>,
+    pub(super) literal: Cell<'a>,
+    pub(super) dates: Vec<VmDate>,
+    pub(super) selection: Option<Box<Picked<'a>>>,
 }
-impl<'a> SelectionBuffer<'a> {
-    // A filter that escapes its source frame gathers the selected child
-    // column once. Consumers inside the frame keep the indices instead.
-    pub(super) fn export(&self, b: &Bound<'_, 'a>, s: Slot, out: &mut Output<'a>) {
-        let (_, data, item, _, _, _) = b.stored_rows(s).expect("filtered domain");
-        out.lists(&self.offsets)
-            .collect_typed(self.rows.len(), |i| data.at(item, self.rows[i]));
+
+/// Conditions of all rows. Only rows which hold other values as well are
+/// looked at one by one.
+#[derive(Clone, Copy)]
+pub(super) enum Flags<'v, 'p, 'a> {
+    Dense(&'v [bool]),
+    Sparse(&'v [bool], &'v Output<'v>),
+    Rows(&'v Vector<'a>, &'v Bound<'p, 'a>),
+}
+impl Flags<'_, '_, '_> {
+    #[inline]
+    pub fn test(self, row: usize, op: &str) -> Result<bool> {
+        match self {
+            Self::Dense(flags) => Ok(flags[row]),
+            Self::Sparse(flags, odd) => odd
+                .exception(row)
+                .map_or(Ok(flags[row]), |v| Kernel::boolean(v, op)),
+            Self::Rows(vector, b) => Kernel::boolean(&vector.cell(b, row), op),
+        }
     }
 }
+
 impl<'a> Vector<'a> {
-    pub fn at(&self, b: &Bound<'_, 'a>, i: usize) -> Cell<'a> {
-        match self.location {
-            Location::Filtered(s) => {
-                let selection = self.selection.as_ref().unwrap();
-                selection
-                    .cached
-                    .get_or_init(|| {
-                        let mut out = Output::new();
-                        selection.export(b, s, &mut out);
-                        out
-                    })
-                    .at(i)
-            }
-            Location::Input(s) => b.direct(s, i),
-            Location::Constant => self.literal.clone(),
-            Location::Dates => Variable::Dynamic(Rc::new(self.dates[i].clone())).into(),
-            Location::Buffer => self.output.at(i),
-        }
+    pub(super) fn filtered(&self) -> &Picked<'a> {
+        self.selection.as_deref().expect("a filtered list")
     }
     pub(in crate::lane) fn fix(&mut self, value: Cell<'a>) {
         self.location = Location::Constant;
@@ -74,36 +109,110 @@ impl<'a> Vector<'a> {
             Location::Constant => Input::Fixed(&self.literal),
             Location::Dates => Input::Dates(&self.dates),
             Location::Buffer => Input::Column(self.output.column()),
-            Location::Input(s) => b.column(s).map_or(Input::Rows(b, s), Input::Column),
-            Location::Filtered(s) => {
-                let (_, data, item, _, _, _) = b.stored_rows(s).expect("filtered domain");
-                let picked = self.selection.as_ref().expect("filtered domain");
-                Input::Picked(data, item, &picked.offsets, &picked.rows)
+            Location::Input(s) => match b.view(s) {
+                Some(view) => view.whole().map_or(Input::View(view), Input::Column),
+                None => Input::Rows(b, s),
+            },
+            Location::Filtered => {
+                let picked = self.filtered();
+                let items = picked.lists(b).items().view();
+                Input::Picked(items, &picked.offsets, &picked.rows)
             }
         }
     }
-    pub(super) fn lists<'s>(
+    /// None if rows hold their lists as values of their own.
+    pub(super) fn lists<'s>(&'s self, b: &'s Bound<'_, 'a>) -> Option<Lists<'s, 'a>> {
+        match self.location {
+            Location::Input(s) => b.lists(s),
+            Location::Buffer => Reader::from(&self.output).lists(),
+            Location::Filtered => Some(self.filtered().lists(b)),
+            Location::Constant | Location::Dates => None,
+        }
+    }
+    pub(super) fn keep(&self, items: Lent<'_, 'a>) -> Kept<'a> {
+        match (self.location, items) {
+            (Location::Filtered, _) => self.filtered().items.clone(),
+            (_, Lent::Input(items)) => Kept::Input(items),
+            (_, Lent::Computed(items)) => Kept::Computed(items.clone()),
+            (Location::Input(s), Lent::Stored(..)) => Kept::Stored(s),
+            (_, Lent::Stored(..)) => unreachable!("only slots hold published lists"),
+        }
+    }
+    /// The values by their type, and the output which holds others on some
+    /// of the rows.
+    pub(super) fn dense<'s>(
         &'s self,
         b: &'s Bound<'_, 'a>,
-        scope: Slot,
-    ) -> Option<(&'s [usize], Bound<'s, 'a>)> {
-        let (offsets, items) = match self.location {
-            Location::Input(s) => b.lists(s)?,
-            Location::Buffer => Reader::from(&self.output).lists()?,
-            _ => return None,
+    ) -> Option<(Column<'s>, Option<&'s Output<'s>>)> {
+        let column = match self.location {
+            Location::Input(s) => b.column(s)?,
+            Location::Buffer => self.output.column(),
+            Location::Filtered | Location::Dates | Location::Constant => return None,
         };
-        let items = match items {
-            Lent::Input(items) => b.view(*items, scope),
-            Lent::Computed(items) => b.items(items, scope),
-        };
-        Some((offsets, items))
+        Some(match column {
+            Column::Overlay(odd) => (odd.base(), Some(odd)),
+            column => (column, None),
+        })
+    }
+    pub(super) fn flags<'s, 'p>(&'s self, b: &'s Bound<'p, 'a>) -> Flags<'s, 'p, 'a> {
+        match self.dense(b) {
+            Some((Column::Bool(flags), None)) => Flags::Dense(flags),
+            Some((Column::Bool(flags), Some(odd))) => Flags::Sparse(flags, odd),
+            _ => Flags::Rows(self, b),
+        }
     }
     pub(super) fn numbers<'s>(&'s self, b: &'s Bound<'_, 'a>) -> Option<Numbers<'s>> {
         match self.location {
-            Location::Filtered(_) | Location::Dates => None,
+            Location::Filtered | Location::Dates => None,
             Location::Input(s) => Numbers::column(b.column(s)?),
             Location::Constant => self.literal.number().map(Numbers::literal),
             Location::Buffer => Numbers::column(self.output.column()),
+        }
+    }
+    /// Copy these rows into a buffer, numbers and conditions as they are.
+    pub(super) fn take(
+        &self,
+        b: &Bound<'_, 'a>,
+        mut rows: impl ExactSizeIterator<Item = usize>,
+        out: &mut Output<'a>,
+    ) {
+        match self.dense(b) {
+            Some((column, None)) if out.copy(column, rows.by_ref()) => {}
+            _ => out.collect_typed(rows.len(), |_| self.cell(b, rows.next().expect("a row"))),
+        }
+    }
+    /// Take each row from one of two others. Rows on neither side hold
+    /// nothing that is read, and a side without rows never ran: its register
+    /// still belongs to another expression.
+    fn blend(&mut self, b: &Bound<'_, 'a>, sides: &[Option<bool>], yes: &Self, no: &Self) {
+        self.location = Location::Buffer;
+        let (n, out) = (sides.len(), &mut self.output);
+        let ran = |side| sides.contains(&Some(side));
+        let (yes, no) = match (ran(true), ran(false)) {
+            (true, true) => (yes, no),
+            (true, false) => (yes, yes),
+            (false, true) => (no, no),
+            (false, false) => return out.values().resize(n, Cell::Missing),
+        };
+        if let (Flags::Dense(yes), Flags::Dense(no)) = (yes.flags(b), no.flags(b)) {
+            let side = |(i, side): (usize, &Option<bool>)| match side {
+                Some(true) => yes[i],
+                _ => no[i],
+            };
+            return out.booleans().extend(sides.iter().enumerate().map(side));
+        }
+        match (yes.numbers(b), no.numbers(b)) {
+            (Some(yes), Some(no)) if yes.is_integer() && no.is_integer() => {
+                out.collect_integers(n, |i| match sides[i] {
+                    Some(true) => Ok(yes.integer(i)),
+                    _ => Ok(no.integer(i)),
+                })
+            }
+            _ => out.collect_typed(n, |i| match sides[i] {
+                Some(true) => yes.cell(b, i),
+                Some(false) => no.cell(b, i),
+                None => Cell::Missing,
+            }),
         }
     }
 }
@@ -132,14 +241,13 @@ impl<'a> Runner<'a> {
                 Some(Column::I64(x)) => out.integers().extend_from_slice(&x[..b.len()]),
                 Some(Column::Decimal(x)) => out.decimals().extend_from_slice(&x[..b.len()]),
                 Some(Column::Bool(x)) => out.booleans().extend_from_slice(&x[..b.len()]),
-                _ => out.values().extend((0..b.len()).map(|i| v.at(b, i))),
+                _ => out.values().extend((0..b.len()).map(|i| v.cell(b, i))),
             },
-            Location::Filtered(s) => {
-                let selected = v.selection.as_mut().unwrap();
-                if let Some(cached) = selected.cached.take() {
-                    *out = cached
-                } else {
-                    selected.export(b, s, out)
+            Location::Filtered => {
+                let picked = v.selection.as_mut().expect("a filtered list");
+                match picked.cached.take() {
+                    Some(cached) => *out = cached,
+                    None => picked.export(b, out),
                 }
             }
             Location::Constant => out.values().resize(b.len(), v.literal.clone()),
@@ -148,8 +256,6 @@ impl<'a> Runner<'a> {
                 .extend(v.dates.drain(..).map(|date| date.cell())),
         }
     }
-    // The enclosing selection and the binding's physical selection are
-    // independent. Registers and faults always use the logical row number.
     #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
     fn conditional(
         &mut self,
@@ -164,16 +270,19 @@ impl<'a> Runner<'a> {
             branch.merges.is_empty(),
             self.vectors[test.index()].location,
         ) {
-            if b.dense_offsets(s).is_some()
-                || b.records.is_some()
-                    && (0..domain.len)
-                        .all(|i| !domain.active(i) || self.faults.failed(i) || b.known_record(s, i))
-            {
+            let lists = b.lists(s);
+            let known = |i| match &lists {
+                Some(lists) => lists.range(i).is_some(),
+                None => b.known_record(s, i),
+            };
+            let live = |&i: &usize| domain.active(i) && !self.faults.failed(i);
+            if (lists.is_some() || b.records.is_some()) && (0..domain.len).filter(live).all(known) {
                 self.vectors[d].location = Location::Input(s);
                 return;
             }
         }
         let predicate = std::mem::take(&mut self.vectors[test.index()]);
+        let flags = predicate.flags(b);
         let mut arm = self.arms.pop().unwrap_or_default();
         arm.sides.clear();
         arm.sides.resize(domain.len, None);
@@ -181,11 +290,10 @@ impl<'a> Runner<'a> {
             if self.faults.failed(i) {
                 return false;
             }
-            let v = predicate.at(b, i);
             let take = match branch.kind {
-                Some(L::NullishCoalescing) => Ok(v.is_null()),
-                Some(L::Or) => Kernel::boolean(&v, "JumpIfTrue").map(|v| !v),
-                _ => Kernel::boolean(&v, "JumpIfFalse"),
+                Some(L::NullishCoalescing) => Ok(predicate.cell(b, i).is_null()),
+                Some(L::Or) => flags.test(i, "JumpIfTrue").map(|v| !v),
+                _ => flags.test(i, "JumpIfFalse"),
             };
             match take {
                 Ok(side) => arm.sides[i] = Some(side),
@@ -212,24 +320,13 @@ impl<'a> Runner<'a> {
         } else if taken == 0 && rest > 0 && branch.kind.is_none() {
             self.vectors.swap(d, second)
         } else {
-            let mut output = std::mem::take(&mut self.vectors[d].output);
-            output.collect_typed(domain.len, |i| match arm.sides[i] {
-                _ if self.faults.failed(i) => Cell::Missing,
-                Some(true) => arm.first.at(b, i),
-                Some(false) => self.vectors[second].at(b, i),
-                None => Cell::Missing,
-            });
-            self.vectors[d].output = output
+            let mut out = std::mem::take(&mut self.vectors[d]);
+            out.blend(b, &arm.sides, &arm.first, &self.vectors[second]);
+            self.vectors[d] = out
         }
         for &(to, yes, no) in &branch.merges {
             let (dst, src) = Others::split(&mut self.vectors, to.index());
-            dst.location = Location::Buffer;
-            dst.output
-                .collect_typed(domain.len, |i| match arm.sides[i] {
-                    Some(true) => src.at(yes).at(b, i),
-                    Some(false) => src.at(no).at(b, i),
-                    None => Cell::Missing,
-                })
+            dst.blend(b, &arm.sides, src.at(yes), src.at(no))
         }
         self.arms.push(arm);
     }
@@ -277,17 +374,16 @@ impl<'a> Runner<'a> {
         if let (None, true, Location::Input(s), Location::Constant) =
             (domain.mask, self.faults.is_empty(), a.location, c.location)
         {
-            match (b.column(s), &c.literal) {
-                (Some(Column::Text(values)), v) if v.text().is_some() => {
-                    let text = v.text().expect("text literal");
-                    out.extend(values[..domain.len].iter().map(|x| (*x == text) ^ negate));
-                    return;
-                }
-                (Some(Column::Bool(values)), Cell::Bool(v)) => {
-                    out.extend(values[..domain.len].iter().map(|x| (x == v) ^ negate));
-                    return;
-                }
-                _ => {}
+            let rows = 0..domain.len;
+            let view = b.view(s).unwrap_or_else(|| Column::Refs(&[]).into());
+            let base = view.base();
+            if let (Some(texts), Some(text)) = (Texts::of(base), c.literal.text()) {
+                let same = |i| view.physical(i).is_some_and(|i| texts.is(i, text));
+                return out.extend(rows.map(|i| same(i) ^ negate));
+            }
+            if let (Column::Bool(flags), Cell::Bool(flag)) = (base, &c.literal) {
+                let same = |i| view.physical(i).is_some_and(|i| flags[i] == *flag);
+                return out.extend(rows.map(|i| same(i) ^ negate));
             }
         }
         out.extend((0..domain.len).map(|i| {
@@ -298,11 +394,11 @@ impl<'a> Runner<'a> {
                 let id = reader.entry(b.physical(i));
                 if let Some(id) = id.filter(|&id| id < entries.len()) {
                     return *self.dictionary[id].get_or_insert_with(|| {
-                        Kernel::equal(&entries.at(id), &c.literal, self.timezone) ^ negate
+                        Kernel::equal(&a.cell(b, i), &c.literal, self.timezone) ^ negate
                     });
                 }
             }
-            Kernel::equal(&a.at(b, i), &c.at(b, i), self.timezone) ^ negate
+            Kernel::equal(&a.cell(b, i), &c.cell(b, i), self.timezone) ^ negate
         }))
     }
     pub(super) fn columns(&mut self, b: &Bound<'_, 'a>, block: &Block) {
@@ -314,7 +410,7 @@ impl<'a> Runner<'a> {
             self.operation(b, &inst.op, d, domain);
             if let (Some(notes), true) = (&mut self.notes, inst.step > 0) {
                 let live = |i: &usize| domain.active(*i) && !self.faults.failed(*i);
-                let value = |i| self.vectors[d].at(b, i).materialize();
+                let value = |i| self.vectors[d].cell(b, i).materialize();
                 notes.extend((0..b.len()).filter(live).map(|i| (inst.step, i, value(i))))
             }
         }
@@ -344,10 +440,7 @@ impl<'a> Runner<'a> {
                 match from.location {
                     Location::Input(s) => dst.location = Location::Input(s),
                     Location::Constant => dst.fix(from.literal.clone()),
-                    _ => dst.output.collect_typed(n, |i| match domain.active(i) {
-                        true => from.at(b, i),
-                        false => Cell::Missing,
-                    }),
+                    _ => from.take(b, 0..n, &mut dst.output),
                 }
                 return;
             }
@@ -360,18 +453,20 @@ impl<'a> Runner<'a> {
             }
             Op::Not(r) => {
                 let (dst, src) = Others::split(&mut self.vectors, d);
-                let operand = src.at(*r);
-                dst.output.booleans().extend((0..n).map(|i| {
+                let (out, operand) = (dst.output.booleans(), src.at(*r).flags(b));
+                if let (Flags::Dense(flags), None) = (operand, domain.mask) {
+                    out.extend(flags[..n].iter().map(|v| !v));
+                    return;
+                }
+                out.extend((0..n).map(|i| {
                     if !domain.active(i) || self.faults.failed(i) {
                         return false;
                     }
-                    match Kernel::boolean(&operand.at(b, i), "Not") {
-                        Ok(v) => !v,
-                        Err(e) => {
-                            self.faults.set(i, e);
-                            false
-                        }
-                    }
+                    let flag = operand.test(i, "Not").map(|v| !v);
+                    flag.unwrap_or_else(|e| {
+                        self.faults.set(i, e);
+                        false
+                    })
                 }));
                 return;
             }
@@ -401,9 +496,7 @@ impl<'a> Runner<'a> {
                 return;
             }
             Op::Iterate(it) => {
-                if !self.linked_items(b, it, d, domain) {
-                    self.reduce(b, it, d, domain)
-                }
+                self.iterate(b, it, d, domain);
                 return;
             }
             Op::Call(call, args) | Op::Fold(call, args)
@@ -428,10 +521,6 @@ impl<'a> Runner<'a> {
             }
             _ => {}
         }
-        // A mixed operand falls back at this instruction only. Prefix
-        // computations and successful siblings are never evaluated again.
-        // A known record can pass through ?? without losing its binding.
-        // A subsequent shape query need not read its contents.
         let mut type_query = false;
         let projection = if b.records.is_some() {
             match op {
@@ -459,7 +548,7 @@ impl<'a> Runner<'a> {
                     b.known_record(slot, i).then_some(Cell::Text("object"))
                 } else if let Some(reg) = key {
                     self.vectors[reg.index()]
-                        .at(b, i)
+                        .cell(b, i)
                         .text()
                         .and_then(|k| b.projection(slot, i, Projection::Field(k)))
                 } else {

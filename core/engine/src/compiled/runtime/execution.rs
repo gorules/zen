@@ -1,7 +1,7 @@
 use super::*;
+use zen_expression::lane::rows::ByRow;
 
 impl<'a> Frame<'a> {
-    // All expression execution, including unary predicates, passes here.
     pub(super) fn eval(
         &mut self,
         e: &Expr,
@@ -197,7 +197,7 @@ impl<'a> Frame<'a> {
             }
             let out = self.eval(&c.expr, &active, Site::Policy(b), cx);
             for (i, &r) in active.iter().enumerate() {
-                let flag = matches!(out.at(i), Cell::Bool(true));
+                let flag = out.holds(i);
                 let pos = rows.binary_search(&r).expect("active row");
                 groups[d][pos].push(flag);
                 groups[d][pos].and = c.and;

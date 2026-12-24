@@ -3,6 +3,7 @@ use crate::lane::{
     runtime::{Domain, Faults},
     Column, Output,
 };
+use zen_types::view::rows::ByRow;
 
 /// Lengths are checked at binding. Guarded inputs make no promise about
 /// the type or validity of any particular row.
@@ -19,15 +20,16 @@ impl<'a> Numbers<'a> {
         match c {
             Column::I64(v) => Some(Self::Integers(v)),
             Column::Decimal(v) => Some(Self::Decimals(v)),
-            Column::Dictionary(_, values) if Self::column(*values).is_some() => {
-                Some(Self::Guarded(c))
-            }
+            Column::Dictionary(_, v) => Self::column(*v).map(|_| Self::Guarded(c)),
             Column::Any(_)
             | Column::Refs(_)
             | Column::Overlay(_)
             | Column::Nullable(..)
             | Column::Present(..) => Some(Self::Guarded(c)),
-            _ => None,
+            Column::Bool(_) | Column::Text(_) | Column::Utf8(..) => None,
+            Column::Struct(_) | Column::Patched(_) | Column::Computed(..) => None,
+            Column::List(..) | Column::Groups(..) => None,
+            Column::Native(_) | Column::Json(_) => None,
         }
     }
     pub fn literal(n: Decimal) -> Self {
@@ -90,8 +92,6 @@ impl<'a> Numbers<'a> {
         }
         self.decimal(i).and_then(Output::exact)
     }
-    // Only initialized integer buffers can ignore the masks during pure
-    // arithmetic. Repair exceptional cells before their result is consumed.
     fn physical(self) -> Option<Self> {
         match self {
             Self::Integer(_) | Self::Integers(_) => Some(self),
@@ -138,6 +138,38 @@ impl<'a> Numbers<'a> {
                 o.exception_rows().take_while(|&i| i < n).for_each(visit)
             }
             _ => {}
+        }
+    }
+    /// None if it takes a wider number. The halves cannot overflow on their
+    /// own, which leaves both sums free of branches.
+    pub fn integer_total(values: &[i64]) -> Option<i64> {
+        let (high, low) = values.iter().fold((0i64, 0u64), |(high, low), v| {
+            (high + (v >> 32), low + (*v as u32) as u64)
+        });
+        i64::try_from((i128::from(high) << 32) + i128::from(low)).ok()
+    }
+    /// The same digits as adding one at a time, where zeros do not count. None
+    /// if a step could be zero or not fit, so that its scale would matter.
+    pub fn decimal_total(values: &[Decimal]) -> Option<Decimal> {
+        const LIFT: [i128; 8] = [1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000];
+        let (mut low, mut high, mut positive) = (u32::MAX, 0, true);
+        for v in values.iter().filter(|v| !v.is_zero()) {
+            low = low.min(v.scale());
+            high = high.max(v.scale());
+            positive &= v.is_sign_positive() && v.mantissa() <= i64::MAX.into()
+        }
+        if !positive || high.checked_sub(low)? as usize >= LIFT.len() {
+            return None;
+        }
+        let lifted = |v: &Decimal| v.mantissa() * LIFT[high.saturating_sub(v.scale()) as usize % 8];
+        Decimal::try_from_i128_with_scale(values.iter().map(lifted).sum(), high).ok()
+    }
+    /// The sum of some rows, unless they have to be added one at a time.
+    pub fn total(self, rows: std::ops::Range<usize>) -> Option<Decimal> {
+        match self {
+            Self::Integers(v) => Self::integer_total(&v[rows]).map(Decimal::from),
+            Self::Decimals(v) => Self::decimal_total(&v[rows]),
+            _ => None,
         }
     }
     pub fn run(
@@ -239,8 +271,6 @@ impl<'a> Numbers<'a> {
         }
     }
 
-    // Dispatch outside the slice loop. The checked operations are shared
-    // with scalar and guarded rows, including division by zero.
     fn dense_decimal(kind: A, a: Self, b: Self, n: usize, out: &mut Output, faults: &mut Faults) {
         macro_rules! fill {
             ($op:expr) => {
@@ -330,8 +360,6 @@ impl<'a> Numbers<'a> {
             _ => unreachable!(),
         }
     }
-    // Only the sign bit matters. OR reduction keeps the loop branch-free.
-    // Widen overflowing rows using the original operands after the pass.
     #[inline(always)]
     fn fill(kind: A, dst: &mut [i64], a: impl Fn(usize) -> i64, b: impl Fn(usize) -> i64) -> bool {
         let mut overflow = 0i64;
@@ -360,5 +388,46 @@ impl<'a> Numbers<'a> {
             _ => unreachable!(),
         }
         overflow < 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn totals_equal_adding_one_at_a_time() {
+        let mut state = 7u64;
+        let mut random = |n: u64| {
+            state = state
+                .wrapping_mul(0x5851F42D4C957F2D)
+                .wrapping_add(0x14057B7EF767814F);
+            (state >> 33) % n
+        };
+        let (mut whole, mut fast) = (0, 0);
+        for _ in 0..20_000 {
+            let (odd, n) = (random(4) == 0, random(9) as usize);
+            let values: Vec<_> = (0..n)
+                .map(|_| {
+                    let sign = if odd && random(5) == 0 { -1 } else { 1 };
+                    let digits = [3, 1_000, 1 << 31, 1 << 31][random(4) as usize];
+                    let wide = if odd { random(1 << 31) as i64 + 1 } else { 1 };
+                    let scale = random(if odd { 12 } else { 4 }) as u32;
+                    Decimal::new(sign * random(digits) as i64 * wide, scale)
+                })
+                .collect();
+            let sum = values.iter().fold(Decimal::ZERO, |a, b| a + b);
+            if let Some(total) = Numbers::decimal_total(&values) {
+                assert_eq!(total.to_string(), sum.to_string(), "{values:?}");
+                fast += 1
+            }
+            let edge = [i64::MAX, i64::MIN, -1, 0, 1][random(5) as usize];
+            let mut values: Vec<_> = (0..n).map(|_| random(1 << 31) as i64 - (1 << 30)).collect();
+            values.extend((random(3) == 0).then_some(edge));
+            let sum: i128 = values.iter().map(|&v| i128::from(v)).sum();
+            assert_eq!(Numbers::integer_total(&values), sum.try_into().ok());
+            whole += 1
+        }
+        assert!(fast > whole / 2)
     }
 }

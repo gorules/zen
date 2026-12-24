@@ -6,6 +6,7 @@ use zen_engine::{
     model::{DecisionContent, GraphContent},
     Decision, DecisionEngine, EvaluationOptions, Variable,
 };
+use zen_expression::lane::rows::ByRow;
 
 #[path = "support/envelope.rs"]
 mod envelope;

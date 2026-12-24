@@ -1,6 +1,7 @@
 use rust_decimal::Decimal;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use zen_types::variable::Variable;
+use zen_types::view::rows::{ByRow, BySlot, Observe};
 use zen_types::view::*;
 
 #[test]
@@ -541,7 +542,7 @@ fn a_scan_reads_what_the_storage_reads() {
     for rows in [&[0, 1, 2][..], &[1], &[]] {
         let scan = Scan::new(rows);
         for slot in versions {
-            let column = scan.column(data.view(slot).column());
+            let column = scan.view(data.view(slot));
             for &row in rows {
                 let (read, direct) = (column.at(row), data.observe(slot, row));
                 assert_eq!(read.kind(), direct.kind());
@@ -583,9 +584,9 @@ fn a_scan_of_some_items_leaves_the_others_to_the_list() {
     data.publish_list(list, vec![0, 2], &mut items, item);
     let (_, items, item) = data.list(list).unwrap();
     let scan = Scan::new(&[0]);
-    let first = scan.column(items.view(fees).column()).at(0);
+    let first = scan.view(items.view(fees)).at(0);
     assert!(matches!(first, ValueRef::Missing));
-    let second = scan.column(data.view(list).column()).at(0).element(1);
+    let second = scan.view(data.view(list)).at(0).element(1);
     assert!(second.equals(&items.observe(item, 1)));
     assert_eq!(second.field("fees").field("fee").number(), Some(7.into()));
 }
@@ -602,7 +603,7 @@ fn pairs_hold_every_difference_in_key_order() {
     data.write(b, &[0, 1], |_, _| ValueRef::Null);
     data.write(a, &[0], |_, _| ValueRef::Bool(true));
     let scan = Scan::new(&[0, 1]);
-    let read = |slot| scan.column(data.view(slot).column());
+    let read = |slot| scan.view(data.view(slot));
     let owned = |v: &ValueRef| ValueRef::from(v.materialize());
     let present = |v: &ValueRef| !matches!(v, ValueRef::Missing);
     let expected = [&["a", "b"][..], &["b"]];
@@ -668,7 +669,7 @@ fn merged_columns_hold_no_values_where_the_record_is_absent() {
             1 => ValueRef::Missing,
             _ => ValueRef::Bool(true),
         });
-        for column in [column, data.view(record).column()] {
+        for column in [column.into(), data.view(record)] {
             let series = Series::new(column, None, true);
             assert_eq!(series.value(1).to_value(), json!({}));
             let all = series
@@ -681,10 +682,11 @@ fn merged_columns_hold_no_values_where_the_record_is_absent() {
             }
         }
         assert!(matches!(
-            Series::new(fields, None, true)
+            Series::new(fields.into(), None, true)
                 .field("a")
                 .unwrap()
-                .borrowed(),
+                .borrowed()
+                .and_then(View::whole),
             Some(Column::I64(_))
         ));
     }

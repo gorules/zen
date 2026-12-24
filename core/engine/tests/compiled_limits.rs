@@ -111,7 +111,7 @@ impl Case {
 
     async fn run(
         decision: &Decision,
-        input: &[View<'_>],
+        input: &[View<'_, '_>],
         trace: bool,
     ) -> Vec<Result<Value, String>> {
         let plan = decision.prepare().await.unwrap();

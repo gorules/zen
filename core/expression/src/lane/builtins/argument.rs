@@ -1,6 +1,7 @@
 use super::Fail;
 use crate::context::{Instant, Timezone};
-use crate::lane::{Column, EvaluationContext, Slot, Storage, ValueRef as Cell};
+use crate::lane::kernels::Numbers;
+use crate::lane::{Column, EvaluationContext, Slot, ValueRef as Cell, View};
 use crate::variable::DynamicVariable;
 use crate::variable::Symbol;
 use crate::vm::date::{system_timezone, utc_now, Duration, DurationUnit, VmDate};
@@ -15,6 +16,7 @@ use rust_decimal::{prelude::ToPrimitive, Decimal};
 use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
+use zen_types::view::rows::ByRow;
 
 #[derive(Default)]
 pub(in crate::lane) struct Scratch {
@@ -68,8 +70,10 @@ pub(in crate::lane) enum Input<'v> {
     Fixed(&'v Cell<'v>),
     Dates(&'v [VmDate]),
     Column(Column<'v>),
+    View(View<'v, 'v>),
     Rows(&'v dyn Rows, Slot),
-    Picked(&'v Storage<'v>, Slot, &'v [usize], &'v [usize]),
+    /// The items of filtered lists, the offsets and the rows of the items.
+    Picked(View<'v, 'v>, &'v [usize], &'v [usize]),
     Spread(&'v [Input<'v>]),
 }
 impl<'v> Input<'v> {
@@ -82,9 +86,10 @@ impl<'v> Input<'v> {
             Self::Fixed(cell) => Arg::Fixed(cell),
             Self::Dates(dates) => Arg::Date(&dates[row]),
             Self::Column(column) => Arg::Cell(column.at(row)),
+            Self::View(view) => Arg::Cell(view.at(row)),
             Self::Rows(rows, slot) => Arg::Cell(rows.cell(slot, row)),
-            Self::Picked(data, item, offsets, rows) => {
-                Arg::Picked(data, item, &rows[offsets[row]..offsets[row + 1]])
+            Self::Picked(items, offsets, rows) => {
+                Arg::Picked(items, &rows[offsets[row]..offsets[row + 1]])
             }
             Self::Spread(inputs) => Arg::Spread(inputs, row),
         }
@@ -106,7 +111,7 @@ pub(in crate::lane) enum Arg<'v> {
     Fixed(&'v Cell<'v>),
     Cell(Cell<'v>),
     Date(&'v VmDate),
-    Picked(&'v Storage<'v>, Slot, &'v [usize]),
+    Picked(View<'v, 'v>, &'v [usize]),
     Spread(&'v [Input<'v>], usize),
 }
 impl Arg<'_> {
@@ -148,7 +153,7 @@ impl Arg<'_> {
     }
     pub fn len(&self) -> Option<usize> {
         match self {
-            Self::Picked(_, _, rows) => Some(rows.len()),
+            Self::Picked(_, rows) => Some(rows.len()),
             Self::Spread(inputs, _) => Some(inputs.len()),
             _ => self.cell()?.list_len(),
         }
@@ -156,7 +161,7 @@ impl Arg<'_> {
     #[inline]
     fn item(&self, i: usize) -> Arg<'_> {
         match self {
-            Self::Picked(data, item, rows) => Arg::Cell(data.observe(*item, rows[i])),
+            Self::Picked(items, rows) => Arg::Cell(items.at(rows[i])),
             Self::Spread(inputs, row) => inputs[i].at(*row),
             Self::Fixed(cell) => Arg::Cell(cell.element(i)),
             Self::Cell(cell) => Arg::Cell(cell.element(i)),
@@ -221,6 +226,9 @@ impl<'v> Row<'v> {
     fn text(&self, at: usize) -> Option<&str> {
         match self.inputs.get(at) {
             Some(Input::Column(Column::Text(texts))) => Some(texts[self.index]),
+            Some(Input::Column(Column::Utf8(offsets, data))) => {
+                data.get(offsets[self.index]..offsets[self.index + 1])
+            }
             _ => self.arg(at).text(),
         }
     }
@@ -441,6 +449,13 @@ impl<'v> List<'v> {
     }
     pub fn numbers(self) -> impl Iterator<Item = Option<Decimal>> + 'v {
         (0..self.len).map(move |i| self.number(i))
+    }
+    /// The sum, unless the numbers have to be added one at a time.
+    pub fn total(self) -> Option<Decimal> {
+        let (Input::Column(column), start) = self.run? else {
+            return None;
+        };
+        Numbers::column(column)?.total(start..start + self.len)
     }
     pub fn variables(self) -> Vec<Variable> {
         match self.arg.variable() {

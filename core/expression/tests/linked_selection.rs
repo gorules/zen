@@ -1,4 +1,5 @@
 use serde_json::json;
+use zen_expression::lane::rows::{ByRow, BySlot};
 use zen_expression::{compile_expression, lane::*};
 
 #[test]
@@ -305,7 +306,9 @@ fn mapped_parent_columns_keep_numeric_execution_and_selection_order() {
     let id = parent.publish_list(list, vec![0, 4, 4, 4], &mut Storage::new(&slots, 4), item);
     parent.bind_items(id, base, base, &std::rc::Rc::from([1, 2, 0, 1]));
     let items = &*parent.items(id);
-    assert!(matches!(items.column(base), Some(Column::Dictionary(ids, _)) if ids == [0, 1, 1, 0]));
+    let view = items.view(base);
+    assert!(matches!(view.selection(), Selection::Indices(ids) if ids == [0, 1, 1, 0]));
+    assert!(matches!(view.base(), Column::I64(_)));
     let mut runner = Runner::new();
     let mut out = Output::new();
     runner.enable_diagnostics(true);

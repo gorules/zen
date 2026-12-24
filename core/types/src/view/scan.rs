@@ -1,4 +1,4 @@
-use super::{Column, Entries, Kinds, Slot, Storage, ValueRef};
+use super::{Column, Entries, Kinds, Selection, Slot, Storage, ValueRef, View};
 use crate::symbol::{Symbol, Text};
 use std::cell::RefCell;
 use typed_arena::Arena;
@@ -7,11 +7,11 @@ use typed_arena::Arena;
 #[derive(Debug)]
 pub struct Patched<'a> {
     pub(super) len: usize,
-    pub(super) base: Column<'a>,
-    pub(super) own: Vec<(Symbol, Column<'a>)>,
+    pub(super) base: View<'a, 'a>,
+    pub(super) own: Vec<(Symbol, View<'a, 'a>)>,
 }
 impl<'a> Patched<'a> {
-    pub(super) fn find(&self, key: &str) -> Option<Column<'a>> {
+    pub(super) fn find(&self, key: &str) -> Option<View<'a, 'a>> {
         let i = self.own.binary_search_by(|(k, _)| k.as_str().cmp(key));
         i.ok().map(|i| self.own[i].1)
     }
@@ -38,7 +38,7 @@ pub struct Scan<'s> {
     rows: &'s [usize],
     lists: Arena<Column<'s>>,
     records: Arena<Patched<'s>>,
-    known: RefCell<Vec<(Source, Column<'s>)>>,
+    known: RefCell<Vec<(Source, View<'s, 's>)>>,
 }
 impl<'s> Scan<'s> {
     pub fn new(rows: &'s [usize]) -> Self {
@@ -50,18 +50,18 @@ impl<'s> Scan<'s> {
         }
     }
     /// Reads the same on the rows. What has no columns stays computed.
-    pub fn column(&'s self, column: Column<'s>) -> Column<'s> {
-        self.find(column, None)
+    pub fn view(&'s self, view: View<'s, 's>) -> View<'s, 's> {
+        self.find(view, None)
     }
-    fn find(&'s self, column: Column<'s>, items: Option<&[usize]>) -> Column<'s> {
-        let Column::Computed(data, slot) = column else {
-            return column;
+    fn find(&'s self, view: View<'s, 's>, items: Option<&[usize]>) -> View<'s, 's> {
+        let Some(Column::Computed(data, slot)) = view.whole() else {
+            return view;
         };
         let source = std::ptr::from_ref(data).cast();
         let key = (source, data.origin(slot), items.is_some());
         let known = self.known.borrow().iter().find(|k| k.0 == key).map(|k| k.1);
         known.unwrap_or_else(|| {
-            let found = self.resolve(data, slot, items).unwrap_or(column);
+            let found = self.resolve(data, slot, items).map_or(view, View::from);
             self.known.borrow_mut().push((key, found));
             found
         })
@@ -74,8 +74,12 @@ impl<'s> Scan<'s> {
     ) -> Option<Column<'s>> {
         if let Some((offsets, items, item)) = data.list(slot) {
             let all: Vec<usize> = (0..items.len()).collect();
-            let items = self.find(items.view(item).column(), Some(&all));
-            return Some(Column::List(offsets, self.lists.alloc(items)));
+            let items = self.find(items.view(item), Some(&all));
+            let mut column = &*self.lists.alloc(items.base());
+            if let Selection::Indices(rows) = items.selection() {
+                column = self.lists.alloc(Column::Dictionary(rows, column))
+            }
+            return Some(Column::List(offsets, column));
         }
         match data.kinds(slot, items.unwrap_or(self.rows))? {
             Kinds::RECORD => {}

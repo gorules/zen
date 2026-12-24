@@ -15,6 +15,7 @@ use zen_engine::{
     model::DecisionContent,
     DecisionEngine, EvaluationOptions,
 };
+use zen_expression::lane::rows::ByRow;
 struct Counting;
 static ALLOCS: AtomicUsize = AtomicUsize::new(0);
 // SAFETY: both calls forward the unchanged pointer and layout to System.

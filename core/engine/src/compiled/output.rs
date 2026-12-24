@@ -46,7 +46,7 @@ impl<'a> Session<'a> {
     }
     /// The computed output before legacy result cleaning. Check error(row)
     /// for failures. The view can feed another session directly.
-    pub fn view(&self) -> View<'_> {
+    pub fn view(&self) -> View<'_, '_> {
         self.frame.data.view(self.plan.result_slot())
     }
     /// The results as columns, a level at a time. Rows with an error(row)
@@ -56,13 +56,14 @@ impl<'a> Session<'a> {
             Body::Policy(_) => (None, false),
             Body::Graph(g) => (Some(ZEN_RESERVED_PROPERTIES), !g.merged()),
         };
-        Series::new(self.view().column(), omit, merged)
+        Series::new(self.view(), omit, merged)
     }
     /// One field of columns(), if its cells did not have to be collected.
     pub fn column(&self, path: &str) -> Option<Column<'_>> {
         let mut keys = path.split('.');
         keys.try_fold(self.columns(), |series, key| series.field(key))?
-            .borrowed()
+            .borrowed()?
+            .whole()
     }
     pub fn result(&self, row: usize) -> Result<Variable, &EvaluationError> {
         assert!(row < self.len());

@@ -7,6 +7,7 @@ use crate::nodes::{
 };
 use compiler::Validation;
 use std::cell::RefCell;
+use zen_expression::lane::rows::BySlot;
 use zen_expression::DateValue;
 
 impl<'a> Frame<'a> {
@@ -37,7 +38,6 @@ impl<'a> Frame<'a> {
             return;
         }
 
-        // Only an adapter can keep or change what it is given or answers.
         let foreign = matches!(node.op, Op::Custom);
         let own = |v: Variable| if foreign { v.deep_clone() } else { v };
         let trace = cx.options.trace;

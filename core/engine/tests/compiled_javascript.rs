@@ -364,3 +364,79 @@ async fn slow_rows_do_not_end_sharing() {
     assert_eq!(batch[7], json!([{"Ok": {"n": 999_999}}, null]));
     assert_eq!(batch[1_999], json!([{"Ok": {"n": 0}}, null]));
 }
+
+#[tokio::test]
+async fn a_handler_without_a_promise_answers_like_one_with() {
+    let rows: Vec<_> = (0..5)
+        .map(|n| json!({"n": n, "s": "aü".repeat(n), "l": [{"x": n}, [n, null]], "o": {"b": 1, "a": {"n": n}}}))
+        .collect();
+    for source in [
+        "export async function handler(input) { return { v: input.n + 1 }; }",
+        "export const handler = async function (input) { return { v: input.s }; };",
+        "export const handler = async input => ({ l: input.l, same: input.l === input.l, o: input.o });",
+        "export const handler = async (input) => { if (input.n === 2) throw new Error('two'); return input.o; };",
+        "export const handler = async (input) => { if (input.n === 2) return input.x.y; return { n: input.n }; };",
+        "export const handler = async (input) => ({ then: (done) => done({ n: input.n }) });",
+        "export const handler = async (input) => Promise.resolve({ n: input.n });",
+        "const then = (done) => done(1); export const handler = async (input) => ({ then });",
+        "export const handler = async function again(input) { if (input.n > 2) return { n: 1 }; const p = again({ n: 9 }); return { p: p instanceof Promise }; };",
+        "export async function handler(input) { if (input.n > 2) return { n: 1 }; const p = handler({ n: 9 }).catch(() => 1); return { p: p instanceof Promise }; }",
+        "const next = async (n) => n + 1; export const handler = async (input) => ({ n: next(input.n) });",
+        "const next = async (n) => n + 1; export const handler = async (input) => ({ n: await next(input.n) });",
+        "export const handler = async (input) => { const o = {}; for await (const l of input.l) o.l = l; return o; };",
+        "export const handler = async (input) => { const o = { n: input.n }; await null; Promise.resolve().then(() => { o.b = 2; }).then(() => { o.n = 3; }); return o; };",
+        "export const handler = async (input) => { const o = { n: input.n }; Promise.resolve().then(() => { o.b = 2; }); return o; };",
+        "export const handler = async (input) => { const o = { l: [] }; (async () => { await null; await null; o.l.push(input.n); })(); await null; return o; };",
+        "export const handler = async (input) => { const o = {}; await null; o.p = new Promise((done) => { queueMicrotask(() => { o.n = 1; done(input.n); }); }); return o; };",
+        "export const handler = (input) => { input.l.push(1); input.o.a.n = 9; return { l: input.l, o: input.o, m: input.missing }; };",
+    ] {
+        Rows::check(source, rows.clone(), 0).await;
+    }
+}
+
+#[tokio::test]
+async fn a_script_sees_what_earlier_nodes_computed_as_they_left_it() {
+    let expressions = [
+        (
+            "z",
+            "{ y: n, a: { q: s, b: null, c: [n, { z: 1, d: s }] } }",
+        ),
+        ("m", "n > 2 ? { b: n, a: 1 } : null"),
+        ("k", "map(l, { v: #, a: n, o: { t: s, e: # > 1 } })"),
+        ("a.y", "s"),
+        ("a.b", "filter(l, # > n)"),
+        ("e", "{}"),
+    ];
+    let expressions: Vec<_> = (expressions.iter())
+        .map(|(key, value)| json!({"id": key, "key": key, "value": value}))
+        .collect();
+    for source in [
+        "export const handler = async (input) => ({ s: JSON.stringify([input.z, input.m, input.k, input.a, input.e, input.n]) });",
+        "export const handler = async (input) => { const { $nodes, ...rest } = input; return { s: JSON.stringify([rest, $nodes.e, $nodes.i]) }; };",
+        "export const handler = async (input) => ({ s: JSON.stringify([input.$nodes.e, input.$nodes.i.s]), z: input.z });",
+    ] {
+        let graph: GraphContent = serde_json::from_value(json!({
+            "nodes": [
+                {"id": "i", "name": "i", "type": "inputNode"},
+                {"id": "e", "name": "e", "type": "expressionNode", "content": {"expressions": expressions, "passThrough": true}},
+                {"id": "js", "name": "js", "type": "functionNode", "content": {"source": source}},
+                {"id": "o", "name": "o", "type": "outputNode"},
+            ],
+            "edges": [
+                {"id": "a", "sourceId": "i", "targetId": "e"},
+                {"id": "b", "sourceId": "e", "targetId": "js"},
+                {"id": "c", "sourceId": "js", "targetId": "o"},
+            ],
+        }))
+        .unwrap();
+        let rows = Rows {
+            decision: Decision::from(graph),
+            rows: (0..5).map(|n| json!({"n": n, "s": "x".repeat(n), "l": [3, 1, 2]})).collect(),
+        };
+        let (batch, _) = rows.run(&rows.rows).await;
+        for (row, got) in rows.rows.iter().zip(&batch) {
+            assert!(got[0]["Ok"].is_object(), "{got}");
+            assert_eq!(got[0], rows.v1(row).await[0], "{source}\n{row}");
+        }
+    }
+}

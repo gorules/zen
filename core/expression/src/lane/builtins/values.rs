@@ -103,6 +103,9 @@ impl Math {
         Ok(env.draw(limit.ok_or("Invalid upper range")?))
     }
     pub fn sum(items: List) -> Result<Decimal, Fail> {
+        if let Some(total) = items.total() {
+            return Ok(total);
+        }
         let mut sum = NumberSum::default();
         items.numbers().for_each(|number| sum.add(number));
         sum.finish().map_err(Into::into)

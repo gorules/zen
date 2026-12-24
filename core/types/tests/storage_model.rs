@@ -11,6 +11,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use typed_arena::Arena;
 use zen_types::variable::Variable;
+use zen_types::view::rows::{ByRow, BySlot, Observe};
 use zen_types::view::*;
 
 const KEYS: [&str; 3] = ["a", "b", "c"];
@@ -551,6 +552,7 @@ impl<'a> State<'a> {
                 let bare = self.model.writes(*slot, &rows)?;
                 let present = values.iter().all(|v| !matches!(v, V::Missing));
                 legal(present || !self.model.reflects(*slot))?;
+                legal(slots.ancestors(*slot).all(|s| s != *from))?;
                 self.data.write(*slot, &rows, |data, r| data.at(*from, r));
                 self.model.write(*slot, &rows, values);
                 self.withhold(*slot, bare)
@@ -633,7 +635,7 @@ impl<'a> State<'a> {
             }
             Op::Lend(slot, ops, unshare) => {
                 let d = self.model.domain(*slot)?;
-                self.data.list_rows(*slot)?;
+                self.data.lists(*slot)?;
                 let (mut data, mut model) = (self.spare(), Model::new(slots, 0));
                 self.data.exchange_list(*slot, &mut data);
                 std::mem::swap(&mut model, &mut self.model.domains[d].model);
@@ -838,7 +840,7 @@ fn inspect<'s>(data: &'s Storage<'s>, model: &Model, random: &mut Random, all: b
             .collect();
         subset(data, model, s, &rows, &values);
         if scanned.iter().all(|&r| !matches!(values[r], Err(true))) {
-            if let Some((_, items, item, _)) = data.list_rows(s)
+            if let Some(Lent::Stored(items, item)) = data.lists(s).map(|v| v.items())
                 && let Some(d) = model.domain(s)
                 && random.one(2)
             {
@@ -849,7 +851,7 @@ fn inspect<'s>(data: &'s Storage<'s>, model: &Model, random: &mut Random, all: b
                     .descendants(item)
                     .filter(|_| scanned.iter().all(known))
                 {
-                    let column = scan.column(items.view(t).column());
+                    let column = scan.view(items.view(t));
                     for &r in scanned {
                         same(
                             "shared scan of items",
@@ -861,7 +863,7 @@ fn inspect<'s>(data: &'s Storage<'s>, model: &Model, random: &mut Random, all: b
                     }
                 }
             }
-            let column = scan.column(data.view(s).column());
+            let column = scan.view(data.view(s));
             for &r in scanned.iter().filter(|&&r| values[r].is_ok()) {
                 same(
                     "shared scan",
@@ -872,12 +874,9 @@ fn inspect<'s>(data: &'s Storage<'s>, model: &Model, random: &mut Random, all: b
                 )
             }
         }
-        if let Some((offsets, items, item, _)) = data.list_rows(s) {
+        if let Some(Lent::Stored(items, item)) = data.lists(s).map(|v| v.items()) {
             if let Some(d) = model.domain(s) {
-                assert_eq!(
-                    (offsets.len(), items.len()),
-                    (model.rows + 1, model.domains[d].model.rows)
-                );
+                assert_eq!(items.len(), model.domains[d].model.rows);
                 assert!(matches!(
                     items.layout()[item].step,
                     Step::Scope | Step::Field(_) | Step::Index(_)
@@ -886,7 +885,7 @@ fn inspect<'s>(data: &'s Storage<'s>, model: &Model, random: &mut Random, all: b
             }
         }
         if !values.iter().any(|v| matches!(v, Err(true))) {
-            let column = data.view(s).column();
+            let column = data.view(s);
             series(&Series::new(column, None, false), s, &values, [false; 2], 0);
             let clean = |v: &Known| v.clone().map(|v| v.merged());
             let values: Vec<_> = values.iter().map(clean).collect();
@@ -933,24 +932,30 @@ fn cell<'s>(
                 let reader = data.reader(s);
                 check("reader", reader.at(r), v);
                 check("reader.observe", reader.observe(r), v);
-                for column in [
-                    data.column(s),
-                    reader.column(),
-                    reader.direct(),
-                    data.input(s),
-                ] {
-                    column.into_iter().for_each(|c| check("column", c.at(r), v))
-                }
+                (reader.view().into_iter()).for_each(|c| check("reader.view", c.at(r), v));
+                (data.input(s).into_iter()).for_each(|c| check("column", c.at(r), v));
                 data.input_view(s)
                     .into_iter()
                     .for_each(|c| check("input", c.at(r), v));
                 if let Some((entries, i)) = reader.entries().zip(reader.entry(r)) {
                     check("entry", entries.at(i), v)
                 }
-                if let Some((offsets, items)) = reader.lists() {
-                    let items =
-                        (offsets[r]..offsets[r + 1]).map(|i| V::from(&items.column().at(i)));
-                    same("lists", s, r, V::List(items.collect()), v)
+                if let Some(lists) = reader.lists() {
+                    let items = lists.items().view();
+                    match lists.range(r) {
+                        Some(range) => {
+                            let items = range.map(|i| V::from(&items.at(i)));
+                            same("lists", s, r, V::List(items.collect()), v)
+                        }
+                        None => {
+                            let own = !lists.regular() || v.kind() != Kinds::LIST;
+                            assert!(own, "list of {s:?} row {r}")
+                        }
+                    }
+                    if let Some(offsets) = lists.whole(data.len()) {
+                        let len = lists.range(r).map_or(0, |range| range.len());
+                        assert_eq!(offsets[r + 1] - offsets[r], len, "offsets of {s:?} row {r}")
+                    }
                 }
             }
             5 => {
@@ -1022,7 +1027,7 @@ fn cell<'s>(
             12 => {
                 let rows = [r];
                 let scan = Scan::new(&rows);
-                check("scan", scan.column(data.view(s).column()).at(r), v)
+                check("scan", scan.view(data.view(s)).at(r), v)
             }
             _ => {
                 let order = |v: Variable| V::from(&v).ordered();
@@ -1064,7 +1069,7 @@ fn subset(data: &Storage, model: &Model, s: Slot, rows: &[usize], values: &[Know
     assert!(data.dynamic(s, rows).is_empty());
     assert_eq!(data.vacant(s), model.vacant(s), "vacant {s:?}");
     let scan = Scan::new(rows);
-    let column = scan.column(data.view(s).column());
+    let column = scan.view(data.view(s));
     rows.iter()
         .for_each(|&r| same("scan of rows", s, r, V::from(&column.at(r)), value(r)));
     for &r in data.flat(s, rows, None).iter() {

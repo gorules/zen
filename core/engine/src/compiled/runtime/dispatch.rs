@@ -1,6 +1,7 @@
 use super::matching::Pick;
 use super::*;
 use compiler::{Address, Classes, Hit, Subject};
+use zen_expression::lane::rows::{ByRow, BySlot, Observe};
 
 #[derive(Default)]
 pub(super) struct Candidates {
@@ -15,18 +16,20 @@ impl Classes {
         rows: impl Iterator<Item = usize>,
         out: &mut Vec<usize>,
     ) {
-        match reader.direct() {
-            Some(Column::Dictionary(ids, values)) if values.len() <= ids.len() => {
-                let mut known = vec![None; values.len()];
-                out.extend(rows.map(|r| {
-                    let find = |i: usize| self.find(&values.at(i));
-                    match ids.get(r).and_then(|&i| Some((i, known.get_mut(i)?))) {
-                        Some((i, class)) => *class.get_or_insert_with(|| find(i)),
-                        None => self.find(&reader.at(r)),
-                    }
-                }))
-            }
-            Some(column) => out.extend(rows.map(|r| self.of(column, r))),
+        if let Some(values) = reader.entries().filter(|v| v.len() <= reader.len()) {
+            let mut known = vec![None; values.len()];
+            return out.extend(rows.map(|r| {
+                match reader.entry(r).and_then(|i| Some((i, known.get_mut(i)?))) {
+                    Some((i, class)) => *class.get_or_insert_with(|| self.of(values, i)),
+                    None => self.find(&Cell::Missing),
+                }
+            }));
+        }
+        match reader.view() {
+            Some(view) => out.extend(rows.map(|r| match view.physical(r) {
+                Some(row) => self.of(view.base(), row),
+                None => self.find(&Cell::Missing),
+            })),
             None => out.extend(rows.map(|r| self.find(&reader.at(r)))),
         }
     }

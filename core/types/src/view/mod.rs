@@ -1,12 +1,15 @@
 //! Borrowed records and columns. Missing is distinct from a present null until
 //! the consuming language requests a materialized value.
 mod cycles;
+mod lists;
 mod native;
 mod output;
 mod reader;
+pub mod rows;
 mod scan;
 mod series;
 mod slots;
+pub use lists::{Lent, Lists};
 pub use native::{Buffer, Native, TimeUnit, Zone};
 pub use output::{Output, Storage};
 pub use reader::Reader;
@@ -488,18 +491,13 @@ pub enum Column<'a> {
     Present(&'a Column<'a>, &'a [bool]),
 }
 impl<'a> Column<'a> {
-    pub(super) fn contiguous(offsets: &[usize], len: usize) -> bool {
-        offsets.first() == Some(&0)
-            && offsets.last() == Some(&len)
-            && offsets.windows(2).all(|w| w[0] <= w[1])
-    }
     /// Resolve a linked child column before falling back to row lookup.
     pub fn field(self, key: &str) -> Option<Self> {
         match self {
             Self::Struct(c) => c.get(key).filter(|v| v.len() == c.len()),
             Self::Computed(data, slot) => {
                 let child = data.layout().get(slot, Step::Field(key.into()))?;
-                Some(data.view(child).column())
+                data.view(child).whole()
             }
             _ => None,
         }
@@ -512,21 +510,40 @@ impl<'a> Column<'a> {
         }
         parents
     }
-    /// Lists whose items already lie end to end. Slices with a nonzero base
-    /// and irregular offsets are read a cell at a time.
-    pub fn lists(self) -> Option<(&'a [usize], Lent<'a, 'a>)> {
-        let (offsets, items) = match self {
-            Self::List(offsets, items) => (offsets, Lent::Input(items)),
-            Self::Groups(offsets, items) => (offsets, Lent::Computed(items)),
-            _ => return None,
-        };
-        Self::contiguous(offsets, items.column().len()).then_some((offsets, items))
-    }
     pub fn primitive(self) -> bool {
         matches!(
             self,
             Self::I64(_) | Self::Decimal(_) | Self::Bool(_) | Self::Text(_)
         )
+    }
+    /// None where the type does not tell.
+    pub(super) fn kinds(self, rows: &[usize]) -> Option<Kinds> {
+        let gaps = |v: Self, given: &[bool], gap| {
+            let held = |r: &usize| given.get(*r) == Some(&true);
+            if rows.iter().any(|&r| r >= given.len()) {
+                return None;
+            }
+            if rows.iter().all(held) {
+                return v.kinds(rows);
+            }
+            let held: Vec<_> = rows.iter().copied().filter(held).collect();
+            match held.is_empty() {
+                true => Some(gap),
+                false => Some([gap, v.kinds(&held)?].into_iter().collect()),
+            }
+        };
+        match self {
+            _ if rows.iter().any(|&r| r >= self.len()) => None,
+            Self::Struct(_) => Some(Kinds::RECORD),
+            Self::Utf8(..) => Some(Kinds::SCALAR),
+            Self::Refs(v) => Some(rows.iter().map(|&r| v[r].kind()).collect()),
+            Self::List(offsets, items) if Self::contiguous(offsets, items.len()) => {
+                Some(Kinds::LIST)
+            }
+            Self::Nullable(v, valid) => gaps(*v, valid, Kinds::NULL),
+            Self::Present(v, given) => gaps(*v, given, Kinds::MISSING),
+            _ => self.primitive().then_some(Kinds::SCALAR),
+        }
     }
     /// Does a row hold nulls in a record that is not built once for all
     /// readers? Columns keep theirs.
@@ -602,7 +619,7 @@ impl<'a> Column<'a> {
     pub fn is_empty(self) -> bool {
         self.len() == 0
     }
-    pub fn at(self, i: usize) -> ValueRef<'a> {
+    pub(super) fn at(self, i: usize) -> ValueRef<'a> {
         if i >= self.len() {
             return ValueRef::Missing;
         }
@@ -643,21 +660,6 @@ impl<'a> Column<'a> {
                     ValueRef::Missing
                 }
             }
-        }
-    }
-}
-
-/// Items that lie end to end in the input or in a computed list.
-#[derive(Clone, Copy, Debug)]
-pub enum Lent<'s, 'a> {
-    Input(&'a Column<'a>),
-    Computed(&'s Rc<Output<'a>>),
-}
-impl<'s, 'a: 's> Lent<'s, 'a> {
-    pub fn column(self) -> Column<'s> {
-        match self {
-            Self::Input(items) => *items,
-            Self::Computed(items) => items.column(),
         }
     }
 }
@@ -722,6 +724,32 @@ impl<'a> Columns<'a> {
     }
 }
 
+/// Texts which can be compared where they lie.
+#[derive(Clone, Copy, Debug)]
+pub enum Texts<'a> {
+    Slices(&'a [&'a str]),
+    Utf8(&'a [usize], &'a str),
+}
+impl<'a> Texts<'a> {
+    pub fn of(column: Column<'a>) -> Option<Self> {
+        match column {
+            Column::Text(v) => Some(Self::Slices(v)),
+            Column::Utf8(offsets, data) => Some(Self::Utf8(offsets, data)),
+            _ => None,
+        }
+    }
+    #[inline]
+    pub fn is(self, row: usize, text: &str) -> bool {
+        match self {
+            Self::Slices(v) => v[row] == text,
+            Self::Utf8(offsets, data) => {
+                let range = offsets[row]..offsets[row + 1];
+                data.as_bytes().get(range) == Some(text.as_bytes())
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub enum Selection<'a> {
     #[default]
@@ -760,20 +788,21 @@ impl<'a> Selection<'a> {
         Selection::Indices(out)
     }
 }
+/// Some rows of a column. The positions may be shorter-lived than the input.
 #[derive(Clone, Copy, Debug)]
-pub struct View<'a> {
+pub struct View<'s, 'a> {
     column: Column<'a>,
-    selection: Selection<'a>,
+    selection: Selection<'s>,
 }
-impl<'a> View<'a> {
+impl<'s, 'a> View<'s, 'a> {
     /// Indices always address the original input. Out-of-range rows are missing.
-    pub fn select(self, indices: &'a [usize]) -> Self {
-        Self {
+    pub fn select<'t>(self, indices: &'t [usize]) -> View<'t, 'a> {
+        View {
+            column: self.column,
             selection: Selection::Indices(indices),
-            ..self
         }
     }
-    pub fn selection(self) -> Selection<'a> {
+    pub fn selection(self) -> Selection<'s> {
         self.selection
     }
     pub fn len(self) -> usize {
@@ -789,16 +818,33 @@ impl<'a> View<'a> {
         let i = self.selection.index(row)?;
         (i < self.column.len()).then_some(i)
     }
-    pub fn at(self, row: usize) -> ValueRef<'a> {
+    pub(super) fn at(self, row: usize) -> ValueRef<'a> {
         self.physical(row)
             .map(|i| self.column.at(i))
             .unwrap_or_default()
     }
-    pub fn column(self) -> Column<'a> {
+    /// The column these are rows of. Consumers must honor the selection.
+    pub fn base(self) -> Column<'a> {
         self.column
     }
+    /// The column, if these are all its rows in order.
+    pub fn whole(self) -> Option<Column<'a>> {
+        matches!(self.selection, Selection::All).then_some(self.column)
+    }
+    pub fn field(self, key: &str) -> Option<Self> {
+        Some(self.over(self.column.field(key)?))
+    }
+    pub(super) fn plain(self) -> bool {
+        match self.selection {
+            Selection::All => self.column.plain(),
+            Selection::Indices(rows) => (0..rows.len()).all(|i| self.at(i).plain()),
+        }
+    }
+    pub(super) fn over(self, column: Column<'a>) -> Self {
+        Self { column, ..self }
+    }
 }
-impl<'a> From<Column<'a>> for View<'a> {
+impl<'a> From<Column<'a>> for View<'_, 'a> {
     fn from(column: Column<'a>) -> Self {
         Self {
             column,
@@ -806,24 +852,24 @@ impl<'a> From<Column<'a>> for View<'a> {
         }
     }
 }
-impl<'a> From<&'a Columns<'a>> for View<'a> {
+impl<'a> From<&'a Columns<'a>> for View<'_, 'a> {
     fn from(c: &'a Columns<'a>) -> Self {
         Column::Struct(c).into()
     }
 }
 macro_rules! views {
     ($t:ty,$column:ident) => {
-        impl<'a> From<&'a $t> for View<'a> {
+        impl<'a> From<&'a $t> for View<'_, 'a> {
             fn from(v: &'a $t) -> Self {
                 Self::from(std::slice::from_ref(v))
             }
         }
-        impl<'a> From<&'a [$t]> for View<'a> {
+        impl<'a> From<&'a [$t]> for View<'_, 'a> {
             fn from(v: &'a [$t]) -> Self {
                 Column::$column(v).into()
             }
         }
-        impl<'a> From<&'a Vec<$t>> for View<'a> {
+        impl<'a> From<&'a Vec<$t>> for View<'_, 'a> {
             fn from(v: &'a Vec<$t>) -> Self {
                 v.as_slice().into()
             }

@@ -5,6 +5,7 @@ use crate::compiled::wire::{Delta, Json};
 use crate::model::{DecisionTableContent, TransformExecutionMode};
 use lane::{ExpressionStep, Reader, Scan};
 use smallvec::SmallVec;
+use zen_expression::lane::rows::{ByRow, BySlot, Observe};
 
 pub(super) enum Note {
     Stopped(usize),
@@ -76,17 +77,18 @@ struct Batch<'s> {
 impl<'s> Batch<'s> {
     /// Finding the columns costs more than so many reads.
     const FEW: usize = 8;
-    fn column(&self, slot: Slot) -> Column<'s> {
+    fn view(&self, slot: Slot) -> View<'s, 's> {
         match self.rows.len() {
-            0..Self::FEW => Column::Computed(self.data, slot),
-            _ => self.scan.column(self.data.view(slot).column()),
+            0..Self::FEW => Column::Computed(self.data, slot).into(),
+            _ => self.scan.view(self.data.view(slot)),
         }
     }
     fn field(&self, record: Slot, step: &'s Step) -> Reader<'s, 's> {
         let slot = self.data.layout().get(record, step.clone());
-        match slot.map(|slot| self.column(slot)) {
-            Some(Column::Computed(data, slot)) => data.reader(slot),
-            Some(column) => View::from(column).into(),
+        let view = slot.map(|slot| self.view(slot));
+        match view.map(|view| (view, view.whole())) {
+            Some((_, Some(Column::Computed(data, slot)))) => data.reader(slot),
+            Some((view, _)) => view.into(),
             None => self.data.project_reader(record, step),
         }
     }
@@ -95,7 +97,7 @@ impl<'s> Batch<'s> {
 struct Results<'s> {
     list: &'s Assign,
     labels: &'s Labels,
-    columns: Vec<Column<'s>>,
+    columns: Vec<View<'s, 's>>,
     notes: &'s Notes,
 }
 impl<'s> Results<'s> {
@@ -103,7 +105,7 @@ impl<'s> Results<'s> {
         Self {
             list,
             labels: node.model.labels(),
-            columns: list.iter().map(|a| batch.column(a.target.slot)).collect(),
+            columns: list.iter().map(|a| batch.view(a.target.slot)).collect(),
             notes,
         }
     }
@@ -325,7 +327,7 @@ impl<'a> Frame<'a> {
             _ => None,
         };
         let ends = (node.output != node.input && !assigns && !matches!(node.op, Op::Input(None)))
-            .then(|| (batch.column(node.input), batch.column(node.output)));
+            .then(|| (batch.view(node.input), batch.view(node.output)));
         let mut changes: Option<Vec<Change>> = None;
         let keys = node.changes.as_ref().filter(|_| node.attrs.pass_through);
         if let Some(keys) = keys.filter(|_| ends.is_some()) {

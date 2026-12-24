@@ -1,36 +1,71 @@
 use super::*;
+use crate::compiled::intake::Intake;
 use crate::compiled::wire::Json;
 use crate::policy::refs::Pools;
 use std::borrow::Cow;
+use zen_expression::lane::rows::{BySlot, Observe};
 
 impl<'a> Frame<'a> {
     pub(super) fn admit(&mut self, p: &Policy, cx: &mut Context) {
         let schema = &p.schema.input_schema;
         let n = self.data.len();
-        let typed = p.references.is_empty()
-            && matches!(self.data.input(Slot::ROOT),Some(Column::Struct(c)) if schema.accepts_columns(c));
-        let mut converted = vec![];
+        let zone = cx.evaluation.timezone;
         let mut pools = vec![];
-        for r in 0..if typed { 0 } else { n } {
+        if !p.pools.is_empty() {
+            pools.extend((0..n).map(|r| Pools::new(&self.data.at(Slot::ROOT, r), &p.pools)))
+        }
+        let mut intake = Intake {
+            schema,
+            layout: self.data.layout(),
+            lists: &p.lists,
+            pools: &pools,
+            zone,
+            passed: vec![false; n],
+            dates: vec![],
+        };
+        if let Some(Column::Struct(columns)) = self.data.input(Slot::ROOT) {
+            intake.passed.fill(true);
+            intake.check(columns)
+        }
+        let Intake { passed, dates, .. } = intake;
+        let mut converted = vec![];
+        for r in (0..n).filter(|&r| !passed[r]) {
             let raw = self.data.at(Slot::ROOT, r);
-            pools.push(Pools::new(&raw, &p.pools));
-            if schema.accepts(&raw, &pools[r]) {
+            if schema.accepts(&raw, pools.get(r)) {
                 continue;
             }
             cx.observe(|d| d.records += 1);
             let input = raw.materialize();
-            let dates = schema.convert_dates(&input, cx.evaluation.timezone);
-            let errors = schema.validate(dates.as_ref().unwrap_or(&input));
-            if !errors.is_empty() {
-                self.fail(
-                    r,
-                    EvaluationError::Policy(PolicyError::InputValidationFailed { errors }),
-                );
-            } else if let Some(v) = dates {
-                converted.push((r, v))
+            let date = schema.convert_dates(&input, zone);
+            let valid = |v: &Variable| schema.accepts(&v.clone().into(), pools.get(r));
+            if !date.as_ref().is_some_and(valid) {
+                let errors = schema.validate(date.as_ref().unwrap_or(&input));
+                if !errors.is_empty() {
+                    let error = PolicyError::InputValidationFailed { errors };
+                    self.fail(r, EvaluationError::Policy(error));
+                    continue;
+                }
             }
+            converted.extend(date.map(|v| (r, v)))
         }
-        if !converted.is_empty() {
+        if converted.is_empty() {
+            for d in dates {
+                let mut out = self.data.buffer();
+                *out.values() = d.values;
+                match d.list {
+                    None => self.publish(d.slot, out),
+                    Some(list) => {
+                        let k = self.expand(p, list, cx).expect("items with dates");
+                        let id = self.members[k].id;
+                        self.data.items(id).set(d.slot, out)
+                    }
+                }
+            }
+        } else {
+            for r in (0..n).filter(|&r| passed[r] && !dates.is_empty()) {
+                let input = self.data.at(Slot::ROOT, r).materialize();
+                converted.extend(schema.convert_dates(&input, zone).map(|v| (r, v)))
+            }
             let mut out = self.data.buffer();
             out.values()
                 .extend((0..n).map(|r| self.data.at(Slot::ROOT, r)));
@@ -73,24 +108,17 @@ impl<'a> Frame<'a> {
         }
     }
     fn require(&mut self, p: &Policy) {
-        let dense = |slots: &[Slot]| {
-            slots.iter().all(|&s| {
-                matches!(
-                    self.data.input(s),
-                    Some(
-                        Column::I64(_)
-                            | Column::Decimal(_)
-                            | Column::Bool(_)
-                            | Column::Struct(_)
-                            | Column::Text(_)
-                    )
-                )
-            })
-        };
-        if p.required
-            .iter()
-            .all(|req| dense(&req.steps) || dense(&req.fallback))
-        {
+        let rows: Vec<_> = (0..self.data.len()).collect();
+        let mut gaps = vec![];
+        for (record, fields) in &p.asked {
+            if self.data.reader(*record).kinds(&rows).has(Kinds::RECORD) {
+                gaps.extend(fields.iter().filter(|&&s| self.data.absent(s, &rows)))
+            }
+        }
+        let open = |steps: &[Slot]| steps.iter().any(|s| gaps.contains(s));
+        let open = |req: &&Required| open(&req.steps) && open(&req.fallback);
+        let open: Vec<_> = p.required.iter().filter(open).collect();
+        if open.is_empty() {
             return;
         }
         for r in 0..self.data.len() {
@@ -106,8 +134,7 @@ impl<'a> Frame<'a> {
                 }
                 false
             };
-            let missing: Vec<_> = p
-                .required
+            let missing: Vec<_> = open
                 .iter()
                 .filter(|req| missing(&req.steps) && missing(&req.fallback))
                 .map(|req| req.path.clone())
@@ -124,8 +151,6 @@ impl<'a> Frame<'a> {
         }
     }
     pub(super) fn policy(&mut self, p: &Policy, rows: &[usize], cx: &mut Context) {
-        // Imports are linked into the same block address space. Reuse
-        // per-block demand masks across runs, including partial selections.
         let mut visited = std::mem::take(&mut self.visited);
         visited.resize_with(p.blocks.len(), Vec::new);
         for mask in &mut visited {
@@ -236,8 +261,6 @@ impl<'a> Frame<'a> {
             }
         }
     }
-    // Coalesce the next requested writer of each parent. Different
-    // dependency orders must not reorder a parent's first failure.
     fn conditional(
         &mut self,
         p: &Policy,
@@ -319,7 +342,6 @@ impl<'a> Frame<'a> {
         if selected.is_empty() {
             return;
         }
-        // Items share the draws of their row, so each one finishes in turn.
         let step = match b.effects > 0 && b.op.in_turn() {
             true => 1,
             false => selected.len(),
@@ -454,7 +476,7 @@ impl<'a> Frame<'a> {
                     !v.is_record() || !matches!(v.field(name), Cell::Missing)
                 })
                 .collect();
-            items.write(view, &own, |data, i| data.at(item, i))
+            items.copy(view, item, &own)
         }
     }
 }

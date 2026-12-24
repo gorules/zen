@@ -2,20 +2,48 @@ use crate::decision_graph::cleaner::ZEN_RESERVED_PROPERTIES;
 use crate::nodes::function::v2::error::ResultExt;
 use crate::nodes::function::v2::limits::Limits;
 use nohash_hasher::BuildNoHashHasher;
-use rquickjs::{Ctx, FromJs, Function, IntoJs, JsLifetime, Type, Value as QValue};
+use rquickjs::{Atom, Ctx, FromJs, Function, IntoJs, JsLifetime, Type, Value as QValue};
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 use serde_json::json;
 use std::collections::HashMap as StdHashMap;
 use zen_expression::variable::{Variable, VariableMap};
 use zen_types::rccell::RcCell;
+use zen_types::symbol::Symbol;
 
 #[derive(Debug)]
 pub(crate) struct JsValue(pub(crate) Variable);
 
 impl<'js> FromJs<'js> for JsValue {
     fn from_js(ctx: &Ctx<'js>, v: QValue<'js>) -> rquickjs::Result<Self> {
-        let computed_value = match v.type_of() {
+        Names::default().read(ctx, v).map(Self)
+    }
+}
+
+/// Reads values whose objects tend to have the same field names.
+#[derive(Default)]
+pub(crate) struct Names<'js>(Vec<(Atom<'js>, Symbol)>);
+
+impl<'js> Names<'js> {
+    const KEPT: usize = 64;
+
+    /// The name is most likely where it was in the object before.
+    fn name(&mut self, at: usize, key: Atom<'js>) -> rquickjs::Result<Symbol> {
+        if let Some((_, name)) = self.0.get(at).filter(|(known, _)| *known == key) {
+            return Ok(name.clone());
+        }
+        if let Some((_, name)) = self.0.iter().find(|(known, _)| *known == key) {
+            return Ok(name.clone());
+        }
+        let name = Symbol::from(key.to_string()?.as_str());
+        if self.0.len() < Self::KEPT {
+            self.0.push((key, name.clone()))
+        }
+        Ok(name)
+    }
+
+    pub fn read(&mut self, ctx: &Ctx<'js>, v: QValue<'js>) -> rquickjs::Result<Variable> {
+        Ok(match v.type_of() {
             Type::Uninitialized | Type::Undefined | Type::Null => Variable::Null,
             Type::Bool => {
                 Variable::Bool(v.as_bool().or_throw_msg(ctx, "failed to convert to bool")?)
@@ -44,7 +72,7 @@ impl<'js> FromJs<'js> for JsValue {
                     .or_throw_msg(ctx, "failed to convert to string")?;
                 Limits::charge(ctx, text.len())?;
 
-                Variable::String(zen_types::symbol::Symbol::from(text.as_str()))
+                Variable::String(Symbol::from(text.as_str()))
             }
             Type::Array => Limits::nested(ctx, || {
                 let arr = v
@@ -54,7 +82,7 @@ impl<'js> FromJs<'js> for JsValue {
 
                 let mut js_arr = Vec::with_capacity(arr.len());
                 for x in arr.into_iter() {
-                    js_arr.push(JsValue::from_js(ctx, x?)?.0)
+                    js_arr.push(self.read(ctx, x?)?)
                 }
 
                 Ok(Variable::from_array(js_arr))
@@ -65,16 +93,14 @@ impl<'js> FromJs<'js> for JsValue {
                     .or_throw_msg(ctx, "failed to convert to object")?;
 
                 let mut js_object = VariableMap::new();
-                for p in object.props::<String, QValue>() {
+                for (at, p) in object.props::<Atom, QValue>().enumerate() {
                     let (k, v) = p?;
-                    if ZEN_RESERVED_PROPERTIES.contains(&k.as_str()) {
+                    let name = self.name(at, k)?;
+                    if ZEN_RESERVED_PROPERTIES.contains(&name.as_str()) {
                         continue;
                     }
 
-                    js_object.insert(
-                        zen_types::symbol::Symbol::from(k.as_str()),
-                        JsValue::from_js(ctx, v)?.0,
-                    );
+                    js_object.insert(name, self.read(ctx, v)?);
                 }
 
                 Limits::charge(ctx, js_object.len() * size_of::<(usize, Variable)>())?;
@@ -101,9 +127,7 @@ impl<'js> FromJs<'js> for JsValue {
                 let val: JsValue = Limits::nested(ctx, || Limits::finish(ctx, &promise))?;
                 val.0
             }
-        };
-
-        Ok(JsValue(computed_value))
+        })
     }
 }
 

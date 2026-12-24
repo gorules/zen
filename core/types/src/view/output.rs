@@ -9,6 +9,7 @@ use rust_decimal::Decimal;
 use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::cell::{LazyCell, OnceCell};
+use std::ops::{Index, IndexMut};
 use std::rc::Rc;
 
 #[derive(Default, Debug)]
@@ -354,21 +355,23 @@ impl<'a> Output<'a> {
             Some(&self.values[id - 1])
         }
     }
+    /// What lies here as a value of its own: everything in a buffer without a
+    /// type, and the exceptions of the others.
+    pub fn cell(&self, row: usize) -> Option<&ValueRef<'a>> {
+        match self.kind {
+            Kind::Values => self.values.get(row),
+            _ => self.exception(row),
+        }
+    }
     /// Does this row hold the condition `true`?
     pub fn holds(&self, row: usize) -> bool {
-        let holds = |v: &ValueRef| matches!(v, ValueRef::Bool(true));
-        let flag = matches!(self.kind, Kind::Bool) && self.bools[row];
-        match self.exception(row) {
-            Some(v) => holds(v),
-            None => flag || matches!(self.kind, Kind::Values) && holds(&self.values[row]),
+        match self.cell(row) {
+            Some(v) => matches!(v, ValueRef::Bool(true)),
+            None => matches!(self.kind, Kind::Bool) && self.bools[row],
         }
     }
     pub fn vacant(&self, row: usize) -> bool {
-        let missing = |v: &ValueRef| matches!(v, ValueRef::Missing);
-        match self.kind {
-            Kind::Values => missing(&self.values[row]),
-            _ => self.exception(row).is_some_and(missing),
-        }
+        matches!(self.cell(row), Some(ValueRef::Missing))
     }
     pub fn exception_rows(&self) -> impl Iterator<Item = usize> + '_ {
         self.exceptions
@@ -403,14 +406,14 @@ impl<'a> Output<'a> {
         }
     }
     pub(super) fn at(&self, row: usize) -> ValueRef<'a> {
-        if let Some(cell) = self.exception(row) {
+        if let Some(cell) = self.cell(row) {
             return cell.clone();
         }
         match self.kind {
             Kind::I64 => self.ints.get(row).map(|n| ValueRef::Number((*n).into())),
             Kind::Decimal => self.decimals.get(row).copied().map(ValueRef::Number),
             Kind::Bool => self.bools.get(row).copied().map(ValueRef::Bool),
-            Kind::Values => self.values.get(row).cloned(),
+            Kind::Values => None,
             Kind::Lists => {
                 let lists = self.lists.as_ref().unwrap();
                 let Some(&end) = lists.offsets.get(row.saturating_add(1)) else {
@@ -471,15 +474,17 @@ impl<'a> From<&'a Output<'a>> for View<'_, 'a> {
     }
 }
 
+#[derive(Default)]
 enum Binding<'a> {
     Input(View<'a, 'a>),
     Parent(Column<'a>, std::rc::Rc<[usize]>),
-    Calculated(Output<'a>),
+    Calculated(Box<Output<'a>>),
     Shared(Rc<Output<'a>>),
     List(usize, Slot),
     /// The version below, and the first one of the chain when it holds for
     /// all rows.
     Forward(Slot, Option<Slot>),
+    #[default]
     Unbound,
 }
 
@@ -562,27 +567,55 @@ impl<'s, 'a> Found<'s, 'a> {
     }
 }
 
+/// What is stored at an address.
+#[derive(Default)]
+pub struct Entry<'a> {
+    binding: Binding<'a>,
+    /// Fields were written over it.
+    patched: bool,
+    published: bool,
+    dirty: bool,
+    pub(super) children: Vec<Slot>,
+    /// The rows it counts for, if not all of them: a store in a parent can
+    /// replace a field for just one row without rewriting the others.
+    active: Vec<bool>,
+}
+impl<'a> Entry<'a> {
+    fn clear(&mut self) -> Binding<'a> {
+        self.patched = false;
+        self.published = false;
+        self.children.clear();
+        self.active.clear();
+        std::mem::take(&mut self.binding)
+    }
+}
+
 /// Caller-owned addresses in logical row order. A parent replacement shadows
 /// older descendants. A later child write is projected into the parent only
 /// when the whole parent is requested.
 pub struct Storage<'a> {
     pub(super) layout: &'a Slots,
     rows: usize,
-    bindings: Vec<Binding<'a>>,
-    patched: Vec<bool>,
-    pub(super) children: Vec<Vec<Slot>>,
-    published: Vec<bool>,
-    dirty: Vec<bool>,
+    slots: Vec<Entry<'a>>,
     written: Vec<Slot>,
-    buffers: Vec<Output<'a>>,
+    #[allow(clippy::vec_box)]
+    buffers: Vec<Box<Output<'a>>>,
     /// A record whose readers all get one object, which shows later writes.
     /// The cells are there once somebody has read it whole.
     shared: Option<(Slot, OnceCell<Vec<OnceCell<Variable>>>)>,
-    // Empty masks mean all rows. Sparse parent stores can invalidate an
-    // older descendant for just one row without rewriting the others.
-    active: Vec<Vec<bool>>,
     domains: Vec<Domain<'a>>,
     used: usize,
+}
+impl<'a> Index<Slot> for Storage<'a> {
+    type Output = Entry<'a>;
+    fn index(&self, s: Slot) -> &Entry<'a> {
+        &self.slots[s.index()]
+    }
+}
+impl IndexMut<Slot> for Storage<'_> {
+    fn index_mut(&mut self, s: Slot) -> &mut Self::Output {
+        &mut self.slots[s.index()]
+    }
 }
 impl std::fmt::Debug for Storage<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -597,15 +630,10 @@ impl<'a> Storage<'a> {
         Self {
             layout,
             rows,
-            bindings: (0..layout.len()).map(|_| Binding::Unbound).collect(),
-            patched: vec![false; layout.len()],
-            children: vec![vec![]; layout.len()],
-            published: vec![false; layout.len()],
-            dirty: vec![false; layout.len()],
+            slots: layout.iter().map(|_| Entry::default()).collect(),
             written: Vec::new(),
             buffers: Vec::new(),
             shared: None,
-            active: vec![Vec::new(); layout.len()],
             domains: Vec::new(),
             used: 0,
         }
@@ -613,18 +641,12 @@ impl<'a> Storage<'a> {
     pub fn clear(&mut self, rows: usize) {
         self.rows = rows;
         for slot in self.written.drain(..) {
-            let i = slot.index();
-            if let Binding::Calculated(mut old) =
-                std::mem::replace(&mut self.bindings[i], Binding::Unbound)
-            {
+            let entry = &mut self.slots[slot.index()];
+            entry.dirty = false;
+            if let Binding::Calculated(mut old) = entry.clear() {
                 old.clear();
-                self.buffers.push(old);
+                self.buffers.push(old)
             }
-            self.patched[i] = false;
-            self.children[i].clear();
-            self.active[i].clear();
-            self.dirty[i] = false;
-            self.published[i] = false;
         }
         self.shared = None;
         for domain in &mut self.domains[..self.used] {
@@ -634,14 +656,14 @@ impl<'a> Storage<'a> {
         self.used = 0;
     }
     fn touch(&mut self, s: Slot) {
-        if !std::mem::replace(&mut self.dirty[s.index()], true) {
+        if !std::mem::replace(&mut self[s].dirty, true) {
             self.written.push(s)
         }
     }
-    pub fn buffer(&mut self) -> Output<'a> {
+    pub fn buffer(&mut self) -> Box<Output<'a>> {
         self.buffers.pop().unwrap_or_default()
     }
-    pub fn recycle(&mut self, mut out: Output<'a>) {
+    pub fn recycle(&mut self, mut out: Box<Output<'a>>) {
         out.clear();
         self.buffers.push(out)
     }
@@ -671,7 +693,7 @@ impl<'a> Storage<'a> {
         rows: &[usize],
         mut change: impl FnMut(usize, ValueRef<'a>) -> ValueRef<'a>,
     ) {
-        let Binding::Calculated(out) = &mut self.bindings[slot.index()] else {
+        let Binding::Calculated(out) = &mut self[slot].binding else {
             unreachable!("only a written slot is changed")
         };
         for (i, &r) in rows.iter().enumerate() {
@@ -681,7 +703,7 @@ impl<'a> Storage<'a> {
         }
         self.reflect(slot, Some(rows))
     }
-    pub fn commit(&mut self, slot: Slot, rows: &[usize], out: Output<'a>) {
+    pub fn commit(&mut self, slot: Slot, rows: &[usize], out: Box<Output<'a>>) {
         if rows.len() == self.rows && rows.iter().copied().eq(0..self.rows) {
             self.set(slot, out)
         } else {
@@ -690,7 +712,8 @@ impl<'a> Storage<'a> {
         }
     }
     /// Publish atomically after execution, even when the destination is an operand.
-    pub fn set(&mut self, slot: Slot, out: Output<'a>) {
+    pub fn set(&mut self, slot: Slot, out: impl Into<Box<Output<'a>>>) {
+        let out = out.into();
         assert_eq!(self.rows, out.len());
         if let Binding::Calculated(old) = self.replace(slot, Binding::Calculated(out)) {
             self.recycle(old)
@@ -803,7 +826,7 @@ impl<'a> Storage<'a> {
     }
     pub(super) fn scoped(&self, s: Slot) -> bool {
         self.base(s).is_some_and(|base| {
-            let patched = self.patched[s.index()] || self.patched[base.index()];
+            let patched = self[s].patched || self[base].patched;
             let below = self.resolve(base, true);
             below.is_some_and(|v| v.scoped() || patched && v.vacant())
         })
@@ -814,10 +837,10 @@ impl<'a> Storage<'a> {
     /// Project a borrowed input without discarding its logical selection.
     pub fn input_view(&self, s: Slot) -> Option<View<'a, 'a>> {
         let (s, steps) = self.place(s, false)?;
-        let Binding::Input(view) = self.bindings[s.index()] else {
+        let Binding::Input(view) = self[s].binding else {
             return None;
         };
-        if steps.is_empty() && self.patched[s.index()] {
+        if steps.is_empty() && self[s].patched {
             return None;
         }
         steps.into_iter().try_fold(view, |view, step| {
@@ -826,22 +849,22 @@ impl<'a> Storage<'a> {
         })
     }
     fn stored(&self, s: Slot) -> bool {
-        self.assembled(s) || !matches!(self.bindings[s.index()], Binding::Unbound)
+        self.assembled(s) || !matches!(self[s].binding, Binding::Unbound)
     }
     fn assembled(&self, s: Slot) -> bool {
-        self.patched[s.index()] || self.shares(s)
+        self[s].patched || self.shares(s)
     }
     fn place(&self, start: Slot, below: bool) -> Option<(Slot, SmallVec<[&'a Step; 4]>)> {
         let mut s = start;
         let mut steps = SmallVec::<[&'a Step; 4]>::new();
         loop {
-            if !self.active[s.index()].is_empty() {
+            if !self[s].active.is_empty() {
                 return None;
             }
             if steps.is_empty() && self.assembled(s) && !(below && s == start) {
                 break;
             }
-            match &self.bindings[s.index()] {
+            match &self[s].binding {
                 Binding::Forward(source, _) => {
                     s = *source;
                     while let Some(&step) = steps.last()
@@ -878,7 +901,7 @@ impl<'a> Storage<'a> {
     }
     #[inline]
     fn buffered(&self, s: Slot, steps: SmallVec<[&'a Step; 4]>) -> Option<Reader<'_, 'a>> {
-        let mut reader = Reader::from(match &self.bindings[s.index()] {
+        let mut reader = Reader::from(match &self[s].binding {
             Binding::Input(view) => Source::Column(*view),
             Binding::Parent(column, rows) => Source::Column(View::from(*column).select(rows)),
             Binding::Calculated(out) => Source::Output(out),
@@ -887,13 +910,13 @@ impl<'a> Storage<'a> {
             Binding::List(..) | Binding::Forward(..) => return None,
         });
         for step in steps {
-            reader = reader.project(step)
+            reader.project(step)
         }
         Some(reader)
     }
     fn whole(&self, s: Slot) -> Option<Reader<'_, 'a>> {
         let (s, steps) = self.place(s, false)?;
-        if steps.is_empty() && self.patched[s.index()] {
+        if steps.is_empty() && self[s].patched {
             return None;
         }
         self.buffered(s, steps)
@@ -904,9 +927,8 @@ impl<'a> Storage<'a> {
         if rows.is_empty() {
             return;
         }
-        let index = slot.index();
         let mut initialized = 0;
-        if !matches!(self.bindings[index], Binding::Calculated(_)) {
+        if !matches!(self[slot].binding, Binding::Calculated(_)) {
             // Seed the typed buffer from the increasing prefix of the
             // selection. Repeated/unsorted writes still commit in order.
             self.touch(slot);
@@ -924,37 +946,36 @@ impl<'a> Storage<'a> {
                 }
             });
             drop(below);
-            self.bindings[index] = Binding::Calculated(initial);
+            self[slot].binding = Binding::Calculated(initial);
             self.patch(slot);
         }
-        let Binding::Calculated(dst) = &mut self.bindings[index] else {
+        let count = self.rows;
+        let entry = &mut self[slot];
+        let Binding::Calculated(dst) = &mut entry.binding else {
             unreachable!()
         };
         for (i, &r) in rows.iter().enumerate() {
-            if r >= self.rows {
+            if r >= count {
                 continue;
             }
             if i >= initialized {
                 dst.replace(r, out.at(i));
             }
-            if !self.active[index].is_empty() {
-                self.active[index][r] = true
+            if let Some(active) = entry.active.get_mut(r) {
+                *active = true
             }
         }
-        if self.patched[index] {
+        if entry.patched {
             for s in self.layout.descendants(slot) {
-                let child = s.index();
-                if matches!(self.bindings[child], Binding::Unbound) && !self.patched[child] {
+                let child = &mut self.slots[s.index()];
+                if matches!(child.binding, Binding::Unbound) && !child.patched {
                     continue;
                 }
-                let mask = &mut self.active[child];
-                if mask.is_empty() {
-                    mask.resize(self.rows, true)
+                if child.active.is_empty() {
+                    child.active.resize(count, true)
                 }
-                for &r in rows {
-                    if r < self.rows {
-                        mask[r] = false
-                    }
+                for &r in rows.iter().filter(|r| **r < count) {
+                    child.active[r] = false
                 }
             }
         }
@@ -965,10 +986,8 @@ impl<'a> Storage<'a> {
     /// offsets, each with a different item result slot.
     fn list_binding(&self, s: Slot) -> Option<(usize, Slot)> {
         let (s, steps) = self.place(s, false)?;
-        match self.bindings[s.index()] {
-            Binding::List(id, item) if steps.is_empty() && !self.patched[s.index()] => {
-                Some((id, item))
-            }
+        match self[s].binding {
+            Binding::List(id, item) if steps.is_empty() && !self[s].patched => Some((id, item)),
             _ => None,
         }
     }
@@ -1084,8 +1103,8 @@ impl<'a> Storage<'a> {
     pub fn vacant(&self, s: Slot) -> bool {
         std::iter::once(s)
             .chain(self.layout.ancestors(s))
-            .all(|p| matches!(self.bindings[p.index()], Binding::Unbound))
-            && !self.patched[s.index()]
+            .all(|p| matches!(self[p].binding, Binding::Unbound))
+            && !self[s].patched
     }
     pub fn publish_items(
         &mut self,
@@ -1099,7 +1118,7 @@ impl<'a> Storage<'a> {
             self.publish_list(slot, offsets, child, item);
             return;
         }
-        assert!(self.active[slot.index()].is_empty() && !self.patched[slot.index()]);
+        assert!(self[slot].active.is_empty() && !self[slot].patched);
         let mut full = Vec::with_capacity(self.rows + 1);
         let mut absent = Vec::with_capacity(self.rows - rows.len());
         full.push(0);
@@ -1156,7 +1175,7 @@ impl<'a> Storage<'a> {
     /// None when the answer differs per row.
     pub(super) fn kinds(&self, s: Slot, rows: &[usize]) -> Option<Kinds> {
         let base = self.base(s)?;
-        let base = match self.bindings[base.index()] {
+        let base = match self[base].binding {
             Binding::List(id, _) => {
                 let dense = self.domains[id].exceptions.is_empty();
                 return dense.then_some(Kinds::LIST);
@@ -1167,7 +1186,7 @@ impl<'a> Storage<'a> {
             return (!base.has(Kinds::MISSING)).then_some(base);
         }
         let mut present = Kinds::MISSING;
-        for &child in self.layers(s).flat_map(|s| &self.children[s.index()]) {
+        for &child in self.layers(s).flat_map(|s| &self[s].children) {
             let child = self.reader(child).kinds(rows);
             if !child.has(Kinds::MISSING) {
                 return Some(Kinds::RECORD);
@@ -1181,15 +1200,15 @@ impl<'a> Storage<'a> {
         self.reader(s).kinds(rows).has(Kinds::ABSENT)
     }
     fn layers(&self, s: Slot) -> impl Iterator<Item = Slot> + '_ {
-        std::iter::successors(Some(s), |s| match self.bindings[s.index()] {
+        std::iter::successors(Some(s), |s| match self[*s].binding {
             Binding::Forward(source, _) => Some(source),
             _ => None,
         })
     }
     /// The last layer of a version, unless one of them differs per row.
     fn base(&self, s: Slot) -> Option<Slot> {
-        match self.bindings[s.index()] {
-            _ if !self.active[s.index()].is_empty() => None,
+        match self[s].binding {
+            _ if !self[s].active.is_empty() => None,
             Binding::Forward(_, base) => base,
             _ => Some(s),
         }
@@ -1214,7 +1233,7 @@ impl<'a> Storage<'a> {
         let base = self.base(origin);
         // Other rows may have been written since the target was forwarded.
         if self.follows(target, source)
-            && let Binding::Forward(_, known) = &mut self.bindings[target.index()]
+            && let Binding::Forward(_, known) = &mut self[target].binding
         {
             return *known = base;
         }
@@ -1224,7 +1243,7 @@ impl<'a> Storage<'a> {
         self.replace(target, Binding::Forward(origin, base));
     }
     fn follows(&self, target: Slot, source: Slot) -> bool {
-        matches!(self.bindings[target.index()], Binding::Forward(s, _)
+        matches!(self[target].binding, Binding::Forward(s, _)
             if s == source || s == self.origin(source))
     }
     pub fn forwards(&self, target: Slot, source: Slot, rows: &[usize]) -> bool {
@@ -1313,12 +1332,12 @@ impl<'a> Storage<'a> {
         let ancestor = ancestor.map(|a| self.origin(a));
         let (mut last, mut changed) = (s, false);
         for layer in self.layers(s) {
-            if !self.active[layer.index()].is_empty() {
+            if !self[layer].active.is_empty() {
                 return Cow::Borrowed(&[]);
             }
             last = layer;
-            changed |= Some(layer) != ancestor && !self.children[layer.index()].is_empty();
-            for &child in &self.children[layer.index()] {
+            changed |= Some(layer) != ancestor && !self[layer].children.is_empty();
+            for &child in &self[layer].children {
                 let next = self.reader(child);
                 let kinds = next.kinds(&flat);
                 let base = ancestor.filter(|&a| a != layer);
@@ -1360,25 +1379,19 @@ impl<'a> Storage<'a> {
     }
     fn replace(&mut self, slot: Slot, next: Binding<'a>) -> Binding<'a> {
         self.touch(slot);
-        if self.patched[slot.index()] {
+        if self[slot].patched {
             for s in self.layout.descendants(slot) {
-                let index = s.index();
-                if let Binding::Calculated(old) =
-                    std::mem::replace(&mut self.bindings[index], Binding::Unbound)
-                {
-                    self.recycle(old);
+                if let Binding::Calculated(old) = self[s].clear() {
+                    self.recycle(old)
                 }
-                self.published[index] = false;
-                self.patched[index] = false;
-                self.children[index].clear();
-                self.active[index].clear();
             }
         }
-        self.active[slot.index()].clear();
-        self.patched[slot.index()] = false;
-        self.children[slot.index()].clear();
+        let entry = &mut self[slot];
+        entry.active.clear();
+        entry.patched = false;
+        entry.children.clear();
         self.patch(slot);
-        std::mem::replace(&mut self.bindings[slot.index()], next)
+        std::mem::replace(&mut self[slot].binding, next)
     }
     /// Give a field its place among the keys of its record before a write.
     pub fn declare(&mut self, slot: Slot) {
@@ -1390,13 +1403,13 @@ impl<'a> Storage<'a> {
         while !matches!(self.layout[child].step, Step::Scope) {
             let parent = self.layout[child].parent;
             self.touch(parent);
-            if !std::mem::replace(&mut self.published[child.index()], true) {
-                self.children[parent.index()].push(child)
+            if !std::mem::replace(&mut self[child].published, true) {
+                self[parent].children.push(child)
             }
-            if self.patched[parent.index()] {
+            if self[parent].patched {
                 break;
             }
-            self.patched[parent.index()] = true;
+            self[parent].patched = true;
             child = parent;
         }
     }
@@ -1493,9 +1506,9 @@ impl<'a> Storage<'a> {
         }
         let all = rows.into();
         for &s in &source.written {
-            let i = s.index();
             self.touch(s);
-            self.bindings[i] = match &source.bindings[i] {
+            let from = &source[s];
+            self[s].binding = match &from.binding {
                 Binding::Input(view) => Binding::rows(*view, &all),
                 Binding::Parent(column, parents) => {
                     Binding::rows(View::from(*column).select(parents), &all)
@@ -1510,19 +1523,20 @@ impl<'a> Storage<'a> {
                 Binding::Forward(below, base) => Binding::Forward(*below, *base),
                 Binding::Unbound => Binding::Unbound,
             };
-            self.patched[i] = source.patched[i];
-            self.published[i] = source.published[i];
-            self.children[i].clone_from(&source.children[i]);
-            if !source.active[i].is_empty() {
-                self.active[i].extend(rows.iter().map(|&r| source.active[i][r]))
+            let entry = &mut self[s];
+            entry.patched = from.patched;
+            entry.published = from.published;
+            entry.children.clone_from(&from.children);
+            if !from.active.is_empty() {
+                entry.active.extend(rows.iter().map(|&r| from.active[r]))
             }
         }
     }
     fn active(&self, s: Slot, row: usize) -> bool {
-        self.active[s.index()].get(row) != Some(&false)
+        self[s].active.get(row) != Some(&false)
     }
     fn forward_of(&self, s: Slot, row: usize) -> Option<Slot> {
-        match self.bindings[s.index()] {
+        match self[s].binding {
             Binding::Forward(source, _) if self.active(s, row) => Some(source),
             _ => None,
         }
@@ -1541,7 +1555,7 @@ impl<'a> Storage<'a> {
         s: Slot,
         row: usize,
     ) -> Option<(&Storage<'a>, Slot, std::ops::Range<usize>)> {
-        let Binding::List(id, item) = self.bindings[s.index()] else {
+        let Binding::List(id, item) = self[s].binding else {
             return None;
         };
         let domain = &self.domains[id];
@@ -1553,7 +1567,7 @@ impl<'a> Storage<'a> {
             return Found::Node(self, s, row);
         }
         let s = self.origin(s);
-        if !self.patched[s.index()] {
+        if !self[s].patched {
             return self.beneath::<false>(s, row);
         }
         match self.beneath::<false>(self.root(s, row), row) {
@@ -1569,7 +1583,7 @@ impl<'a> Storage<'a> {
         }
     }
     fn beneath<const OWNED: bool>(&self, s: Slot, row: usize) -> Found<'_, 'a> {
-        let binding = &self.bindings[s.index()];
+        let binding = &self[s].binding;
         if matches!(binding, Binding::Unbound) || !self.active(s, row) {
             let path = &self.layout[s];
             if matches!(path.step, Step::Scope) {
@@ -1594,8 +1608,7 @@ impl<'a> Storage<'a> {
     fn inherit<const OWNED: bool>(&self, mut s: Slot, row: usize, step: &Step) -> Found<'_, 'a> {
         while let Some(source) = self.forward_of(s, row) {
             if let Some(field) = self.layout.get(source, step.clone())
-                && (self.patched[field.index()]
-                    || !matches!(self.bindings[field.index()], Binding::Unbound))
+                && (self[field].patched || !matches!(self[field].binding, Binding::Unbound))
             {
                 return self.find::<OWNED>(field, row);
             }
@@ -1626,8 +1639,8 @@ impl<'a> Storage<'a> {
     }
     fn present(&self, mut s: Slot, row: usize) -> bool {
         loop {
-            if self.children[s.index()].iter().any(|&child| {
-                if matches!(self.bindings[child.index()], Binding::Unbound) {
+            if self[s].children.iter().any(|&child| {
+                if matches!(self[child].binding, Binding::Unbound) {
                     self.present(child, row)
                 } else {
                     !matches!(
@@ -1677,7 +1690,7 @@ impl<'a> Storage<'a> {
         let mut out = self.beneath::<false>(root, row).borrow().fields();
         let mut index = ahash::HashMap::<Text, usize>::default();
         for layer in layers.into_iter().rev() {
-            for &field in &self.children[layer.index()] {
+            for &field in &self[layer].children {
                 if let Step::Field(key) = &self.layout[field].step {
                     let v = self.find::<false>(field, row).borrow();
                     let key = Text::borrowed(key.as_str());
@@ -1708,7 +1721,7 @@ impl<'a> Storage<'a> {
         let mut layer = Some(s);
         let mut root = s;
         while let Some(s) = layer {
-            for &field in &self.children[s.index()] {
+            for &field in &self[s].children {
                 if let Step::Field(key) = &self.layout[field].step
                     && seen.insert(key.as_str())
                 {
@@ -1728,7 +1741,11 @@ impl<'a> Storage<'a> {
     pub fn project_reader<'s>(&'s self, record: Slot, step: &'s Step) -> Reader<'s, 'a> {
         match self.layout.get(record, step.clone()) {
             Some(field) => self.reader(field),
-            None => self.reader(record).project(step),
+            None => {
+                let mut reader = self.reader(record);
+                reader.project(step);
+                reader
+            }
         }
     }
     pub fn detached(&self, s: Slot, row: usize) -> Variable {
@@ -1767,8 +1784,8 @@ impl<'a> Storage<'a> {
     // current storage borrow (including mutable object identity).
     fn owned(&self, s: Slot, row: usize, omit: Omit) -> ValueRef<'a> {
         let omitted = |key: &str| omit.is_some_and(|keys| keys.contains(&key));
-        if !self.patched[s.index()] {
-            if let Binding::List(id, item) = self.bindings[s.index()]
+        if !self[s].patched {
+            if let Binding::List(id, item) = self[s].binding
                 && self.active(s, row)
             {
                 return self.domains[id].owned(item, row, omit);
@@ -1782,8 +1799,8 @@ impl<'a> Storage<'a> {
         // single shallow copy. Stop at an already observed parent version.
         let mut prior = s;
         let mut layers = SmallVec::<[Slot; 8]>::new();
-        while let Binding::Forward(source, _) = self.bindings[prior.index()] {
-            if !self.active[prior.index()].is_empty() {
+        while let Binding::Forward(source, _) = self[prior].binding {
+            if !self[prior].active.is_empty() {
                 break;
             }
             layers.push(prior);
@@ -1807,14 +1824,14 @@ impl<'a> Storage<'a> {
         // the same unbound prefix for every segment.
         if absent && prior == s {
             let mut leaf = s;
-            while let [child] = self.children[leaf.index()].as_slice() {
+            while let [child] = self[leaf].children.as_slice() {
                 if !matches!(&self.layout[*child].step, Step::Field(k) if !omitted(k))
-                    || !self.active[child.index()].is_empty()
+                    || !self[*child].active.is_empty()
                 {
                     break;
                 }
                 leaf = *child;
-                if !matches!(self.bindings[leaf.index()], Binding::Unbound) || self.shares(leaf) {
+                if !matches!(self[leaf].binding, Binding::Unbound) || self.shares(leaf) {
                     break;
                 }
             }
@@ -1843,8 +1860,8 @@ impl<'a> Storage<'a> {
         let children = layers
             .iter()
             .rev()
-            .flat_map(|layer| &self.children[layer.index()])
-            .filter(|c| self.active(**c, row) || self.patched[c.index()])
+            .flat_map(|layer| &self[*layer].children)
+            .filter(|c| self.active(**c, row) || self[**c].patched)
             .map(|&child| (child, &self.layout[child].step));
         let mut fields = match base {
             Variable::Array(mut items) => {
@@ -1859,7 +1876,7 @@ impl<'a> Storage<'a> {
                 return Variable::Array(items).into();
             }
             Variable::Object(fields) => Rc::unwrap_or_clone(fields).into_inner(),
-            _ => VariableMap::with_capacity(self.children[s.index()].len()),
+            _ => VariableMap::with_capacity(self[s].children.len()),
         };
         let mut present = !absent;
         let distinct = fields.is_empty() && layers.len() == 1;

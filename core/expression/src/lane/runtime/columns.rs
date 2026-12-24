@@ -1,7 +1,7 @@
 use super::*;
 use crate::lane::builtins::{Input, Lane};
 use crate::lane::kernels::Numbers;
-use crate::lane::{compiler::Literal, Lent, Lists, Reader, Texts};
+use crate::lane::{compiler::Literal, Lent, Lists, Reader};
 use crate::lexer::{ComparisonOperator as C, Operator};
 use crate::vm::VmDate;
 use smallvec::SmallVec;
@@ -88,7 +88,7 @@ impl Flags<'_, '_, '_> {
             Self::Sparse(flags, odd) => odd
                 .exception(row)
                 .map_or(Ok(flags[row]), |v| Kernel::boolean(v, op)),
-            Self::Rows(vector, b) => Kernel::boolean(&vector.cell(b, row), op),
+            Self::Rows(vector, b) => vector.look(b, row, |v| Kernel::boolean(v, op)),
         }
     }
 }
@@ -335,7 +335,7 @@ impl<'a> Runner<'a> {
                 continue;
             }
             let side = match branch.kind {
-                Some(L::NullishCoalescing) => Ok(predicate.cell(b, i).is_null()),
+                Some(L::NullishCoalescing) => Ok(predicate.look(b, i, |v| v.is_null())),
                 Some(L::Or) => flags.test(i, "JumpIfTrue").map(|v| !v),
                 _ => flags.test(i, "JumpIfFalse"),
             };
@@ -417,21 +417,32 @@ impl<'a> Runner<'a> {
             self.dictionary.resize(entries.len(), None)
         }
         let out = dst.output.booleans();
-        if let (None, true, Location::Input(s), Location::Constant) =
-            (domain.mask, self.faults.is_empty(), a.location, c.location)
-        {
-            let rows = 0..domain.len;
-            let view = b.view(s).unwrap_or_else(|| Column::Refs(&[]).into());
-            let base = view.base();
-            if let (Some(texts), Some(text)) = (Texts::of(base), c.literal.text()) {
-                let same = |i| view.physical(i).is_some_and(|i| texts.is(i, text));
-                return out.extend(rows.map(|i| same(i) ^ negate));
-            }
-            if let (Column::Bool(flags), Cell::Bool(flag)) = (base, &c.literal) {
-                let same = |i| view.physical(i).is_some_and(|i| flags[i] == *flag);
-                return out.extend(rows.map(|i| same(i) ^ negate));
+        let whole = domain.mask.is_none() && self.faults.is_empty();
+        let view = match (a.location, c.location) {
+            (Location::Input(s), Location::Constant) if whole => b.view(s),
+            _ => None,
+        };
+        if let Some(view) = view {
+            let rows = (0..domain.len).map(|i| view.selection().index(i));
+            match (view.base(), &c.literal, c.literal.text()) {
+                (Column::Bool(v), Cell::Bool(flag), _) => {
+                    let same = |i: Option<usize>| i.and_then(|i| v.get(i)) == Some(flag);
+                    return out.extend(rows.map(|i| same(i) ^ negate));
+                }
+                (Column::Text(v), _, Some(text)) => {
+                    let same = |i: Option<usize>| i.and_then(|i| v.get(i)) == Some(&text);
+                    return out.extend(rows.map(|i| same(i) ^ negate));
+                }
+                (Column::Utf8(ends, data), _, Some(text)) => {
+                    let data = data.as_bytes();
+                    let read = |i| data.get(*ends.get(i)?..*ends.get(i + 1)?);
+                    let same = |i: Option<usize>| i.and_then(read) == Some(text.as_bytes());
+                    return out.extend(rows.map(|i| same(i) ^ negate));
+                }
+                _ => {}
             }
         }
+        let equal = |x: &Cell, y: &Cell| Kernel::equal(x, y, self.timezone) ^ negate;
         out.extend((0..domain.len).map(|i| {
             if !domain.active(i) || self.faults.failed(i) {
                 return false;
@@ -439,12 +450,11 @@ impl<'a> Runner<'a> {
             if let Some((reader, entries)) = dict {
                 let id = reader.entry(b.physical(i));
                 if let Some(id) = id.filter(|&id| id < entries.len()) {
-                    return *self.dictionary[id].get_or_insert_with(|| {
-                        Kernel::equal(&a.cell(b, i), &c.literal, self.timezone) ^ negate
-                    });
+                    return *self.dictionary[id]
+                        .get_or_insert_with(|| a.look(b, i, |v| equal(v, &c.literal)));
                 }
             }
-            Kernel::equal(&a.cell(b, i), &c.cell(b, i), self.timezone) ^ negate
+            a.look(b, i, |x| c.look(b, i, |y| equal(x, y)))
         }))
     }
     pub(super) fn columns(&mut self, b: &Bound<'_, 'a>, block: &Block) {

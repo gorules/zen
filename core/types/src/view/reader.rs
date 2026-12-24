@@ -1,6 +1,6 @@
 use super::series::Fields;
 use super::{Column, Kinds, Lists, Output, Slot, Step, Storage, ValueRef, View};
-use crate::variable::Variable;
+use crate::variable::{Variable, VariableMap};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -51,32 +51,31 @@ impl<'s, 'a> Reader<'s, 'a> {
             },
         }
     }
-    pub fn project(mut self, step: &'s Step) -> Self {
-        if let Some((first, own)) = self.behind.take() {
-            let behind = Some((first, own.project(step).into()));
-            return Self {
-                behind,
-                ..self.project(step)
-            };
+    pub fn project(&mut self, step: &'s Step) {
+        if let Some((_, own)) = &mut self.behind {
+            own.project(step)
         }
-        match (self.source, step) {
-            (Source::Missing, _) => return self,
-            (Source::Column(v), Step::Field(key)) if self.steps.is_empty() => {
-                match (v.base().field(key), v.base()) {
-                    (Some(field), _) => return Source::Column(v.over(field)).into(),
-                    (_, Column::Struct(c)) if c.get(key).is_none() => return Self::default(),
+        if self.steps.is_empty() {
+            match (self.source, step) {
+                (Source::Missing, _) => return,
+                (Source::Column(v), Step::Field(key)) => match (v.base().field(key), v.base()) {
+                    (Some(field), _) => return self.source = Source::Column(v.over(field)),
+                    (_, Column::Struct(c)) if c.get(key).is_none() => {
+                        return self.source = Source::Missing;
+                    }
                     _ => {}
+                },
+                (Source::Slot(data, s), _) => {
+                    if let Some(slot) = data.layout().get(s, step.clone()) {
+                        let field = data.reader(slot);
+                        (self.source, self.steps) = (field.source, field.steps);
+                        return;
+                    }
                 }
+                _ => {}
             }
-            (Source::Slot(data, s), _) if self.steps.is_empty() => {
-                if let Some(slot) = data.layout().get(s, step.clone()) {
-                    return data.reader(slot);
-                }
-            }
-            _ => {}
         }
-        self.steps.push((step, Cell::default()));
-        self
+        self.steps.push((step, Cell::default()))
     }
     /// The source, if its rows are read as they are.
     fn plain(&self) -> Option<Source<'s, 'a>> {
@@ -97,33 +96,57 @@ impl<'s, 'a> Reader<'s, 'a> {
         self.len() == 0
     }
     fn descend<'v>(&self, cell: ValueRef<'v>) -> ValueRef<'v> {
-        self.steps
-            .iter()
-            .fold(cell, |cell, (step, position)| match step {
-                Step::Field(key) => {
-                    let mut hint = position.get();
-                    let field = cell.field_at(key, &mut hint);
-                    position.set(hint);
-                    field
-                }
-                step => cell.project(step),
-            })
+        match self.steps.is_empty() {
+            true => cell,
+            false => self.look(&cell, 0),
+        }
+    }
+    /// Go down from a step on without holding on to the records on the way.
+    fn look<'v>(&self, cell: &ValueRef<'v>, from: usize) -> ValueRef<'v> {
+        match (cell, self.steps.get(from)) {
+            (cell, None) => cell.clone(),
+            (ValueRef::Object(fields), Some(_)) => self.enter(&fields.borrow(), from),
+            (cell, Some((step, _))) => self.look(&cell.project(step), from + 1),
+        }
+    }
+    fn within<'v>(&self, v: &Variable, from: usize) -> ValueRef<'v> {
+        match v {
+            _ if from == self.steps.len() => v.clone().into(),
+            Variable::Object(fields) => self.enter(&fields.borrow(), from),
+            _ => self.look(&v.clone().into(), from),
+        }
+    }
+    /// The place of a key is a hint, as the next record can have it elsewhere.
+    #[inline]
+    fn enter<'v>(&self, fields: &VariableMap, from: usize) -> ValueRef<'v> {
+        let (Step::Field(key), place) = &self.steps[from] else {
+            return ValueRef::Missing;
+        };
+        let mut hint = place.get();
+        let field = fields.get_positioned(key, &mut hint);
+        place.set(hint);
+        field.map_or(ValueRef::Missing, |v| self.within(v, from + 1))
     }
     #[inline]
     pub(super) fn at(&self, row: usize) -> ValueRef<'a> {
         if let Some((first, own)) = self.behind.as_ref().filter(|v| row >= v.0) {
             return own.at(row - first);
         }
-        let cell = match self.source {
+        match self.source {
             Source::Missing => ValueRef::Missing,
-            Source::Column(v) => v.at(row),
-            Source::Output(out) => out.at(row),
-            Source::Slot(data, s) => data.at(s, row),
-        };
-        if self.steps.is_empty() {
-            return cell;
+            Source::Column(v) => match v.base() {
+                Column::Any(values) => {
+                    let value = v.selection().index(row).and_then(|i| values.get(i));
+                    value.map_or(ValueRef::Missing, |v| self.within(v, 0))
+                }
+                _ => self.descend(v.at(row)),
+            },
+            Source::Output(out) => match out.cell(row) {
+                Some(cell) => self.look(cell, 0),
+                None => self.descend(out.at(row)),
+            },
+            Source::Slot(data, s) => self.descend(data.at(s, row)),
         }
-        self.descend(cell)
     }
     pub(super) fn observe(&self, row: usize) -> ValueRef<'s>
     where
@@ -197,11 +220,7 @@ impl<'s, 'a> Reader<'s, 'a> {
     where
         'a: 's,
     {
-        match self.plain()? {
-            Source::Column(v) => v.whole(),
-            Source::Output(out) => Some(out.column()),
-            Source::Missing | Source::Slot(..) => None,
-        }
+        self.view()?.whole()
     }
     pub(super) fn patches(&self) -> Option<(View<'s, 's>, Fields<'s>)>
     where

@@ -294,11 +294,11 @@ impl<'a> Frame<'a> {
             }
         }
     }
-    fn publish(&mut self, target: Slot, out: Output<'a>) {
+    fn publish(&mut self, target: Slot, out: Box<Output<'a>>) {
         self.changed(target);
         self.data.set(target, out)
     }
-    fn scatter(&mut self, slot: Slot, rows: &[usize], out: Output<'a>) {
+    fn scatter(&mut self, slot: Slot, rows: &[usize], out: Box<Output<'a>>) {
         self.changed(slot);
         self.data.commit(slot, rows, out)
     }

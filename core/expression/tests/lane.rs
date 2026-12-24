@@ -595,6 +595,38 @@ fn record_projection_and_nested_faults() {
 }
 
 #[test]
+fn free_records_differ_in_shape_from_row_to_row() {
+    let records = json!([
+        {"id": 1, "who": {"name": "ann", "tags": ["a"], "age": 30}},
+        {"who": {"age": "old", "name": "bob"}, "id": 2.50},
+        {"extra": null, "who": {"tags": null, "name": null, "age": 7}, "id": "x"},
+        {"who": "nobody"},
+        {"who": null, "id": true},
+        {},
+        {"id": 3, "who": {"name": "cid", "tags": [1, {"name": "in"}], "age": false}}
+    ]);
+    let records: Vec<_> = (records.as_array().unwrap().iter())
+        .map(Variable::from)
+        .collect();
+    for source in [
+        "who.name",
+        "who.name == 'bob'",
+        "who.name ?? 'none'",
+        "who.tags ?? []",
+        "who.age",
+        "who.age == 7 ? who.name : id",
+        "id == id",
+        "len(who.tags ?? [])",
+    ] {
+        verify_rows(source, Column::Any(&records).into());
+        verify_rows(
+            source,
+            View::from(Column::Any(&records)).select(&[6, 3, 0, 0, 2]),
+        );
+    }
+}
+
+#[test]
 fn decimal_and_dynamic_inputs_preserve_rendering() {
     let values = [
         Decimal::new(120, 2),

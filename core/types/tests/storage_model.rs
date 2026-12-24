@@ -442,7 +442,12 @@ impl<'a> Inputs<'a> {
                 .alloc(vs.iter().map(|v| self.own(random, v)).collect()),
         )
     }
-    fn output(&'a self, random: &mut Random, mut out: Output<'a>, vs: &[V]) -> Output<'a> {
+    fn output(
+        &'a self,
+        random: &mut Random,
+        mut out: Box<Output<'a>>,
+        vs: &[V],
+    ) -> Box<Output<'a>> {
         let cells: Vec<_> = vs.iter().map(|v| self.cell(random, v)).collect();
         let get = |i: usize| cells[i].clone();
         match random.below(6) {

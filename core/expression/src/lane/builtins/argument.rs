@@ -86,6 +86,7 @@ impl<'v> Input<'v> {
         match self {
             Self::Fixed(cell) => Arg::Fixed(cell),
             Self::Dates(dates) => Arg::Date(&dates[row]),
+            Self::Column(Column::Refs(cells)) => cells.get(row).map_or(Arg::Absent, Arg::Fixed),
             Self::Column(column) => Arg::Cell(column.at(row)),
             Self::View(view) => Arg::Cell(view.at(row)),
             Self::Rows(rows, slot) => Arg::Cell(rows.cell(slot, row)),

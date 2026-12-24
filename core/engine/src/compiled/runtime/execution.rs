@@ -9,7 +9,7 @@ impl<'a> Frame<'a> {
         rows: &[usize],
         site: Site,
         cx: &mut Context,
-    ) -> Output<'a> {
+    ) -> Box<Output<'a>> {
         let mut out = self.data.buffer();
         if rows.is_empty() {
             out.clear();

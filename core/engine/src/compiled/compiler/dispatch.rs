@@ -153,14 +153,11 @@ impl Classes {
         let gaps = Self::LISTED + self.texts.len();
         gaps + found.map_or_else(|i| 2 * i, |i| 2 * i + 1)
     }
-    pub fn integer(&self, n: i64) -> usize {
-        self.rank(match &self.integers {
-            Some(list) => list.binary_search(&n),
-            None => self.numbers.binary_search(&n.into()),
-        })
-    }
     pub fn number(&self, n: &Decimal) -> usize {
-        self.rank(self.numbers.binary_search(n))
+        self.rank(match self.integers.as_ref().zip(Output::exact(*n)) {
+            Some((list, n)) => list.binary_search(&n),
+            None => self.numbers.binary_search(n),
+        })
     }
     pub fn text(&self, text: &str) -> usize {
         self.texts.get(text).copied().unwrap_or(Self::TEXT)

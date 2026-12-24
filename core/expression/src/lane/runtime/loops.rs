@@ -382,7 +382,7 @@ impl<'a> Runner<'a> {
                     self.faults.record(row, faults.rows[i]);
                     return Cell::Missing;
                 }
-                sum.add(&results.cell(items, i));
+                results.look(items, i, |v| sum.add(v));
             }
             sum.finish().unwrap_or_else(|err| {
                 self.faults.set(row, err);

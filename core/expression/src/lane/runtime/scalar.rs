@@ -1,7 +1,7 @@
 //! Whatever looks at one row at a time: single results, and operations whose
 //! operands have no common type.
 use super::*;
-use crate::lane::builtins::{Arg, Items};
+use crate::lane::builtins::{Arg, Items, Rows};
 use crate::variable::VariableMap;
 use rust_decimal::prelude::ToPrimitive;
 use smallvec::SmallVec;
@@ -23,6 +23,19 @@ impl<'a> Vector<'a> {
             Location::Constant => self.literal.clone(),
             Location::Dates => Variable::Dynamic(Rc::new(self.dates[i].clone())).into(),
             Location::Buffer => self.output.at(i),
+        }
+    }
+    /// Look at a cell where it is.
+    pub(super) fn look<T>(&self, b: &Bound<'_, 'a>, i: usize, look: impl FnOnce(&Cell) -> T) -> T {
+        let held = match self.location {
+            Location::Input(s) => return look(&Rows::cell(b, s, i)),
+            Location::Constant => Some(&self.literal),
+            Location::Buffer => self.output.cell(i),
+            Location::Filtered | Location::Dates => None,
+        };
+        match held {
+            Some(cell) => look(cell),
+            None => look(&self.cell(b, i)),
         }
     }
 }

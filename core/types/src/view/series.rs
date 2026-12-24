@@ -217,7 +217,7 @@ impl Storage<'_> {
     /// The version the fields of a record were written over, and the fields.
     pub(super) fn patches(&self, record: Slot) -> Option<(View<'_, '_>, Fields<'_>)> {
         let (base, mut fields) = self.resolve(record, true)?.patches()?;
-        for &child in &self.children[record.index()] {
+        for &child in &self[record].children {
             let Step::Field(key) = &self.layout[child].step else {
                 return None;
             };

@@ -46,6 +46,19 @@ impl Outer<'_, '_> {
     }
 }
 
+/// Few sources need no buffer of their own.
+struct Readers<'p, 'a>([OnceCell<Reader<'p, 'a>>; 2], Vec<OnceCell<Reader<'p, 'a>>>);
+impl<'p, 'a> Readers<'p, 'a> {
+    fn new(sources: usize) -> Self {
+        let rest = sources.saturating_sub(2);
+        Self(Default::default(), vec![OnceCell::new(); rest])
+    }
+    fn at(&self, s: Read) -> &OnceCell<Reader<'p, 'a>> {
+        let i = s.index();
+        self.0.get(i).unwrap_or_else(|| &self.1[i - 2])
+    }
+}
+
 /// Direct columns are resolved once per binding. A missing direct route means
 /// "check the parent at this row", never an inferred type or shape promise.
 pub struct Bound<'p, 'a> {
@@ -60,7 +73,7 @@ pub struct Bound<'p, 'a> {
     /// The rows of the source which are evaluated, in order.
     rows: Selection<'p>,
     pub(super) records: Option<&'p dyn Records>,
-    readers: Vec<OnceCell<Reader<'p, 'a>>>,
+    readers: Readers<'p, 'a>,
     outer: Option<Outer<'p, 'a>>,
 }
 
@@ -108,7 +121,7 @@ impl<'p, 'a> Bound<'p, 'a> {
             records: None,
             outer: None,
             rows: Selection::All,
-            readers: vec![OnceCell::new(); program.sources.len()],
+            readers: Readers::new(program.sources.len()),
         }
     }
     fn frame<'b>(
@@ -166,10 +179,16 @@ impl<'p, 'a> Bound<'p, 'a> {
         (self.base).get_or_init(|| storage().reader(self.program.root))
     }
     pub(super) fn reader(&self, s: Read) -> &Reader<'p, 'a> {
-        self.readers[s.index()].get_or_init(|| match &self.program.sources[s.index()] {
-            Source::Slot(slot) => self.storage.expect("a linked program").reader(*slot),
-            Source::Path(_, path) => path.iter().fold(self.base().clone(), Reader::project),
-        })
+        self.readers
+            .at(s)
+            .get_or_init(|| match &self.program.sources[s.index()] {
+                Source::Slot(slot) => self.storage.expect("a linked program").reader(*slot),
+                Source::Path(_, path) => {
+                    let mut reader = self.base().clone();
+                    path.iter().for_each(|step| reader.project(step));
+                    reader
+                }
+            })
     }
     fn slot(&self, s: Read) -> Option<Slot> {
         match self.program.sources[s.index()] {
@@ -282,13 +301,8 @@ impl<'p, 'a> Bound<'p, 'a> {
             return false;
         }
         let Some(view) = reader.view() else {
-            let mut rows = (0..domain.len).filter(|&i| domain.active(i));
-            let first = rows.next().map(|i| self.observe(s, i));
-            if !matches!(first, Some(Cell::Number(_) | Cell::Bool(_))) {
-                return false;
-            }
             out.collect_typed(domain.len, |i| match domain.active(i) {
-                true => self.direct(s, i),
+                true => reader.at(self.physical(i)),
                 false => Cell::Missing,
             });
             return true;

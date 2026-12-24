@@ -32,7 +32,7 @@ struct Open<'r> {
 }
 /// What the cells of one output gave: the case, the rows it was evaluated
 /// on, and their values.
-type Cells<'a> = Vec<(usize, Vec<usize>, Output<'a>)>;
+type Cells<'a> = Vec<(usize, Vec<usize>, Box<Output<'a>>)>;
 impl Classes {
     fn classify(&self, reader: &lane::Reader, rows: &[usize]) -> Vec<usize> {
         if let Some(values) = reader.entries().filter(|v| v.len() <= rows.len()) {
@@ -45,35 +45,7 @@ impl Classes {
             };
             return rows.iter().map(class).collect();
         }
-        let Some(view) = reader.view() else {
-            return rows.iter().map(|&r| self.find(&reader.at(r))).collect();
-        };
-        let (base, held) = match view.base() {
-            Column::Present(v, held) | Column::Nullable(v, held) => (*v, Some(held)),
-            base => (base, None),
-        };
-        let place = |r| {
-            let given = |&i: &usize| held.is_none_or(|held| held.get(i) == Some(&true));
-            view.physical(r).filter(given)
-        };
-        match base {
-            Column::I64(v) => Self::each(rows, place, |i| self.integer(v[i])),
-            Column::Decimal(v) => Self::each(rows, place, |i| self.number(&v[i])),
-            Column::Text(v) => Self::each(rows, place, |i| self.text(v[i])),
-            Column::Utf8(ends, data) => Self::each(rows, place, |i| {
-                let text = data.get(ends[i]..ends[i + 1]);
-                text.map_or(Self::NULL, |text| self.text(text))
-            }),
-            _ => Self::each(rows, place, |i| self.find(&base.at(i))),
-        }
-    }
-    fn each(
-        rows: &[usize],
-        place: impl Fn(usize) -> Option<usize>,
-        class: impl Fn(usize) -> usize,
-    ) -> Vec<usize> {
-        let classes = rows.iter().map(|&r| place(r).map_or(Self::NULL, &class));
-        classes.collect()
+        rows.iter().map(|&r| self.find(&reader.at(r))).collect()
     }
 }
 impl<'a> Frame<'a> {
@@ -419,7 +391,7 @@ impl<'a> Frame<'a> {
         rows: &[(usize, &[usize])],
         mut cells: Cells<'a>,
         absent: Cell<'a>,
-    ) -> Output<'a> {
+    ) -> Box<Output<'a>> {
         let mut out = self.data.buffer();
         let mut wins = Vec::with_capacity(rows.len());
         let mut ends = vec![0];

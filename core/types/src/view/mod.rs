@@ -291,19 +291,6 @@ impl<'a> ValueRef<'a> {
         }
         .unwrap_or_default()
     }
-    /// The position is a hint, checked against the key even for equal-sized records.
-    #[inline]
-    pub fn field_at(&self, key: &str, position: &mut usize) -> Self {
-        match self {
-            Self::Object(o) => o
-                .borrow()
-                .get_positioned(key, position)
-                .cloned()
-                .map(Self::from)
-                .unwrap_or_default(),
-            _ => self.field(key),
-        }
-    }
     pub fn element(&self, i: usize) -> Self {
         match self {
             Self::Computed(data, s, row) => return data.field(*s, *row, &Step::Index(i)),
@@ -598,47 +585,37 @@ impl<'a> Column<'a> {
         self.len() == 0
     }
     pub(super) fn at(self, i: usize) -> ValueRef<'a> {
-        if i >= self.len() {
-            return ValueRef::Missing;
-        }
-        match self {
+        self.get(i).unwrap_or_default()
+    }
+    /// Each kind checks its own buffer, so that no length is worked out first.
+    fn get(self, i: usize) -> Option<ValueRef<'a>> {
+        let span = |ends: &[usize], len| {
+            let (start, end) = (*ends.get(i)?, *ends.get(i + 1)?);
+            (start <= end && end <= len).then_some(start..end)
+        };
+        Some(match self {
             Self::Computed(data, s) => data.observe(s, i),
-            Self::I64(v) => ValueRef::Number(v[i].into()),
-            Self::Dictionary(ids, entries) => entries.at(ids[i]),
-            Self::Decimal(v) => ValueRef::Number(v[i]),
-            Self::Native(v) => v.column().at(i),
-            Self::Bool(v) => ValueRef::Bool(v[i]),
-            Self::Text(v) => ValueRef::Text(v[i]),
-            Self::Any(v) => v[i].clone().into(),
-            Self::Json(v) => (&v[i]).into(),
-            Self::Refs(v) => v[i].clone(),
+            Self::I64(v) => ValueRef::Number((*v.get(i)?).into()),
+            Self::Dictionary(ids, entries) => return entries.get(*ids.get(i)?),
+            Self::Decimal(v) => ValueRef::Number(*v.get(i)?),
+            Self::Native(v) => return v.column().get(i),
+            Self::Bool(v) => ValueRef::Bool(*v.get(i)?),
+            Self::Text(v) => ValueRef::Text(v.get(i)?),
+            Self::Any(v) => v.get(i)?.clone().into(),
+            Self::Json(v) => v.get(i)?.into(),
+            Self::Refs(v) => v.get(i)?.clone(),
             Self::Overlay(o) => o.at(i),
-            Self::Struct(c) => ValueRef::Record(c, i),
-            Self::Patched(p) => ValueRef::Patched(p, i),
-            Self::Groups(o, child) if o[i] <= o[i + 1] && o[i + 1] <= child.len() => {
-                ValueRef::Items(child.clone(), o[i]..o[i + 1])
-            }
-            Self::List(o, child) if o[i] <= o[i + 1] && o[i + 1] <= child.len() => {
-                ValueRef::List(child, o[i]..o[i + 1])
-            }
-            Self::List(..) | Self::Groups(..) => ValueRef::Missing,
-            Self::Utf8(o, data) => data
-                .get(o[i]..o[i + 1])
-                .map(ValueRef::Text)
-                .unwrap_or_default(),
-            Self::Nullable(v, valid) => match valid.get(i) {
-                Some(true) => v.at(i),
-                Some(false) => ValueRef::Null,
-                None => ValueRef::Missing,
+            Self::Struct(c) => return (i < c.len).then_some(ValueRef::Record(c, i)),
+            Self::Patched(p) => return (i < p.len).then_some(ValueRef::Patched(p, i)),
+            Self::Groups(ends, child) => ValueRef::Items(child.clone(), span(ends, child.len())?),
+            Self::List(ends, child) => ValueRef::List(child, span(ends, child.len())?),
+            Self::Utf8(ends, data) => ValueRef::Text(data.get(span(ends, data.len())?)?),
+            Self::Nullable(v, valid) => match valid.get(i)? {
+                true => return v.get(i),
+                false => return (i < v.len()).then_some(ValueRef::Null),
             },
-            Self::Present(v, present) => {
-                if present.get(i) == Some(&true) {
-                    v.at(i)
-                } else {
-                    ValueRef::Missing
-                }
-            }
-        }
+            Self::Present(v, given) => return given.get(i).filter(|v| **v).and_then(|_| v.get(i)),
+        })
     }
 }
 
@@ -676,32 +653,6 @@ impl<'a> Columns<'a> {
                 Column::Native(native) => native.column(),
                 column => *column,
             })
-    }
-}
-
-/// Texts which can be compared where they lie.
-#[derive(Clone, Copy, Debug)]
-pub enum Texts<'a> {
-    Slices(&'a [&'a str]),
-    Utf8(&'a [usize], &'a str),
-}
-impl<'a> Texts<'a> {
-    pub fn of(column: Column<'a>) -> Option<Self> {
-        match column {
-            Column::Text(v) => Some(Self::Slices(v)),
-            Column::Utf8(offsets, data) => Some(Self::Utf8(offsets, data)),
-            _ => None,
-        }
-    }
-    #[inline]
-    pub fn is(self, row: usize, text: &str) -> bool {
-        match self {
-            Self::Slices(v) => v[row] == text,
-            Self::Utf8(offsets, data) => {
-                let range = offsets[row]..offsets[row + 1];
-                data.as_bytes().get(range) == Some(text.as_bytes())
-            }
-        }
     }
 }
 
@@ -759,9 +710,8 @@ impl<'s, 'a> View<'s, 'a> {
         (i < self.column.len()).then_some(i)
     }
     pub(super) fn at(self, row: usize) -> ValueRef<'a> {
-        self.physical(row)
-            .map(|i| self.column.at(i))
-            .unwrap_or_default()
+        let cell = |i| self.column.get(i);
+        self.selection.index(row).and_then(cell).unwrap_or_default()
     }
     /// The column these are rows of. Consumers must honor the selection.
     pub fn base(self) -> Column<'a> {

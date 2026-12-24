@@ -251,6 +251,7 @@ impl Context<'_> {
             host: self.host,
             children: self.children,
             request: self.request,
+            realms: self.realms,
             metrics: self.metrics.as_deref_mut(),
             journal: self.journal.as_deref_mut(),
         }

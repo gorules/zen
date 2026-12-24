@@ -18,6 +18,8 @@ pub struct Diagnostics {
     pub child_preparations: usize,
     /// Realms made for a single request.
     pub runtimes: usize,
+    /// Realms made for all rows of the run.
+    pub shared: usize,
 }
 impl Diagnostics {
     pub fn widths(&self) -> Vec<usize> {

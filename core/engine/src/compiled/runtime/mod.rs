@@ -39,6 +39,7 @@ struct Context<'s> {
     host: Option<&'s Host>,
     children: Option<&'s Cache>,
     request: &'s mut Option<NodeHandlerExtensions>,
+    realms: &'s mut javascript::Realms,
     metrics: Option<&'s mut Diagnostics>,
     journal: Option<&'s mut Journal>,
 }
@@ -97,6 +98,7 @@ impl<'a> Session<'a> {
             host: self.plan.host.as_ref(),
             children: self.plan.host.as_ref().map(|h| &h.children),
             request: &mut None,
+            realms: &mut javascript::Realms::new(n),
             metrics: self.diagnostics.as_mut(),
             journal: self.journal.as_mut(),
         };

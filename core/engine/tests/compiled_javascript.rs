@@ -98,22 +98,12 @@ impl Rows {
         }
     }
 
-    async fn warm() {
-        let rows = Self::new(
-            "export const handler = async () => { return [].length; };",
-            vec![json!({}); 40],
-        );
-        let (_, runtimes) = rows.run(&rows.rows).await;
-        assert!(runtimes < 40);
-    }
-
     async fn check(source: &str, rows: Vec<Value>, refused: usize) {
         let (batch, runtimes) = Self::check_results(source, rows).await;
         assert_eq!(runtimes, refused, "{source}\n{batch:?}");
     }
 
     async fn check_results(source: &str, rows: Vec<Value>) -> (Vec<Value>, usize) {
-        Self::warm().await;
         let this = Self::new(source, rows);
         let (batch, runtimes) = this.run(&this.rows).await;
         for (row, got) in this.rows.iter().zip(&batch) {
@@ -228,7 +218,6 @@ async fn one_refused_row_does_not_affect_the_others() {
     let rows = (0..40).map(|k| json!({"date": if k % 7 == 3 { "constructor" } else { "d" }}));
     let source = "export const handler = async (input) => { const by = {}; const day = by[input.date] || { n: 0 }; day.n = (day.n || 0) + 1; console.log(input.date); return { n: day.n }; };";
     let rows = Rows::new(source, rows.collect());
-    Rows::warm().await;
     let (batch, runtimes) = rows.run(&rows.rows).await;
     assert_eq!(runtimes, 6);
     for (row, got) in rows.rows.iter().zip(&batch) {
@@ -358,7 +347,6 @@ async fn slow_rows_do_not_end_sharing() {
     let source = "export const handler = async (input) => { await null; let n = 0; for (let i = 0; i < input.k; i++) n = i; return { n }; };";
     let rows = (0..2_000).map(|r| json!({"k": if r < 8 { 1_000_000 } else { 1 }}));
     let rows = Rows::new(source, rows.collect());
-    Rows::warm().await;
     let (batch, runtimes) = rows.run(&rows.rows).await;
     assert_eq!(runtimes, 0);
     assert_eq!(batch[7], json!([{"Ok": {"n": 999_999}}, null]));

@@ -1,4 +1,4 @@
-(refuse, guard) => {
+export default (refuse, guard) => {
   const { defineProperty, freeze, getOwnPropertyDescriptor, getPrototypeOf } = Object;
   const { ownKeys } = Reflect;
   const { parse } = JSON;
@@ -23,6 +23,7 @@
     performance,
   ]);
   const shared = new Set();
+  let native = true;
   const roots = [
     globalThis,
     console,
@@ -36,7 +37,7 @@
     Iterator.from({ next: refuse }),
     Iterator.concat(),
   ];
-  const here = 'eval_script';
+  const here = new Set(['eval_script', 'seal']);
   const usual = /^(cannot (read|set) property|not a function|value is not iterable|cannot convert undefined)/i;
   const frame = (site) => {
     const place = [site.getFileName(), site.getLineNumber(), site.getColumnNumber()];
@@ -45,7 +46,7 @@
   const judge = (error, sites) => {
     if (shared.has(error)) return;
     if (getPrototypeOf(error) !== TypeError.prototype || usual.test(error.message)) {
-      return sites.filter((site) => site.getFileName() !== here).map(frame).join('');
+      return sites.filter((site) => !here.has(site.getFileName())).map(frame).join('');
     }
   };
   Error.prepareStackTrace = guard;
@@ -72,14 +73,19 @@
       shared.add(object);
       visit(getPrototypeOf(object));
       const heirs = object === Object.prototype || object instanceof Error || object === Error.prototype;
-      for (const key of ownKeys(object)) {
+      const keys = ownKeys(object);
+      // The length and the name of a function lead nowhere.
+      if (native && keys.length === 2 && typeof object === 'function') {
+        freeze(object);
+        continue;
+      }
+      for (const key of keys) {
         const { value, get, set } = getOwnPropertyDescriptor(object, key);
         if (hidden.has(value)) {
           defineProperty(object, key, trap(value));
           continue;
         }
-        visit(value);
-        visit(get);
+        visit(value ?? get);
         if (object === globalThis) continue;
         if (set) defineProperty(object, key, { set: refuse });
         if (heirs && inherited.has(key)) inherit(object, key, value);
@@ -88,5 +94,6 @@
     }
   };
   share(roots);
+  native = false;
   return [share, judge];
-}
+};

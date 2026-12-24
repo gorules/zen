@@ -226,6 +226,7 @@ impl Frame<'_> {
                     .expect("child extensions")
                     .extensions(req.function_runtime.clone(), cx.evaluation)
             }),
+            realms: cx.realms,
             options: cx.options,
             metrics: cx.metrics.as_deref_mut(),
             journal: cx.journal.as_deref_mut(),

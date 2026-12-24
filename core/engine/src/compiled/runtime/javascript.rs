@@ -12,11 +12,12 @@ use crate::nodes::function::v2::{
     FunctionV2Trace,
 };
 use crate::nodes::function::{replay::Replay, v1};
+use rquickjs::loader::Bundle;
 use rquickjs::prelude::{Func, List};
 use rquickjs::promise::PromiseState;
 use rquickjs::{
-    Array, Atom, CatchResultExt, Ctx, Error, Function as JsFunction, IntoJs, JsLifetime, Module,
-    Object, Persistent, Value,
+    embed, Array, Atom, CatchResultExt, Ctx, Error, Function as JsFunction, IntoJs, JsLifetime,
+    Module, Object, Persistent, Value,
 };
 use std::cell::Cell as Shelf;
 use std::collections::HashMap;
@@ -26,8 +27,31 @@ use zen_expression::lane::rows::{ByRow, Observe};
 use zen_expression::lane::Reader;
 use zen_expression::variable::ToVariable;
 
-thread_local! {
-    static SHARED: Shelf<Option<Shared>> = const { Shelf::new(None) };
+static SEAL: Bundle = embed! { "seal": "js/seal.mjs" };
+
+/// The realms of one run, which end with it.
+pub(super) struct Realms {
+    /// How many more calls get by without the shared one.
+    spare: usize,
+    shared: Option<Shared>,
+}
+impl Realms {
+    /// To seal a realm takes about as long as to make this many.
+    const SPARE: usize = 8;
+
+    pub fn new(rows: usize) -> Self {
+        Self {
+            spare: if rows == 1 { Self::SPARE } else { 0 },
+            shared: None,
+        }
+    }
+
+    /// Whether these calls can run in the unsealed realm of a lone request.
+    fn spare(&mut self, calls: usize) -> bool {
+        let spare = self.shared.is_none() && calls <= self.spare;
+        self.spare -= if spare { calls } else { 0 };
+        spare
+    }
 }
 
 type Answer = (FunctionResult<Variable>, Vec<Log>);
@@ -136,15 +160,20 @@ impl<'b, 'a> Batch<'b, 'a> {
     async fn run(self, rows: &[usize], cx: &mut Context<'_>) -> Vec<Reply> {
         let mut replies = Vec::with_capacity(rows.len());
         let mut apart: Option<NodeHandlerExtensions> = None;
+        let spare = cx.realms.spare(rows.len());
+        if spare {
+            cx.enter(true);
+        }
+        let shares = !spare && self.script.sharing != Sharing::Nothing;
         while replies.len() < rows.len() {
             let again = |at: usize| {
                 at > 0 && self.frame.origin(rows[at - 1]) == self.frame.origin(rows[at])
             };
             apart = apart.filter(|_| again(replies.len()));
-            if self.script.sharing != Sharing::Nothing && apart.is_none() {
-                if let Some(mut realm) = Shared::take(&self, cx.evaluation).await {
+            if shares && apart.is_none() {
+                if let Some(mut realm) = Shared::take(&self, cx).await {
                     let shared = realm.run(&self, rows, cx, &mut replies).await;
-                    SHARED.set(Some(realm).filter(|realm| realm.loads > 0));
+                    cx.realms.shared = Some(realm).filter(|realm| realm.loads > 0);
                     if let Ok(true) = shared {
                         continue;
                     }
@@ -286,7 +315,7 @@ impl<'js> IntoJs<'js> for Copied<'_> {
     }
 }
 
-/// The realm all rows on a thread share. Whatever two rows could both reach
+/// The realm all rows of a run share. Whatever two rows could both reach
 /// is frozen, and a row which needs to change it is refused.
 struct Shared {
     handlers: HashMap<usize, (Arc<Bytecode>, Handler)>,
@@ -318,29 +347,30 @@ impl Shared {
     const LOADS: usize = 1024;
     const LEFTOVERS: usize = 1024;
 
-    async fn take(batch: &Batch<'_, '_>, evaluation: &Rc<EvaluationContext>) -> Option<Self> {
-        let shared = match SHARED.take() {
-            Some(shared) => shared,
-            None => Self::create(batch).await.ok()?,
-        };
-        let attach = |ctx: Ctx| Replay::store(&ctx, evaluation);
-        shared.function.context().with(attach).await;
-        Some(shared)
+    async fn take(batch: &Batch<'_, '_>, cx: &mut Context<'_>) -> Option<Self> {
+        if let Some(shared) = cx.realms.shared.take() {
+            return Some(shared);
+        }
+        cx.observe(|d| d.shared += 1);
+        Self::create(batch, cx.evaluation).await.ok()
     }
 
-    async fn create(batch: &Batch<'_, '_>) -> FunctionResult<Self> {
+    async fn create(
+        batch: &Batch<'_, '_>,
+        evaluation: &Rc<EvaluationContext>,
+    ) -> FunctionResult<Self> {
         let listeners: Vec<Box<dyn RuntimeListener>> = vec![Box::new(ConsoleListener)];
         let function = Function::create(FunctionConfig {
             listeners: Some(listeners),
             limited: true,
         })
         .await?;
-        function.runtime().set_loader(JS_BUNDLE, JS_BUNDLE).await;
+        function.runtime().set_loader(SEAL, SEAL).await;
         let watch = Rc::<Watch>::default();
         let seal = |ctx: &Ctx| {
             let (row, nodes) = (0, None);
             Call { batch, row, nodes }.install(ctx)?;
-            Replay::install(ctx)?;
+            Replay::attach(ctx, &Some(evaluation.clone()))?;
             let proxy = format!("((Object, Proxy) => {NODES_PROXY})({{ keys: Object.keys, getOwnPropertyDescriptor: Object.getOwnPropertyDescriptor }}, Proxy)");
             NodesProxy::set(ctx, ctx.eval(proxy)?)?;
             let refuse = {
@@ -351,14 +381,17 @@ impl Shared {
                 let watch = watch.clone();
                 Func::from(move |ctx, error, sites| watch.guard(ctx, error, sites))
             };
-            let seal: JsFunction = ctx.eval(include_str!("../../../js/seal.js"))?;
+            let seal: Object = Module::import(ctx, "seal")?.finish()?;
+            let seal: JsFunction = seal.get("default")?;
             let List((share, judge)): List<(JsFunction, _)> = seal.call((refuse, guard))?;
             let _ = ctx.store_userdata(Judge(judge));
             Ok(Persistent::save(ctx, share))
         };
+        let seal = within(&function, seal).await?;
+        function.runtime().set_loader(JS_BUNDLE, JS_BUNDLE).await;
         Ok(Self {
             handlers: HashMap::new(),
-            seal: within(&function, seal).await?,
+            seal,
             loads: Self::LOADS,
             watch,
             function,

@@ -214,18 +214,22 @@ impl Frame<'_> {
         });
         let domain: Vec<_> = (0..rows.len()).collect();
         let opened = cx.enter(!child.pure);
+        let mut requests = cx.request.is_some().then(|| {
+            let host = plan.host.as_ref().expect("child extensions");
+            let own = |&row| {
+                let request = self.origin(row);
+                let realm = cx.extensions(request).function_runtime;
+                (request, host.extensions(realm, cx.evaluation))
+            };
+            rows.iter().map(own).collect()
+        });
         let mut inner = Context {
             evaluation: cx.evaluation,
             history: parent.as_ref().map(|h| h as &dyn history::History),
             steps: cx.steps,
             host: plan.host.as_ref(),
             children: cx.children,
-            request: &mut cx.request.as_ref().map(|req| {
-                plan.host
-                    .as_ref()
-                    .expect("child extensions")
-                    .extensions(req.function_runtime.clone(), cx.evaluation)
-            }),
+            request: &mut requests,
             realms: cx.realms,
             options: cx.options,
             metrics: cx.metrics.as_deref_mut(),

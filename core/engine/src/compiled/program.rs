@@ -217,6 +217,9 @@ pub(super) struct Script {
     pub fields: Option<Vec<(Name, Slot)>>,
     pub console: bool,
     pub draws: bool,
+    /// It reaches no other decision and no custom node, so that nothing
+    /// outside of its request can tell when it runs.
+    pub free: bool,
     /// Written in the old format, where each call has a realm of its own.
     pub old: bool,
 }
@@ -239,6 +242,15 @@ impl Op {
             Self::Call(Child::Dynamic(_)) | Self::Custom => true,
             Self::Function(script) => script.lingers() || script.draws,
             _ => false,
+        }
+    }
+    /// Whether requests can take their turns together.
+    pub fn free(&self) -> bool {
+        match self {
+            Self::Call(Child::Linked(g)) => g.free(),
+            Self::Call(Child::Dynamic(_)) | Self::Custom => false,
+            Self::Function(script) => script.free || !script.lingers(),
+            _ => true,
         }
     }
     /// The blocks which one of its arms or cells needs.
@@ -541,6 +553,10 @@ pub(super) struct Graph {
     pub history: bool,
 }
 impl Graph {
+    pub fn free(&self) -> bool {
+        let mut effects = self.nodes.iter().filter(|n| n.effects > 0);
+        effects.all(|n| n.op.free())
+    }
     /// Whether the result is a finished record, without null fields.
     pub fn merged(&self) -> bool {
         self.end.as_ref().is_some_and(|(_, join)| join.fresh)

@@ -27,6 +27,7 @@ json_dotpath = { workspace = true }
 rust_decimal = { workspace = true, features = ["maths-nopanic"] }
 fixedbitset = "0.5"
 tokio = { workspace = true, features = ["sync", "time"] }
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 rquickjs = { version = "0.10", features = ["macro", "loader", "rust-alloc", "futures", "either", "properties"] }
 zen-types = { path = "../types", version = "2.1.8" }
 zen-expression = { path = "../expression", version = "2.1.8" }

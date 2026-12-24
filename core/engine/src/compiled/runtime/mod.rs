@@ -19,6 +19,7 @@ use paths::Paths;
 use record::{Executions, Items, Note, Notes};
 use smallvec::SmallVec;
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::Instant;
@@ -39,7 +40,8 @@ struct Context<'s> {
     options: EvaluationOptions,
     host: Option<&'s Host>,
     children: Option<&'s Cache>,
-    request: &'s mut Option<NodeHandlerExtensions>,
+    /// What the requests of an ordered phase keep until it ends.
+    request: &'s mut Option<HashMap<usize, NodeHandlerExtensions>>,
     realms: &'s mut javascript::Realms,
     metrics: Option<&'s mut Diagnostics>,
     journal: Option<&'s mut Journal>,
@@ -180,13 +182,28 @@ impl Context<'_> {
             .expect("graph extensions")
             .extensions(Default::default(), self.evaluation)
     }
+    fn extensions(&mut self, request: usize) -> NodeHandlerExtensions {
+        let fresh = self.fresh();
+        match self.request {
+            Some(known) => known.entry(request).or_insert(fresh).clone(),
+            None => fresh,
+        }
+    }
+    /// How many requests take their turns at once.
+    fn together(&self, free: bool) -> usize {
+        if free {
+            self.options.network_concurrency.get()
+        } else {
+            1
+        }
+    }
     // An enclosing ordered phase already owns the extension state in
-    // nested calls. Otherwise open it for exactly one logical request.
+    // nested calls.
     fn enter(&mut self, serial: bool) -> bool {
         if !serial || self.request.is_some() {
             return false;
         }
-        *self.request = Some(self.fresh());
+        *self.request = Some(HashMap::new());
         true
     }
     fn leave(&mut self, opened: bool) {

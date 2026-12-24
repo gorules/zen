@@ -12,6 +12,7 @@ use crate::nodes::function::v2::{
     FunctionV2Trace,
 };
 use crate::nodes::function::{replay::Replay, v1};
+use futures_util::stream::{self, StreamExt};
 use rquickjs::loader::Bundle;
 use rquickjs::prelude::{Func, List};
 use rquickjs::promise::PromiseState;
@@ -20,7 +21,8 @@ use rquickjs::{
     Module, Object, Persistent, Value,
 };
 use std::cell::Cell as Shelf;
-use std::collections::HashMap;
+use std::future::{poll_fn, Future};
+use std::pin::pin;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use zen_expression::lane::rows::{ByRow, Observe};
@@ -70,6 +72,10 @@ struct Batch<'b, 'a> {
     max_depth: u8,
     trace: bool,
     time: Duration,
+    evaluation: &'b Rc<EvaluationContext>,
+    history: Option<&'b dyn history::History>,
+    /// How many histories were read as a whole.
+    histories: Shelf<usize>,
 }
 enum Feed<'b, 'a> {
     View(View<'b, 'b>),
@@ -135,18 +141,15 @@ impl<'b, 'a> Batch<'b, 'a> {
         (result, details)
     }
 
-    fn call(&self, row: usize, cx: &mut Context) -> Call<'_, 'b, 'a> {
+    fn call(&self, row: usize) -> Call<'_, 'b, 'a> {
         let read = |fields: &Vec<(_, Feed)>| {
             let given = |(_, feed): &(_, Feed)| !matches!(feed.cell(row), Cell::Missing);
             fields.iter().any(given) || self.whole.cell(row).is_record()
         };
         let nodes = (!self.fields.as_ref().is_some_and(read)).then(|| {
-            let whole = Default::default();
-            let history = cx.history.filter(|_| self.node.needs_history);
-            let data = &self.frame.data;
-            let nodes =
-                history.and_then(|h| h.read(data, row, &[], lane::Projection::Value, &whole));
-            cx.observe(|d| d.histories += whole.get());
+            let (data, whole) = (&self.frame.data, lane::Projection::Value);
+            let history = self.history;
+            let nodes = history.and_then(|h| h.read(data, row, &[], whole, &self.histories));
             nodes.unwrap_or_default()
         });
         Call {
@@ -156,49 +159,77 @@ impl<'b, 'a> Batch<'b, 'a> {
         }
     }
 
+    fn related(&self, a: usize, b: usize) -> bool {
+        self.frame.origin(a) == self.frame.origin(b)
+    }
+
     /// One reply per row, in order.
-    async fn run(self, rows: &[usize], cx: &mut Context<'_>) -> Vec<Reply> {
-        let mut replies = Vec::with_capacity(rows.len());
-        let mut apart: Option<NodeHandlerExtensions> = None;
+    async fn run(&self, rows: &[usize], cx: &mut Context<'_>) -> Vec<Reply> {
         let spare = cx.realms.spare(rows.len());
         if spare {
             cx.enter(true);
         }
-        let shares = !spare && self.script.sharing != Sharing::Nothing;
+        if spare || self.script.sharing == Sharing::Nothing {
+            return self.apart(rows, cx).await;
+        }
+        let mut replies = Vec::with_capacity(rows.len());
         while replies.len() < rows.len() {
-            let again = |at: usize| {
-                at > 0 && self.frame.origin(rows[at - 1]) == self.frame.origin(rows[at])
-            };
-            apart = apart.filter(|_| again(replies.len()));
-            if shares && apart.is_none() {
-                if let Some(mut realm) = Shared::take(&self, cx).await {
-                    let shared = realm.run(&self, rows, cx, &mut replies).await;
-                    cx.realms.shared = Some(realm).filter(|realm| realm.loads > 0);
-                    if let Ok(true) = shared {
-                        continue;
-                    }
+            if let Some(mut realm) = Shared::take(self, cx).await {
+                let shared = realm.run(self, rows, &mut replies).await;
+                cx.realms.shared = Some(realm).filter(|realm| realm.loads > 0);
+                if let Ok(true) = shared {
+                    continue;
                 }
             }
-            let (row, again) = (rows[replies.len()], again(replies.len()));
-            let start = self.trace.then(Instant::now);
-            cx.evaluation.enter(self.frame.origin(row));
-            let call = self.call(row, cx);
-            let known = cx.request.clone().or(apart.take());
-            let known = known.filter(|_| !self.script.old);
-            let extensions = known.unwrap_or_else(|| cx.fresh());
+            let left = &rows[replies.len()..];
+            let request = left.iter().take_while(|&&row| self.related(left[0], row));
+            replies.extend(self.apart(&left[..request.count()], cx).await)
+        }
+        replies
+    }
+
+    /// Run each request in a realm of its own. While some wait, others go on.
+    async fn apart(&self, rows: &[usize], cx: &mut Context<'_>) -> Vec<Reply> {
+        let together = cx.together(self.script.free);
+        let requests = rows.chunk_by(|&a, &b| !self.script.old && self.related(a, b));
+        let requests = requests.enumerate().map(|(i, rows)| {
+            let request = self.frame.origin(rows[0]);
+            let extensions = match self.script.old {
+                true => cx.fresh(),
+                false => cx.extensions(request),
+            };
             let created = !extensions.function_runtime.initialized();
             cx.observe(|d| d.runtimes += usize::from(created));
-            let reply = match extensions.function_runtime().await {
-                Ok(realm) => {
-                    if created && again {
-                        realm.reserve_module(&self.node.model.id)
-                    }
-                    call.alone(realm, cx).await
-                }
+            async move {
+                let mut replies = pin!(self.request(rows, extensions));
+                let replies = poll_fn(|task| {
+                    self.evaluation.enter(request);
+                    replies.as_mut().poll(task)
+                });
+                (i, replies.await)
+            }
+        });
+        let replies = stream::iter(requests).buffer_unordered(together);
+        let mut replies: Vec<_> = replies.collect().await;
+        replies.sort_unstable_by_key(|(i, _)| *i);
+        replies.into_iter().flat_map(|(_, reply)| reply).collect()
+    }
+
+    async fn request(&self, rows: &[usize], extensions: NodeHandlerExtensions) -> Vec<Reply> {
+        let created = !extensions.function_runtime.initialized();
+        let realm = extensions.function_runtime().await;
+        let later = rows[0] > 0 && self.related(rows[0] - 1, rows[0]);
+        if let Some(realm) = realm.as_ref().ok().filter(|_| created && later) {
+            realm.reserve_module(&self.node.model.id)
+        }
+        let mut replies = Vec::with_capacity(rows.len());
+        for &row in rows {
+            let start = self.trace.then(Instant::now);
+            let answer = match &realm {
+                Ok(realm) => self.call(row).alone(realm).await,
                 Err(e) => (Err(FunctionError::Caught(e.to_string())), vec![]),
             };
-            apart = Some(extensions).filter(|_| !self.script.old);
-            replies.push(self.reply(reply, start))
+            replies.push(self.reply(answer, start))
         }
         replies
     }
@@ -248,12 +279,12 @@ impl Call<'_, '_, '_> {
     }
 
     /// Run in the realm of a request, where a script may do as it likes.
-    async fn alone(&self, function: &Function, cx: &Context<'_>) -> Answer {
+    async fn alone(&self, function: &Function) -> Answer {
         let limits = function.limits().expect("limited realm");
         limits.allow(0);
         limits.start(self.batch.time);
         let install = |ctx: &Ctx| {
-            Replay::attach(ctx, &Some(cx.evaluation.clone()))?;
+            Replay::attach(ctx, &Some(self.batch.evaluation.clone()))?;
             self.install(ctx)
         };
         let run = async {
@@ -352,13 +383,10 @@ impl Shared {
             return Some(shared);
         }
         cx.observe(|d| d.shared += 1);
-        Self::create(batch, cx.evaluation).await.ok()
+        Self::create(batch).await.ok()
     }
 
-    async fn create(
-        batch: &Batch<'_, '_>,
-        evaluation: &Rc<EvaluationContext>,
-    ) -> FunctionResult<Self> {
+    async fn create(batch: &Batch<'_, '_>) -> FunctionResult<Self> {
         let listeners: Vec<Box<dyn RuntimeListener>> = vec![Box::new(ConsoleListener)];
         let function = Function::create(FunctionConfig {
             listeners: Some(listeners),
@@ -370,7 +398,7 @@ impl Shared {
         let seal = |ctx: &Ctx| {
             let (row, nodes) = (0, None);
             Call { batch, row, nodes }.install(ctx)?;
-            Replay::attach(ctx, &Some(evaluation.clone()))?;
+            Replay::attach(ctx, &Some(batch.evaluation.clone()))?;
             let proxy = format!("((Object, Proxy) => {NODES_PROXY})({{ keys: Object.keys, getOwnPropertyDescriptor: Object.getOwnPropertyDescriptor }}, Proxy)");
             NodesProxy::set(ctx, ctx.eval(proxy)?)?;
             let refuse = {
@@ -404,11 +432,11 @@ impl Shared {
         &mut self,
         batch: &Batch<'_, '_>,
         rows: &[usize],
-        cx: &mut Context<'_>,
         replies: &mut Vec<Reply>,
     ) -> rquickjs::Result<bool> {
         let context = self.function.context().clone();
         let limits = self.function.limits().expect("limited realm").clone();
+        let evaluation = batch.evaluation;
         let (mut start, mut dice, mut waited) = (None, None, None);
         loop {
             let run = |ctx: Ctx| {
@@ -422,9 +450,9 @@ impl Shared {
                         Some(result) => result,
                         None => {
                             start = batch.trace.then(Instant::now);
-                            cx.evaluation.enter(batch.frame.origin(row));
-                            dice = cx.evaluation.draw(|dice| dice.clone());
-                            let call = batch.call(row, cx);
+                            evaluation.enter(batch.frame.origin(row));
+                            dice = evaluation.draw(|dice| dice.clone());
+                            let call = batch.call(row);
                             limits.allow(limits.held());
                             limits.start(batch.time);
                             self.watch.refused.set(false);
@@ -451,7 +479,7 @@ impl Shared {
                     self.watch.running.set(false);
                     if self.watch.refused.get() {
                         if let Some(dice) = dice.take() {
-                            cx.evaluation.draw(|used| *used = dice);
+                            evaluation.draw(|used| *used = dice);
                         }
                         return Ok(Step::Refused);
                     }
@@ -593,8 +621,12 @@ impl Frame<'_> {
             max_depth: cx.options.max_depth,
             trace: cx.options.trace,
             time: if script.old { v1::MAX_DURATION } else { time },
+            evaluation: cx.evaluation,
+            history: cx.history.filter(|_| node.needs_history),
+            histories: Shelf::default(),
         };
         let replies = batch.run(rows, cx).await;
+        cx.observe(|d| d.histories += batch.histories.get());
         let mut out = self.data.buffer();
         let values = out.values();
         for (&row, (result, details)) in rows.iter().zip(replies) {

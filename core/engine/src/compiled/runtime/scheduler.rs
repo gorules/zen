@@ -26,32 +26,33 @@ impl<'a> Frame<'a> {
         }
     }
     /// Nodes run on all rows whose turn it is. Between two nodes whose
-    /// effects others can see, one row goes on before the next one starts.
+    /// effects others can see, one row goes on before the next one starts,
+    /// or as many as may wait together.
     async fn visit(&mut self, g: &Graph, rows: &[usize], depth: u8, cx: &mut Context<'_>) {
         let mut paths = Paths::new(g, rows);
         if let Some(first) = g.serial {
-            while self.step(g, &mut paths, None, first, depth, cx).await {}
-            for row in 0..paths.divide() {
+            while self.step(g, &mut paths, first, depth, cx).await {}
+            let mut done = vec![];
+            for group in paths.divide(cx.together(g.free())) {
+                paths.all = group;
                 let opened = cx.enter(true);
-                let end = usize::MAX;
-                while paths.serial(row) && self.step(g, &mut paths, Some(row), end, depth, cx).await
-                {
-                }
-                cx.leave(opened)
+                while paths.serial() && self.step(g, &mut paths, usize::MAX, depth, cx).await {}
+                cx.leave(opened);
+                done.append(&mut paths.all)
             }
+            paths.all = done
         }
-        while self.step(g, &mut paths, None, usize::MAX, depth, cx).await {}
+        while self.step(g, &mut paths, usize::MAX, depth, cx).await {}
     }
     async fn step(
         &mut self,
         g: &Graph,
         paths: &mut Paths<'_, Graph>,
-        only: Option<usize>,
         end: usize,
         depth: u8,
         cx: &mut Context<'_>,
     ) -> bool {
-        let Some((index, _)) = paths.next(only, end, self.data.len()) else {
+        let Some((index, _)) = paths.next(end, self.data.len()) else {
             return false;
         };
         let node = g.nodes.get(index);
@@ -434,13 +435,16 @@ impl<'a> Frame<'a> {
                     .dynamic(node, key, &domain, Some(&offsets), depth, cx)
                     .await;
             } else if node.in_turn() {
-                for range in offsets.windows(2) {
+                // Each request goes from item to item until one fails.
+                let requests = offsets.windows(2).map(|range| range[0]..range[1]);
+                let requests: Vec<_> = requests.filter(|items| !items.is_empty()).collect();
+                for group in requests.chunks(cx.together(node.op.free())) {
                     let opened = cx.enter(true);
-                    for row in domain[range[0]..range[1]].chunks(1) {
-                        Box::pin(frame.execute(node, row, depth, &mut picks, cx)).await;
-                        if !frame.live(row[0]) {
-                            break;
-                        }
+                    let mut left = group.to_vec();
+                    while !left.is_empty() {
+                        let next: Vec<_> = left.iter_mut().filter_map(Iterator::next).collect();
+                        Box::pin(frame.execute(node, &next, depth, &mut picks, cx)).await;
+                        left.retain(|items| !items.is_empty() && frame.live(items.start - 1))
                     }
                     cx.leave(opened);
                 }

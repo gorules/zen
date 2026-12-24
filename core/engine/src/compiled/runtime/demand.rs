@@ -155,7 +155,7 @@ impl<'a> Frame<'a> {
     pub(super) fn policy(&mut self, p: &Policy, rows: &[usize], cx: &mut Context) {
         let mut paths = Paths::new(p, rows);
         let mut chosen = BTreeMap::new();
-        while let Some((index, part)) = paths.next(None, usize::MAX, self.data.len()) {
+        while let Some((index, part)) = paths.next(usize::MAX, self.data.len()) {
             let b = &p.blocks[index];
             let picks = match part {
                 Part::Whole => &mut Picks::default(),

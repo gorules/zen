@@ -93,6 +93,8 @@ struct Facts {
     handler: Option<Range<usize>>,
     /// The handler could need its promise.
     waits: bool,
+    /// It can wait for a request or a timer.
+    pauses: bool,
 }
 impl Facts {
     fn read(mut module: ast::Module, old: bool) -> Self {
@@ -115,11 +117,12 @@ impl Facts {
             };
             module.visit_with(&mut facts);
             let state = facts.state || !facts.written.is_subset(&facts.locals);
-            facts.script.sharing = match (facts.open, state) {
+            facts.script.sharing = match (facts.open || facts.pauses, state) {
                 (true, _) => Sharing::Nothing,
                 (_, true) => Sharing::Realm,
                 _ => Sharing::Module,
             };
+            facts.script.free = !facts.open;
             let read = facts.input.is_some() && !facts.whole;
             // A record can get fields from this one.
             facts.fields.push(("__proto__".into(), Slot::ROOT));
@@ -233,10 +236,12 @@ impl Visit for Facts {
     }
     fn visit_ident_name(&mut self, name: &ast::IdentName) {
         self.script.draws |= name.sym == "random";
+        self.pauses |= name.sym == "sleep";
         self.waits |= name.sym == "then"
     }
     fn visit_str(&mut self, text: &ast::Str) {
         self.script.draws |= text.value == *"random";
+        self.pauses |= text.value == *"sleep";
         self.waits |= text.value == *"then"
     }
     fn visit_binding_ident(&mut self, name: &ast::BindingIdent) {
@@ -285,7 +290,9 @@ impl Visit for Facts {
 
     fn visit_import_decl(&mut self, import: &ast::ImportDecl) {
         let library = LIBRARIES.iter().find(|name| import.src.value == **name);
-        self.open |= library.is_none();
+        let requests = import.src.value == *"http";
+        self.pauses |= requests;
+        self.open |= library.is_none() && !requests;
         self.script.libraries.extend(library);
         let names = import.specifiers.iter().map(|s| s.local().to_id());
         self.imported.extend(names)

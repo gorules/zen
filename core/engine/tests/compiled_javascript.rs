@@ -139,14 +139,15 @@ async fn rows_share_a_realm_but_no_state() {
         let rows = (0..5).map(|k| json!({"k": k})).collect();
         Rows::check(source, rows, 0).await;
     }
-    for body in [
-        "undefinedName;",
-        "null.x;",
-        "await null; for (let i = 0; i < 1e6; i++) r = i;",
-        "await console.sleep(1);",
+    for (body, refused) in [
+        ("undefinedName;", 0),
+        ("null.x;", 0),
+        ("await null; for (let i = 0; i < 1e6; i++) r = i;", 0),
+        ("await console.sleep(1);", 5),
+        ("await console['sle' + 'ep'](1);", 0),
     ] {
         let rows = (0..5).map(|k| json!({"k": k})).collect();
-        Rows::check(&Rows::caught(body), rows, 0).await;
+        Rows::check(&Rows::caught(body), rows, refused).await;
     }
     for key in ["constructor", "toString"] {
         let rows = vec![json!({"o": {key: {"a": 1}}}); 5];

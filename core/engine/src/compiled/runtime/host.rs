@@ -65,7 +65,7 @@ impl<'a> Frame<'a> {
             } else {
                 None
             };
-            let extensions = cx.request.clone().unwrap_or_else(|| cx.fresh());
+            let extensions = cx.extensions(self.origin(r));
             cx.observe(|d| {
                 if schema.is_some() {
                     d.validation_fallbacks += 1;

@@ -11,6 +11,7 @@ use arc_swap::ArcSwapOption;
 use serde_json::Value;
 use std::fmt::Debug;
 use std::future::Future;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::task::{Context, Waker};
 use strum::{EnumString, IntoStaticStr};
@@ -45,6 +46,10 @@ pub struct EvaluationOptions {
     pub now: Option<Instant>,
     pub timezone: Option<Timezone>,
     pub seed: Option<u64>,
+    /// How many rows of a batch may wait at once, for a request or a timer in
+    /// a function. It counts rows, not requests: a script which sends ten for
+    /// its row still does.
+    pub network_concurrency: NonZeroUsize,
 }
 
 impl Default for EvaluationOptions {
@@ -55,6 +60,7 @@ impl Default for EvaluationOptions {
             now: None,
             timezone: None,
             seed: None,
+            network_concurrency: const { NonZeroUsize::new(100).unwrap() },
         }
     }
 }
@@ -67,6 +73,7 @@ impl From<EvaluationSerializedOptions> for EvaluationOptions {
             now: options.now,
             timezone: options.timezone,
             seed: options.seed,
+            ..Self::default()
         }
     }
 }

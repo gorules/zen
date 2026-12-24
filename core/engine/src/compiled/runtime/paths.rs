@@ -5,7 +5,7 @@ use crate::compiled::plan::{Choice, Course, Part, Plan, Turn};
 use smallvec::{smallvec, SmallVec};
 use std::borrow::Cow;
 
-struct Path<'p, P: Plan> {
+pub(super) struct Path<'p, P: Plan> {
     course: Arc<Course<P::Cursor>>,
     turn: usize,
     rows: Cow<'p, [usize]>,
@@ -17,7 +17,7 @@ impl<P: Plan> Path<'_, P> {
 }
 pub(super) struct Paths<'p, P: Plan> {
     plan: &'p P,
-    all: Vec<Path<'p, P>>,
+    pub all: Vec<Path<'p, P>>,
     /// The paths which take the current step.
     now: SmallVec<[usize; 1]>,
     /// The path of each row, where these are several.
@@ -43,8 +43,8 @@ impl<'p, P: Plan> Paths<'p, P> {
             last: PerRow::over(if plan.remembers() { rows } else { &[] }),
         }
     }
-    /// Let each row go its own way, and count them.
-    pub fn divide(&mut self) -> usize {
+    /// Let each row go its own way, and take them away in groups.
+    pub fn divide(&mut self, size: usize) -> Vec<Vec<Path<'p, P>>> {
         let single = |path: Path<'p, P>| {
             let (course, turn) = (path.course, path.turn);
             path.rows.into_owned().into_iter().map(move |r| Path {
@@ -53,22 +53,25 @@ impl<'p, P: Plan> Paths<'p, P> {
                 rows: vec![r].into(),
             })
         };
-        self.all = self.all.drain(..).flat_map(single).collect();
-        self.all.sort_by_key(|path| path.rows[0]);
-        self.all.len()
+        let mut all: Vec<_> = self.all.drain(..).flat_map(single).collect();
+        all.sort_by_key(|path| path.rows[0]);
+        let mut all = all.into_iter();
+        let group = || Some(Vec::from_iter(all.by_ref().take(size)));
+        let groups = std::iter::from_fn(group).take_while(|group| !group.is_empty());
+        groups.collect()
     }
-    /// The next step before `end` which any row takes, or one of them alone.
+    /// The next step before `end` which any row takes.
     /// Rows ahead wait for those which may still come to where they are.
-    pub fn next(&mut self, only: Option<usize>, end: usize, len: usize) -> Option<(usize, Part)> {
+    pub fn next(&mut self, end: usize, len: usize) -> Option<(usize, Part)> {
         let plan = self.plan;
         let key = |i: &usize| {
             let turn = self.all[*i].turn()?;
             Some((plan.rank(turn.index), turn.part, turn.index))
         };
-        let all = || only.map_or(0..self.all.len(), |i| i..i + 1);
-        let first = all().filter_map(|i| key(&i)).min();
+        let all = 0..self.all.len();
+        let first = all.clone().filter_map(|i| key(&i)).min();
         let (_, part, index) = first.filter(|(rank, ..)| *rank < end)?;
-        self.now = all().filter(|i| key(i) == first).collect();
+        self.now = all.filter(|i| key(i) == first).collect();
         if self.now.len() > 1 {
             self.of.resize(len, 0);
             for &i in &self.now {
@@ -155,9 +158,9 @@ impl<'p, P: Plan> Paths<'p, P> {
     }
 }
 impl Paths<'_, Graph> {
-    /// Whether nodes with effects are ahead on a path.
-    pub fn serial(&self, path: usize) -> bool {
-        let Path { course, turn, .. } = &self.all[path];
-        course.serial(self.plan, *turn)
+    /// Whether nodes with effects are ahead of a row.
+    pub fn serial(&self) -> bool {
+        let mut all = self.all.iter();
+        all.any(|path| path.course.serial(self.plan, path.turn))
     }
 }

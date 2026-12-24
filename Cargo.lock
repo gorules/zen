@@ -5946,6 +5946,7 @@ dependencies = [
  "downcast-rs",
  "fixedbitset",
  "flate2",
+ "futures-util",
  "http",
  "insta",
  "json_dotpath",

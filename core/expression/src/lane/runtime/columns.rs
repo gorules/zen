@@ -1,7 +1,7 @@
 use super::*;
 use crate::lane::builtins::{Input, Lane};
 use crate::lane::kernels::Numbers;
-use crate::lane::{Lent, Lists, Reader, Texts};
+use crate::lane::{compiler::Literal, Lent, Lists, Reader, Texts};
 use crate::lexer::{ComparisonOperator as C, Operator};
 use crate::vm::VmDate;
 use smallvec::SmallVec;
@@ -183,6 +183,37 @@ impl<'a> Vector<'a> {
             _ => out.collect_typed(rows.len(), |_| self.cell(b, rows.next().expect("a row"))),
         }
     }
+    /// The rows of another with a constant for null, if both are of one type.
+    fn fill(&mut self, b: &Bound<'_, 'a>, from: &Self, other: &Literal) -> Option<()> {
+        let (column, odd) = from.dense(b)?;
+        let (base, held) = match column {
+            Column::Nullable(base, held) | Column::Present(base, held) => (*base, Some(held)),
+            _ => (column, None),
+        };
+        let known = |i| {
+            held.is_none_or(|held| held.get(i) == Some(&true))
+                && odd.is_none_or(|odd| odd.exception(i).is_none())
+        };
+        let rest = |i| Some(from.cell(b, i)).filter(|v| !v.is_null());
+        macro_rules! fill {
+            ($collect:ident, $rows:expr, $other:expr) => {
+                self.output.$collect(b.len(), |i| match known(i) {
+                    true => Ok($rows[i].into()),
+                    false => rest(i).map_or(Ok($other), Err),
+                })
+            };
+        }
+        match (base, other) {
+            (Column::Bool(v), Literal::Bool(flag)) => fill!(collect_booleans, v, *flag),
+            (Column::Decimal(v), Literal::Number(n)) => fill!(collect_decimals, v, *n),
+            (Column::I64(v), Literal::Number(n)) => match Output::exact(*n) {
+                Some(n) => fill!(collect_integers, v, n),
+                None => fill!(collect_decimals, v, *n),
+            },
+            _ => return None,
+        }
+        Some(())
+    }
     /// Take each row from one of two others. Rows on neither side hold
     /// nothing that is read, and a side without rows never ran: its register
     /// still belongs to another expression.
@@ -282,6 +313,14 @@ impl<'a> Runner<'a> {
             let live = |&i: &usize| domain.active(i) && !self.faults.failed(i);
             if (lists.is_some() || b.records.is_some()) && (0..domain.len).filter(live).all(known) {
                 self.vectors[d].location = Location::Input(s);
+                return;
+            }
+        }
+        let first = branch.yes.code.first().map(|inst| &inst.op);
+        if let (Some(L::NullishCoalescing), Some(Op::Literal(other))) = (branch.kind, first) {
+            let (dst, src) = Others::split(&mut self.vectors, d);
+            let alone = branch.yes.code.len() == 1 && branch.merges.is_empty();
+            if alone && self.notes.is_none() && dst.fill(b, src.at(test), other).is_some() {
                 return;
             }
         }

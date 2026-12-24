@@ -235,6 +235,19 @@ fn verify(call: &dyn Fn(&[&str]) -> String, domains: &[&[Value]]) {
                 columns = columns.with(name, Column::Decimal(&numbers));
                 return batch(source, &columns, expected);
             }
+            let Some(sample) = numbers.first() else {
+                continue;
+            };
+            let valid: Vec<_> = lane.iter().map(|v| v.number().is_some()).collect();
+            let filled: Vec<_> = lane.iter().map(|v| v.number().unwrap_or(*sample)).collect();
+            if lane
+                .iter()
+                .all(|v| v.number().is_some() || matches!(v, ValueRef::Null))
+            {
+                let filled = Column::Decimal(&filled);
+                let columns = columns.with(name, Column::Nullable(&filled, &valid));
+                return batch(source, &columns, expected);
+            }
         }
     };
     check(&source, &rows, &expected);
@@ -312,6 +325,50 @@ fn functions_match_the_first_engine() {
             }
         }
     }
+}
+
+#[test]
+fn operators_match_the_first_engine() {
+    setup();
+    let all = Value::all();
+    let last = Value::list(LAST);
+    for operator in [
+        "+", "-", "*", "/", "%", "^", "==", "!=", "<", "<=", ">", ">=", "in", "not in",
+    ] {
+        let call = |arguments: &[&str]| format!("({}) {operator} ({})", arguments[0], arguments[1]);
+        verify(&call, &[&all, &all]);
+    }
+    for (left, right) in [("-(", ")"), ("not (", ")"), ("(", ")[1:]")] {
+        verify(&|a| format!("{left}{}{right}", a[0]), &[&all]);
+    }
+    for other in ["0", "2.50", "1.0", "true", "'abc'", "null"] {
+        verify(&|a| format!("({}) ?? {other}", a[0]), &[&all]);
+        verify(&|a| format!("({} + 1) ?? {other}", a[0]), &[&all]);
+    }
+    for test in [
+        "[1, 2.0]",
+        "['abc', 'day']",
+        "[1, 'abc', null, true]",
+        "[1..2.5)",
+        "(0..2]",
+    ] {
+        for operator in ["in", "not in"] {
+            let call = |arguments: &[&str]| format!("({}) {operator} {test}", arguments[0]);
+            verify(&call, &[&all]);
+        }
+    }
+    verify(
+        &|a| format!("({})[{}:{}]", a[0], a[1], a[2]),
+        &[&all, &last, &last],
+    );
+    verify(&|a| format!("[{}..{})", a[0], a[1]), &[&all, &all]);
+    let mut flat = all;
+    flat.retain(|value| !value.source.is_some_and(|source| source.contains('{')));
+    verify(&|a| format!("`x${{{}}}y`", a[0]), &[&flat]);
+    verify(
+        &|a| format!("`${{{}}}-${{{}}}`", a[0], a[1]),
+        &[&flat, &flat],
+    );
 }
 
 #[test]

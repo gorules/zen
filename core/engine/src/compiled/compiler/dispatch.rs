@@ -1,6 +1,6 @@
 use super::*;
 use rust_decimal::{prelude::ToPrimitive, Decimal};
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::BTreeMap};
 
 pub(in crate::compiled) struct Dispatch {
     pub addresses: Vec<Address>,
@@ -261,42 +261,48 @@ impl Address {
             untested[rule.case / 64] &= !(1 << (rule.case % 64))
         }
         let samples = classes.samples();
-        let mut marks = vec![Vec::<Mark>::new(); samples.len()];
-        for (i, rule) in rules.iter().enumerate() {
-            let (word, bit) = (rule.case / 64, 1 << (rule.case % 64));
-            let repeated = i > 0 && rules[i - 1].case == rule.case;
-            let mut judge = |class: usize| {
-                let outcome = samples[class].as_ref().and_then(|v| rule.test.check(v));
-                let list: &mut Vec<Mark> = &mut marks[class];
-                if list.last().is_none_or(|mark| mark.word != word) {
-                    let pass = untested[word];
-                    list.push(Mark {
-                        word,
-                        pass,
-                        open: 0,
+        // An outcome changes only at a constant, in the gap after it, and where
+        // a gap without a sample ends.
+        let mut turns = vec![vec![]; samples.len()];
+        for tests in rules.chunk_by(|a, b| a.case == b.case) {
+            let gaps = Classes::LISTED + classes.texts.len();
+            let mut starts: Vec<_> = (0..=Classes::LISTED).chain([gaps, gaps + 1]).collect();
+            for rule in tests {
+                let mut start = |v| starts.extend((classes.find(&v)..).take(3));
+                rule.test.constants(&mut start)
+            }
+            starts.retain(|&class| class < samples.len());
+            starts.sort_unstable();
+            starts.dedup();
+            let mut last = Some(false);
+            for class in starts {
+                let outcome = samples[class].as_ref().and_then(|v| {
+                    tests.iter().try_fold(true, |all, rule| {
+                        let passed = rule.test.check(v)?;
+                        (passed || !rule.guarded).then_some(all && passed)
                     })
+                });
+                if std::mem::replace(&mut last, outcome) != outcome {
+                    turns[class].push((tests[0].case, outcome))
                 }
-                let mark = list.last_mut().expect("mark");
-                match outcome {
-                    Some(true) if !repeated => mark.pass |= bit,
-                    Some(true) => {}
-                    Some(false) => mark.pass &= !bit,
-                    None => mark.pass &= !bit,
-                }
-                if outcome.is_none() || outcome == Some(false) && rule.guarded {
-                    mark.open |= bit
-                }
-            };
-            if rule.test.listed() && !rule.guarded && !repeated {
-                let mut listed = vec![Classes::RECORD, Classes::OPEN];
-                rule.test.constants(&mut |v| listed.push(classes.find(&v)));
-                listed.sort_unstable();
-                listed.dedup();
-                listed.into_iter().for_each(judge)
-            } else {
-                (0..samples.len()).for_each(&mut judge)
             }
         }
+        let mut current = BTreeMap::new();
+        let sweep = turns.into_iter().map(|turns| {
+            for (case, outcome) in turns {
+                let (word, bit) = (case / 64, case % 64);
+                let failed = (untested[word], 0);
+                let (pass, open) = current.entry(word).or_insert(failed);
+                *pass = *pass & !(1 << bit) | u64::from(outcome == Some(true)) << bit;
+                *open = *open & !(1 << bit) | u64::from(outcome.is_none()) << bit;
+                if (*pass, *open) == failed {
+                    current.remove(&word);
+                }
+            }
+            let mark = |(&word, &(pass, open))| Mark { word, pass, open };
+            current.iter().map(mark).collect()
+        });
+        let marks = sweep.collect();
         drop(samples);
         Self {
             subject,

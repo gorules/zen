@@ -58,13 +58,6 @@ impl Test {
             }),
         }
     }
-    pub fn listed(&self) -> bool {
-        match self {
-            Self::Equal(_) | Self::OneOf(_) => true,
-            Self::Any(tests) => tests.iter().all(Self::listed),
-            Self::Range(_) | Self::Not(_) => false,
-        }
-    }
 }
 
 impl<'a> Compiler<'a> {

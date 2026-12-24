@@ -428,3 +428,55 @@ async fn a_slow_row_holds_up_no_other() {
         assert_eq!(answer[0]["Ok"]["one"][3], json!(r * 2))
     }
 }
+
+#[tokio::test]
+async fn a_row_which_waits_too_long_fails_alone() {
+    let wait = |call: &str| {
+        format!("export const handler = async (input) => {{ if (input.r % 5 == 2) {call}; return {{ ...input, ok: true }}; }};")
+    };
+    let forever = format!(
+        "import http from 'http'; {}",
+        wait("await http.post('x', input)")
+    );
+    let caught = wait("try { await console.sleep(600000) } catch { return { ok: 1 } }");
+    let script = |source: String| ("one", "functionNode", json!({"source": source}));
+    let items = json!((0..3).map(|k| json!({"r": k + 1})).collect::<Vec<_>>());
+    let row = |r| json!({"r": r, "items": if r == 1 { items.clone() } else { json!([]) }});
+    let rows: Vec<_> = (0..12).map(row).collect();
+    for (node, failing) in [
+        (script(wait("await console.sleep(600000)")), &[2, 7][..]),
+        (script(forever), &[2, 7]),
+        (script(caught), &[2, 7]),
+        (
+            script(format!("await 0; {}", wait("await console.sleep(600000)"))),
+            &[2, 7],
+        ),
+        (call("c", "pair", true), &[1]),
+    ] {
+        let world = Case::world();
+        world.gate.store(usize::MAX, Ordering::SeqCst);
+        let next = assign("next", "1");
+        let decision = Decision::from(graph(&[node, next], &[]))
+            .with_loader(world.clone())
+            .with_http_handler(Some(world));
+        let plan = decision.prepare().await.unwrap();
+        for limit in [1, 100] {
+            let options = EvaluationOptions {
+                network_concurrency: NonZeroUsize::new(limit).unwrap(),
+                network_timeout: Duration::from_millis(150),
+                ..Default::default()
+            };
+            let run = Case::answers(&plan, &rows, options);
+            let answers = tokio::time::timeout(Duration::from_secs(20), run).await;
+            for (r, answer) in answers.expect("no row waits forever").iter().enumerate() {
+                match failing.contains(&r) {
+                    true => assert!(
+                        answer[0]["Err"].to_string().contains("waited too long"),
+                        "row {r}: {answer}"
+                    ),
+                    false => assert_eq!(answer[0]["Ok"]["next"], json!(1), "row {r}"),
+                }
+            }
+        }
+    }
+}

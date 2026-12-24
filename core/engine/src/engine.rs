@@ -14,6 +14,7 @@ use std::future::Future;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::task::{Context, Waker};
+use std::time::Duration;
 use strum::{EnumString, IntoStaticStr};
 use zen_expression::context::{Instant, Timezone};
 use zen_expression::variable::Variable;
@@ -50,6 +51,9 @@ pub struct EvaluationOptions {
     /// a function. It counts rows, not requests: a script which sends ten for
     /// its row still does.
     pub network_concurrency: NonZeroUsize,
+    /// How long a function may take for one row once it has to wait. It ends
+    /// the row with an error, the others go on.
+    pub network_timeout: Duration,
 }
 
 impl Default for EvaluationOptions {
@@ -61,6 +65,7 @@ impl Default for EvaluationOptions {
             timezone: None,
             seed: None,
             network_concurrency: const { NonZeroUsize::new(100).unwrap() },
+            network_timeout: Duration::from_secs(60),
         }
     }
 }

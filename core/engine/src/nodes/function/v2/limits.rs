@@ -1,11 +1,15 @@
+use crate::nodes::function::sleep::sleep;
 use crate::nodes::function::v2::error::{FunctionError, FunctionResult};
 use crate::ZEN_CONFIG;
 use rquickjs::promise::PromiseState;
 use rquickjs::runtime::InterruptHandler;
 use rquickjs::{Array, Context, Ctx, Exception, FromJs, JsLifetime, Promise, Runtime};
 use std::cell::Cell;
+use std::future::{poll_fn, Future};
+use std::pin::pin;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 use zen_engine_bytecode::{Heap, Usage};
 
@@ -120,6 +124,27 @@ impl Limits {
     pub fn check(&self) -> FunctionResult {
         let caught = |reason: &str| Err(FunctionError::Caught(reason.into()));
         self.exceeded().map_or(Ok(()), caught)
+    }
+
+    /// Give up on work which is not done so long after it first had to wait.
+    pub async fn within<T>(
+        &self,
+        time: Duration,
+        work: impl Future<Output = FunctionResult<T>>,
+    ) -> FunctionResult<T> {
+        let (mut work, mut timer) = (pin!(work), None);
+        poll_fn(|task| {
+            if let Poll::Ready(result) = work.as_mut().poll(task) {
+                return Poll::Ready(result);
+            }
+            let timer = timer.get_or_insert_with(|| Box::pin(sleep(time)));
+            timer.as_mut().poll(task).map(|()| {
+                let reason = "interrupted: waited too long";
+                self.exceeded.set(Some(reason));
+                Err(FunctionError::Caught(reason.into()))
+            })
+        })
+        .await
     }
 
     fn attached(ctx: &Ctx) -> Option<Rc<Self>> {

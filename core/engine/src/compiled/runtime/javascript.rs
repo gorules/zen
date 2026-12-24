@@ -72,6 +72,7 @@ struct Batch<'b, 'a> {
     max_depth: u8,
     trace: bool,
     time: Duration,
+    patience: Duration,
     evaluation: &'b Rc<EvaluationContext>,
     history: Option<&'b dyn history::History>,
     /// How many histories were read as a whole.
@@ -296,7 +297,7 @@ impl Call<'_, '_, '_> {
             let handler = function.import(limits, &name).await?;
             self.answer(function.invoke(limits, &handler, self).await?)
         };
-        let result = run.await;
+        let result = limits.within(self.batch.patience, run).await;
         match function.logs().await {
             _ if self.batch.script.old => (result, vec![]),
             Ok(logs) => (result, logs),
@@ -492,7 +493,8 @@ impl Shared {
             };
             let step = context.with(run).await?;
             if let Step::Waits(promise) = step {
-                waited = Some(self.function.wait(&limits, promise).await);
+                let work = self.function.wait(&limits, promise);
+                waited = Some(limits.within(batch.patience, work).await);
                 continue;
             }
             if self.function.runtime().is_job_pending().await {
@@ -621,6 +623,7 @@ impl Frame<'_> {
             max_depth: cx.options.max_depth,
             trace: cx.options.trace,
             time: if script.old { v1::MAX_DURATION } else { time },
+            patience: cx.options.network_timeout,
             evaluation: cx.evaluation,
             history: cx.history.filter(|_| node.needs_history),
             histories: Shelf::default(),

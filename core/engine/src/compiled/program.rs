@@ -7,6 +7,7 @@ use crate::nodes::{
 use crate::policy::{evaluator::EvalArtifact, BlockRef};
 use std::rc::Rc;
 use zen_expression::context::EvaluationContext;
+use zen_expression::lane::rows::BySlot;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
 pub struct ExprId(pub usize);
@@ -441,6 +442,9 @@ pub(super) struct Join {
     /// Whether the versions are written over an empty record, as in a result
     /// put together from several nodes. Otherwise the first one stays as it is.
     pub fresh: bool,
+    /// For every edge the nodes, last one first, whose outputs can live on in
+    /// what it brings and in what an earlier one does.
+    pub origins: Vec<Vec<NodeId>>,
     pub base: Option<Slot>,
     pub fields: Vec<JoinField>,
     /// The fields every edge writes, in its own order.
@@ -511,6 +515,26 @@ pub(super) struct Each {
     pub item: Slot,
     pub list: Option<Slot>,
 }
+/// The parts of its input which a node may write back to where they were, each
+/// with its path in there.
+#[derive(Default)]
+pub(super) struct Handed(pub Vec<(Box<str>, Slot)>);
+impl Handed {
+    pub fn at<'a>(&self, data: &Storage<'a>, row: usize) -> Option<Cell<'a>> {
+        let (path, slot) = self.0.first()?;
+        if path.is_empty() {
+            return Some(data.at(*slot, row));
+        }
+        let record = Variable::empty_object();
+        for (path, slot) in &self.0 {
+            let v = data.at(*slot, row);
+            if v.is_record() {
+                record.dot_insert(path, v.into());
+            }
+        }
+        Some(record.into())
+    }
+}
 #[derive(PartialEq)]
 pub(super) struct Patch {
     pub target: Slot,
@@ -579,6 +603,12 @@ impl Node {
     pub fn carries(&self) -> bool {
         self.attrs.pass_through || matches!(&self.op, Op::Output(None)) || self.routes()
     }
+    /// Whether its output can hold parts of its input as they were. Functions,
+    /// tables and most expressions make all they return.
+    pub fn hands_on(&self) -> bool {
+        let returns = matches!(self.op, Op::Call(_) | Op::Custom | Op::Output(_));
+        self.carries() || returns || !self.handed.0.is_empty()
+    }
     /// The slot whose records make the output one, if it is not always one.
     pub fn record(&self) -> Option<Slot> {
         let path = self.attrs.output_path.as_deref();
@@ -620,6 +650,7 @@ pub(super) struct Node {
     pub needs_history: bool,
     pub join: Option<Join>,
     pub publish: Publish,
+    pub handed: Handed,
     pub changes: Option<Vec<Step>>,
     /// The quoted path of the part of its input it works on, if it selects
     /// nothing but plain fields.

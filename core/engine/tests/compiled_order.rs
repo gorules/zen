@@ -117,29 +117,30 @@ impl Case {
             Self::matches_v1(&engine, &program, &whole, rows).await
         }
     }
-    /// Whether two values are equal but for nulls which only the new one has.
-    fn more(old: &Value, new: &Value) -> bool {
+    /// Whether two values are equal but for the nulls in their records.
+    fn alike(old: &Value, new: &Value) -> bool {
         match (old, new) {
             (Value::Object(a), Value::Object(b)) => {
-                let known = |(k, v): (&String, &Value)| {
-                    a.get(k).map_or(v.is_null(), |old| Self::more(old, v))
+                let same = |k| match (a.get(k), b.get(k)) {
+                    (Some(v), Some(w)) => Self::alike(v, w),
+                    (one, other) => one.or(other).is_none_or(Value::is_null),
                 };
-                a.keys().all(|k| b.contains_key(k)) && b.iter().all(known)
+                a.keys().chain(b.keys()).all(same)
             }
             (Value::Array(a), Value::Array(b)) => {
-                a.len() == b.len() && a.iter().zip(b).all(|(v, w)| Self::more(v, w))
+                a.len() == b.len() && a.iter().zip(b).all(|(v, w)| Self::alike(v, w))
             }
             _ => old == new,
         }
     }
-    /// V1 drops the nulls of a record merged over an equal one unless both are
-    /// the same object. Is such a null the first thing in which two runs differ?
-    fn keeps_more(v1: &Value, nodes: &[Node]) -> bool {
+    /// V1 keeps the nulls of a record merged over itself, where V2 goes by its
+    /// value and origin. Is such a null the first thing in which two runs differ?
+    fn only_nulls(v1: &Value, nodes: &[Node]) -> bool {
         let first = nodes.iter().find_map(|node| {
             let old = &v1[&node.id];
             let differs = |key: &str, v: &Value| !old[key].is_null() && old[key] != *v;
             if differs("input", &node.input) {
-                return Some(Self::more(&old["input"], &node.input));
+                return Some(Self::alike(&old["input"], &node.input));
             }
             let output = node.output.as_ref().filter(|v| differs("output", v))?;
             let runs = match &old["traceData"] {
@@ -147,8 +148,8 @@ impl Case {
                 run => vec![run],
             };
             let mut runs = runs.into_iter().zip(&node.calls);
-            let below = runs.any(|(v1, call)| Self::keeps_more(v1, &call.nodes));
-            Some(below || Self::more(&old["output"], output))
+            let below = runs.any(|(v1, call)| Self::only_nulls(v1, &call.nodes));
+            Some(below || Self::alike(&old["output"], output))
         });
         first == Some(true)
     }
@@ -170,7 +171,7 @@ impl Case {
             let own = session.result(0).map(|v| json!(v)).ok();
             if let Some(own) = own.filter(|own| *own != result) {
                 let nodes = Node::read(&session.trace(0).unwrap().document(true), row);
-                if Self::more(&result, &own) || Self::keeps_more(&trace, &nodes) {
+                if Self::alike(&result, &own) || Self::only_nulls(&trace, &nodes) {
                     trace = nodes.iter().map(|n| (n.id.clone(), json!({}))).collect();
                     result = own
                 }

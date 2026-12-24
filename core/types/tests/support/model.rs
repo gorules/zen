@@ -122,18 +122,20 @@ impl V {
             _ => Self::Record(vec![]),
         }
     }
-    pub fn merge(&self, next: V) -> V {
+    /// Null removes a field, unless both sides are equal records and the next
+    /// one may have been `handed` on.
+    pub fn merge(&self, next: V, handed: bool) -> V {
         match (self.open(), next.open()) {
             (_, Self::Missing) => self.clone(),
             (_, Self::Null) => Self::Missing,
-            (Self::Record(_), Self::Record(_)) if *self == next => self.clone(),
+            (Self::Record(_), Self::Record(_)) if handed && *self == next => self.clone(),
             (mut record @ Self::Record(_), Self::Record(fields)) => {
                 for (key, v) in fields
                     .into_iter()
                     .filter(|(_, v)| !matches!(v, Self::Missing))
                 {
                     let prior = record.project(&Step::Field(key.as_str().into()));
-                    record.put(&key, prior.merge(v))
+                    record.put(&key, prior.merge(v, handed))
                 }
                 record
             }
@@ -611,6 +613,7 @@ impl<'s> Model<'s> {
         prior: Option<Slot>,
         value: Slot,
         rows: &[usize],
+        handed: bool,
     ) -> Option<()> {
         let prior = match prior {
             Some(prior) => self.values(prior, rows)?,
@@ -625,7 +628,10 @@ impl<'s> Model<'s> {
             .iter()
             .all(|b| matches!(b, Base::Inherit))
             && self.order[target.index()].is_empty();
-        let values = pairs.iter().map(|(a, b)| a.merge(b.clone())).collect();
+        let values = pairs
+            .iter()
+            .map(|(a, b)| a.merge(b.clone(), handed))
+            .collect();
         self.write(target, rows, values);
         for r in 0..self.rows {
             match rows.iter().position(|&q| q == r) {
@@ -634,7 +640,7 @@ impl<'s> Model<'s> {
                 {
                     let (a, b) = &pairs[k];
                     let records = a.kind() == Kinds::RECORD && b.kind() == Kinds::RECORD;
-                    if (!records || a == b) && a.merge(b.clone()).text() == b.text() {
+                    if (!records || a == b) && a.merge(b.clone(), handed).text() == b.text() {
                         self.base[target.index()][r] = Base::Link(value)
                     }
                 }

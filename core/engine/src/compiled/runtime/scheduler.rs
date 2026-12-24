@@ -1,7 +1,7 @@
 use super::*;
 use crate::nodes::input::dates::DeclaredDates;
 use std::borrow::Cow;
-use zen_expression::lane::rows::{BySlot, Observe};
+use zen_expression::lane::rows::{ByRow, BySlot, Observe};
 
 impl<'a> Frame<'a> {
     pub(super) async fn graph(
@@ -154,6 +154,7 @@ impl<'a> Frame<'a> {
     ) {
         let n = self.data.len();
         let incoming = |r: usize| paths.incoming(r);
+        let output = |edge: usize| g.nodes[edges[edge].from.0].output;
         let live = |r: usize| incoming(r).iter().copied();
         let covers =
             |edge: usize, rows: &[usize]| rows.iter().all(|&r| incoming(r).contains(&edge));
@@ -179,20 +180,8 @@ impl<'a> Frame<'a> {
             Some(rows) => rows.len() == selected.len() || rows.binary_search(&r).is_ok(),
             None => true,
         };
-        // Only whole records can tell whether a null over a null stays.
-        let null = |s: &&(usize, Slot)| self.data.reader(s.1).kinds(selected).has(Kinds::NULL);
-        let twice = |f: &&JoinField| f.sources.iter().filter(null).count() > 1;
-        let nulls = join.fields.iter().filter(|_| several && !join.fresh);
-        let nulls: Vec<_> = nulls.filter(twice).collect();
-        let open = |r: usize| {
-            let live = |s: &&(usize, Slot)| incoming(r).contains(&s.0);
-            let null = |s: &&(usize, Slot)| live(s) && kind(s.1, r) == Kinds::NULL;
-            nulls
-                .iter()
-                .any(|f| f.sources.iter().filter(null).count() > 1)
-        };
         let regular = |rows: &[usize]| match shared {
-            _ if !rows.iter().all(|&r| ordered(r) && !open(r)) => false,
+            _ if !rows.iter().all(|&r| ordered(r)) => false,
             Some(base) => {
                 self.data.reader(base).records(rows) && rows.iter().all(|&r| flat(r) || !merged(r))
             }
@@ -217,10 +206,14 @@ impl<'a> Frame<'a> {
         if !fallback.is_empty() {
             cx.observe(|d| d.records += fallback.len());
             self.write(target, &fallback, |data, r| {
-                let mut incoming = live(r).map(|e| data.at(g.nodes[edges[e].from.0].output, r));
+                let mut incoming = live(r).map(|e| (e, data.at(output(e), r)));
                 let head = if join.fresh { None } else { incoming.next() };
-                let head = head.filter(|v| v.kind().has(Kinds::NESTED));
-                incoming.fold(head.unwrap_or(Cell::EmptyRecord), Cell::overlay)
+                let head = head.map(|(_, v)| v).filter(|v| v.kind().has(Kinds::NESTED));
+                incoming.fold(head.unwrap_or(Cell::EmptyRecord), |all, (e, next)| {
+                    let origins = join.origins[e].iter();
+                    let origins = origins.map(|id| data.at(g.nodes[id.0].output, r));
+                    all.overlay(next, &origins.collect::<SmallVec<[_; 2]>>())
+                })
             })
         }
         for f in join.fields.iter().filter(|_| !normal.is_empty()) {
@@ -242,12 +235,22 @@ impl<'a> Frame<'a> {
                 }
             }
             self.write(f.target, &normal, |data, r| {
-                let values = live(r).map(|e| match f.sources.iter().find(|s| s.0 == e) {
-                    Some(&(_, source)) => data.at(source, r),
-                    None => f.prior.map(|p| data.at(p, r)).unwrap_or_default(),
+                let field = |record| data.project_reader(record, &data.layout()[f.target].step);
+                let mut values = live(r).map(|e| match f.sources.iter().find(|s| s.0 == e) {
+                    Some(&(_, source)) => (e, data.at(source, r)),
+                    None => (e, f.prior.map(|p| data.at(p, r)).unwrap_or_default()),
                 });
-                let start = join.fresh.then_some(Cell::Missing).into_iter();
-                start.chain(values).reduce(Cell::merge).unwrap_or_default()
+                let first = if join.fresh { None } else { values.next() };
+                let first = first.map(|(_, v)| v).unwrap_or_default();
+                values.fold(first, |all, (e, next)| {
+                    let both = all.is_record() && next.is_record();
+                    let mut origins = join.origins[e].iter().filter(|_| both);
+                    let origin = origins.find_map(|id| {
+                        let v = field(g.nodes[id.0].output).at(r);
+                        v.is_record().then_some(v)
+                    });
+                    all.merge(next, origin.as_slice())
+                })
             })
         }
     }
@@ -297,11 +300,20 @@ impl<'a> Frame<'a> {
                     return false;
                 }
                 self.data.forward(node.output, input);
-                let fields = patches.iter().filter_map(|p| Some((p.prior?, p.value)));
-                let equal = self.data.equal(input, fields, rows);
                 for p in patches {
+                    let Patch {
+                        target,
+                        prior,
+                        value,
+                    } = *p;
                     self.data
-                        .merge_field(p.target, p.prior, p.value, rows, &equal)
+                        .merge_field(target, prior, value, rows, |data, r| {
+                            Some(
+                                node.handed
+                                    .at(data, r)?
+                                    .project(&data.layout()[target].step),
+                            )
+                        })
                 }
             }
             Publish::Value
@@ -369,7 +381,8 @@ impl<'a> Frame<'a> {
                     self.write(g.value, rows, |_, _| Cell::EmptyRecord)
                 }
                 for p in &g.exports {
-                    self.data.merge_field(p.target, p.prior, p.value, rows, &[])
+                    self.data
+                        .merge_field(p.target, p.prior, p.value, rows, |_, _| None)
                 }
                 for &r in rows {
                     if let Some(err) = self.errors[r].take() {
@@ -481,8 +494,9 @@ impl<'a> Frame<'a> {
             lists.extend(offsets.windows(2).map(|range| {
                 let values = (range[0]..range[1]).map(|i| {
                     let v = frame.data.at(node.value, i);
+                    let handed = node.handed.at(&frame.data, i);
                     Variable::from(match attrs.pass_through {
-                        true => frame.data.at(item, i).overlay(v),
+                        true => frame.data.at(item, i).overlay(v, handed.as_slice()),
                         false => v,
                     })
                 });
@@ -525,7 +539,10 @@ impl Node {
             v = wrapper;
         }
         if self.attrs.pass_through {
-            data.at(self.input, r).overlay(v.into()).into()
+            let handed = self.handed.at(data, r).filter(|_| self.each.is_none());
+            data.at(self.input, r)
+                .overlay(v.into(), handed.as_slice())
+                .into()
         } else {
             v
         }

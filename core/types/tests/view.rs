@@ -280,17 +280,14 @@ fn whole_results_overlay_like_v1() {
     let v1 = |base: &Variable, next: &Variable| base.clone().merge_clone(next).to_value();
     for base in &cells {
         for next in &cells.clone() {
-            let expected = match base == next {
-                true => base.clone(),
-                false => v1(&base.into(), &next.into()),
-            };
-            let result = ValueRef::from(base).overlay(next.into());
+            let expected = v1(&base.into(), &next.into());
+            let result = ValueRef::from(base).overlay(next.into(), &[]);
             assert_eq!(result.materialize().to_value(), expected, "{base} {next}");
         }
         let expected = v1(&Variable::empty_object(), &base.into());
-        let result = ValueRef::EmptyRecord.overlay(base.into());
+        let result = ValueRef::EmptyRecord.overlay(base.into(), &[]);
         assert_eq!(result.materialize().to_value(), expected, "{base}");
-        let alone = ValueRef::from(base).overlay(ValueRef::Missing);
+        let alone = ValueRef::from(base).overlay(ValueRef::Missing, &[]);
         assert_eq!(alone.materialize().to_value(), *base);
     }
 }
@@ -314,7 +311,7 @@ impl DynamicVariable for Day {
 }
 
 #[test]
-fn an_equal_record_changes_nothing_at_any_depth() {
+fn an_untouched_record_changes_nothing_at_any_depth() {
     let dated = |text: &'static str| {
         let record = Variable::from(json!({"gone": null}));
         record.dot_insert("day", Variable::Dynamic(Rc::new(Day(text))));
@@ -351,13 +348,13 @@ fn an_equal_record_changes_nothing_at_any_depth() {
         let built = [&base, &next].map(Variable::from);
         for a in [ValueRef::from(&base), built[0].shallow_clone().into()] {
             for b in [ValueRef::from(&next), built[1].shallow_clone().into()] {
-                let result = a.clone().overlay(b).materialize();
+                let result = a.overlay(b, std::slice::from_ref(&a)).materialize();
                 assert_eq!(result.to_value(), expected, "{base} {next}");
             }
         }
         assert_eq!(built.map(|v| v.to_value()), [base, next]);
     }
-    let kept = |a, b| dated(a).overlay(dated(b)).fields().len() == 2;
+    let kept = |a, b| dated(a).overlay(dated(b), &[dated(a)]).fields().len() == 2;
     assert!(kept("x", "x") && !kept("x", "y"));
     let scaled = |scale, other: i64| {
         let record = Variable::empty_object();
@@ -368,7 +365,7 @@ fn an_equal_record_changes_nothing_at_any_depth() {
         record.dot_insert("r.m", Variable::Number(other.into()));
         ValueRef::from(record)
     };
-    let merged = scaled(2, 1).overlay(scaled(1, 2)).materialize();
+    let merged = scaled(2, 1).overlay(scaled(1, 2), &[]).materialize();
     assert_eq!(merged.to_string(), r#"{"r":{"n":1.00,"m":2}}"#)
 }
 

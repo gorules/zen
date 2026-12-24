@@ -100,7 +100,7 @@ enum Op {
     Copy(Slot, Vec<usize>, Slot),
     Forward(Slot, Slot, Vec<usize>),
     /// Target, prior version and the value written over it.
-    Merge(Slot, Option<Slot>, Slot, Vec<usize>),
+    Merge(Slot, Option<Slot>, Slot, Vec<usize>, bool),
     /// Items with the row they belong to, in order of arrival.
     Group(Slot, Vec<usize>, Vec<(usize, V)>, bool),
     /// Run the items of a list and publish one of their slots as a list.
@@ -146,7 +146,13 @@ impl Op {
             }
             11 | 12 => {
                 let prior = (!random.one(4)).then(|| near(random, &all));
-                Self::Merge(slot, prior, near(random, &all), random.rows())
+                Self::Merge(
+                    slot,
+                    prior,
+                    near(random, &all),
+                    random.rows(),
+                    random.one(2),
+                )
             }
             13..=15 => {
                 let (active, records) = (random.rows(), random.one(2));
@@ -585,10 +591,14 @@ impl<'a> State<'a> {
                 self.model.forward(*target, *source, &rows)?;
                 self.data.forward(*target, *source)
             }
-            Op::Merge(target, prior, value, rows) => {
+            Op::Merge(target, prior, value, rows, handed) => {
                 let rows = within(rows);
-                self.model.merge(*target, *prior, *value, &rows)?;
-                self.data.merge_field(*target, *prior, *value, &rows, &[])
+                self.model.merge(*target, *prior, *value, &rows, *handed)?;
+                let origin = prior.filter(|_| *handed);
+                self.data
+                    .merge_field(*target, *prior, *value, &rows, |data, r| {
+                        Some(data.at(origin?, r))
+                    })
             }
             Op::Group(slot, active, items, records) => {
                 let active = within(active);
@@ -1097,7 +1107,7 @@ fn subset(data: &Storage, model: &Model, s: Slot, rows: &[usize], values: &[Know
         for &r in data.flat(s, &rows, Some(a)).iter() {
             let (prior, v) = (model.value(a, r).unwrap(), value(r));
             let merged = match v.kind().has(Kinds::NESTED) {
-                true => prior.merge(v.clone()),
+                true => prior.merge(v.clone(), true),
                 false => prior,
             };
             assert_eq!(merged.text(), v.text(), "flat {s:?} over {a:?} row {r}")

@@ -350,30 +350,32 @@ impl<'a> ValueRef<'a> {
     }
     /// Write a whole result over this one. Only records and lists count:
     /// nulls, scalars and missing results leave it as it is.
-    pub fn overlay(self, next: Self) -> Self {
+    pub fn overlay(&self, next: Self, origins: &[Self]) -> Self {
         match next.kind() {
             Kinds::RECORD if matches!(self, Self::EmptyRecord) => {
                 Variable::from(next).without_nulls().into()
             }
-            Kinds::RECORD | Kinds::LIST => self.merge(next),
-            _ => self,
+            Kinds::RECORD | Kinds::LIST => self.merge(next, origins),
+            _ => self.clone(),
         }
     }
-    /// Write one field of a result over this one. An equal one changes nothing,
-    /// not even its nulls. Null removes the field and missing leaves it alone.
-    pub fn merge(self, next: Self) -> Self {
+    /// Write one field of a result over this one. Null removes the field, also
+    /// inside of records, and missing leaves it alone. Only a record which both
+    /// sides still hold as it was in their origin keeps its nulls: the first of
+    /// `origins`, or below it the first which has a record there.
+    pub fn merge(&self, next: Self, origins: &[Self]) -> Self {
         match next {
-            Self::Missing => self,
+            Self::Missing => self.clone(),
             Self::Null => Self::Missing,
-            next if self.same_source(&next) => self,
-            next if self.is_record() && next.is_record() => self.merge_fields(&next),
-            next if self.equals(&next) => self,
+            next if self.is_record() && next.is_record() => self.merge_fields(&next, origins),
+            next if self.equals(&next) => self.clone(),
             next => next,
         }
     }
-    /// Only a null over a null can tell whether the records are equal.
-    fn merge_fields(&self, next: &Self) -> Self {
-        let equal = LazyCell::new(|| self.equals(next));
+    /// Only a null over a null can tell whether the records are untouched.
+    fn merge_fields(&self, next: &Self, origins: &[Self]) -> Self {
+        let same =
+            LazyCell::new(|| origins.first().is_some_and(|v| next.equals(v)) && self.equals(next));
         let Variable::Object(fields) = self.materialize() else {
             unreachable!("a record")
         };
@@ -382,12 +384,14 @@ impl<'a> ValueRef<'a> {
             let prior = fields.get_str(&key).cloned();
             let prior = prior.map(Self::from).unwrap_or_default();
             match v {
-                Self::Null if matches!(prior, Self::Null) && *equal => {}
+                Self::Null if matches!(prior, Self::Null) && *same => {}
                 Self::Null => {
                     fields.remove_str(&key);
                 }
                 v => {
-                    fields.insert_str(&key, prior.merge(v).into());
+                    let mut below = origins.iter().map(|v| v.field(&key));
+                    let origin = below.find(Self::is_record);
+                    fields.insert_str(&key, prior.merge(v, origin.as_slice()).into());
                 }
             }
         }

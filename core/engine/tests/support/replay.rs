@@ -44,16 +44,19 @@ pub fn plain(v: &Value) -> Value {
     }
 }
 /// A list replaces what it is merged over. A scalar changes nothing, and
-/// neither does an equal record.
-pub fn merge(base: Value, next: Value) -> Value {
-    fn fields(mut base: Fields, next: Fields) -> Value {
-        if base == next {
+/// neither does a record which both sides hold as it was in their origin.
+pub fn merge(base: Value, next: Value, origins: &[Value]) -> Value {
+    fn fields(mut base: Fields, next: Fields, origins: &[Value]) -> Value {
+        if base == next && origins.first().and_then(Value::as_object) == Some(&next) {
             return base.into();
         }
         for (key, v) in next {
             let v = match (base.remove(&key), v) {
                 (_, Value::Null) => continue,
-                (Some(Value::Object(a)), Value::Object(b)) => fields(a, b),
+                (Some(Value::Object(a)), Value::Object(b)) => {
+                    let origin = origins.iter().map(|v| &v[&key]).find(|v| v.is_object());
+                    fields(a, b, origin.map_or(&[], std::slice::from_ref))
+                }
                 (_, v) => v,
             };
             base.insert(key, v);
@@ -61,7 +64,7 @@ pub fn merge(base: Value, next: Value) -> Value {
         base.into()
     }
     match (base, next) {
-        (Value::Object(base), Value::Object(next)) => fields(base, next),
+        (Value::Object(base), Value::Object(next)) => fields(base, next, origins),
         (_, next @ (Value::Array(_) | Value::Object(_))) => next,
         (base, _) => base,
     }
@@ -169,7 +172,7 @@ impl<'t> Text<'t> {
             let items = items.as_array().unwrap();
             assert_eq!(items.len(), rows.len());
             let one = |(item, row): (&Value, &Value)| match over {
-                true => merge(item.clone(), Self::written(row)),
+                true => merge(item.clone(), Self::written(row), &[]),
                 false => Self::written(row),
             };
             self.placed(items.iter().zip(&rows).map(one).collect())
@@ -181,8 +184,8 @@ impl<'t> Text<'t> {
             };
         };
         match output["$from"].as_str() {
-            Some("input+results") => return merge(input.clone(), results(false)),
-            Some("input+items+results") => return merge(input.clone(), results(true)),
+            Some("input+results") => return merge(input.clone(), results(false), &[]),
+            Some("input+items+results") => return merge(input.clone(), results(true), &[]),
             Some(other) => panic!("{other}"),
             None => {}
         }
@@ -233,11 +236,16 @@ impl Node {
                 Some(v) => match v.get("$merge") {
                     None => plain(v),
                     Some(_) => {
-                        let from = Text(v).strings("$merge").into_iter();
-                        let find = |id: String| done.iter().find(|n| n.id == id).unwrap();
-                        let mut from = from.map(find).map(sent);
+                        let of = |id: &Value| done.iter().find(|n| *id == n.id).map(sent);
+                        let mut from = Text(v).list("$merge").iter().map(|id| of(id).unwrap());
                         let head = first(from.next().unwrap());
-                        from.fold(head, merge)
+                        let origins = Text(v).list("$origins").iter();
+                        let origins = origins.map(|ids| ids.as_array().unwrap());
+                        let origins =
+                            origins.map(|ids| ids.iter().map(|id| of(id).unwrap()).collect());
+                        let origins = origins.chain(std::iter::repeat_with(Vec::new));
+                        from.zip(origins)
+                            .fold(head, |all, (next, origins)| merge(all, next, &origins))
                     }
                 },
             };

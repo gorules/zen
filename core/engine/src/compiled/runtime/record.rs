@@ -264,7 +264,7 @@ impl Node {
 
 impl<'a> Frame<'a> {
     /// Names the nodes whose outputs reach a node, but for a record which
-    /// is merged over itself: that changes nothing, not even its nulls.
+    /// is merged over itself, and where what they merge comes from.
     pub(super) fn begin(
         &mut self,
         g: &Graph,
@@ -278,19 +278,28 @@ impl<'a> Frame<'a> {
             trace.text.item().push_str(&node.model.labels().head);
             trace.mark(Mark::Time(Rc::clone(&time)));
             let last = paths.previous(r);
-            let from = paths.incoming(r).iter().map(|&k| node.edges[k].from.0);
-            let mut from: SmallVec<[usize; 4]> = from.collect();
-            let sent = |i: usize| self.data.observe(g.nodes[i].output, r);
-            while from.len() > 1 && sent(from[0]).same_source(&sent(from[1])) {
-                from.remove(0);
+            let mut from = paths.incoming(r);
+            let node_of = |&k: &usize| node.edges[k].from.0;
+            let sent = |k| self.data.observe(g.nodes[node_of(k)].output, r);
+            while from.len() > 1 && sent(&from[0]).same_source(&sent(&from[1])) {
+                from = &from[1..]
             }
             let out = &mut trace.text;
             if from.is_empty() && last.is_some() {
                 out.key("input").encoded(&self.data.observe(node.input, r))
-            } else if from[..] != *last.as_slice() {
-                let id = |out: &mut Json, i: usize| out.push_str(&g.nodes[i].model.labels().id);
+            } else if from.len() > 1 || from.first().map(node_of) != last {
+                let id = |i: usize| &*g.nodes[i].model.labels().id;
+                let write = |out: &mut Json, id: &str| out.push_str(id);
                 out.key("input").push('{');
-                out.key("$merge").list(from, id);
+                out.key("$merge")
+                    .list(from.iter().map(|k| id(node_of(k))), write);
+                let origins = |&k: &usize| node.join.as_ref().map_or(&[][..], |j| &j.origins[k]);
+                let origins = from.iter().skip(1).map(origins);
+                if origins.clone().any(|nodes| !nodes.is_empty()) {
+                    out.key("$origins").list(origins, |out, nodes| {
+                        out.list(nodes.iter().map(|n| id(n.0)), write)
+                    })
+                }
                 out.push('}')
             }
         }

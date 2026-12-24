@@ -27,9 +27,14 @@ A short form is only used where it is exact. Everything else is a plain value.
 `merge(a, b)` puts `b` over `a`:
 
 - a list replaces `a`; a scalar changes nothing;
-- a record equal to `a` changes nothing, so the nulls of `a` stay;
 - in records, `null` removes the key, two records merge, and anything else
   replaces the value. A key that `a` does not have takes the value as it is.
+
+The merge can have origins, records which `a` and `b` started from. A record
+in `b` which is equal to the ones at its place in `a` and in its origin changes
+nothing, so its nulls stay. The origin of `b` itself is the first one, and that
+of anything in it comes from the first one which has a record at that key of
+`b`.
 
 ## Graph nodes
 
@@ -42,6 +47,7 @@ and `name` if it differs from the id.
 | --- | --- |
 | absent | The output of the node before it, or the request for the first node |
 | `{"$merge": ["a", "b"]}` | The outputs of these nodes, merged in this order |
+| `{"$merge": ["a", "b"], "$origins": [["o"]]}` | As above, and `b` is merged with the output of `o` as origin. There is a list for every node after the first |
 | a value | That value |
 
 The first output counts as `{}` if it is neither a record nor a list.

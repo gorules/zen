@@ -1255,33 +1255,8 @@ impl<'a> Storage<'a> {
             _ => s,
         }
     }
-    /// The rows on which a record equals the one it is merged into, given all
-    /// of its fields and the ones they replace, if any nulls could tell.
-    pub fn equal(
-        &self,
-        record: Slot,
-        fields: impl Iterator<Item = (Slot, Slot)> + Clone,
-        rows: &[usize],
-    ) -> Vec<usize> {
-        let null = |s| self.reader(s).kinds(rows).has(Kinds::NULL);
-        if !fields.clone().any(|(v, w)| null(w) && null(v)) {
-            return vec![];
-        }
-        let fields: Vec<_> = fields
-            .map(|(v, w)| (self.reader(v), self.reader(w)))
-            .collect();
-        let same = |&r: &usize| {
-            let mut known = 0;
-            let mut fields = fields.iter().map(|(v, w)| (v.observe(r), w.observe(r)));
-            fields.all(|(v, w)| {
-                known += usize::from(!matches!(v, ValueRef::Missing));
-                v.kind() == w.kind() && v.equals(&w)
-            }) && self.observe(record, r).fields().len() == known
-        };
-        rows.iter().copied().filter(same).collect()
-    }
-    /// Null removes an existing field in a merge, but for the rows where whole
-    /// records are equal. Missing leaves it alone.
+    /// Null removes an existing field in a merge. Missing leaves it alone, and
+    /// so does an equal value which may have been handed on.
     /// Reuse a complete immutable version when no recursive merge is needed.
     pub fn merge_field(
         &mut self,
@@ -1289,20 +1264,17 @@ impl<'a> Storage<'a> {
         prior: Option<Slot>,
         value: Slot,
         rows: &[usize],
-        equal: &[usize],
+        handed: impl Fn(&Self, usize) -> Option<ValueRef<'a>>,
     ) {
         let whole = rows.len() == self.rows && rows.iter().copied().eq(0..self.rows);
-        let stays = |r: usize| equal.binary_search(&r).is_ok();
         if (whole || !self.stored(target)) && value.index() < target.index() {
             let next = self.reader(value);
             let prior = LazyCell::new(|| prior.map(|p| self.reader(p)).unwrap_or_default());
-            let clash = |&r: &usize| match next.observe(r) {
-                ValueRef::Null => !stays(r),
-                v if v.is_record() => {
-                    let prior = prior.observe(r);
-                    prior.is_record() && !prior.same_source(&v)
-                }
-                v => v.is_null(),
+            let clash = |&r: &usize| {
+                let v = next.observe(r);
+                let same = |origin: ValueRef| origin.same_source(&v);
+                let over = v.is_record() && prior.observe(r).is_record();
+                v.is_null() || over && !handed(self, r).is_some_and(same)
             };
             let settled = || {
                 let kinds = next.kinds(rows);
@@ -1318,9 +1290,11 @@ impl<'a> Storage<'a> {
         let next = self.reader(value);
         let prior = prior.map(|p| self.reader(p)).unwrap_or_default();
         out.collect_typed(rows.len(), |i| match next.at(rows[i]) {
-            ValueRef::Null if stays(rows[i]) => ValueRef::Null,
             v if !v.is_null() && !v.is_record() => v,
-            v => prior.at(rows[i]).merge(v),
+            v => {
+                let origin = handed(self, rows[i]);
+                prior.at(rows[i]).merge(v, origin.as_slice())
+            }
         });
         drop((next, prior));
         self.commit(target, rows, out)
@@ -1753,7 +1727,7 @@ impl<'a> Storage<'a> {
     }
     pub fn merged(&self, s: Slot, row: usize, omit: Omit) -> Variable {
         let v = self.read(s, row, omit);
-        ValueRef::EmptyRecord.overlay(v).into()
+        ValueRef::EmptyRecord.overlay(v, &[]).into()
     }
     pub(super) fn at(&self, s: Slot, row: usize) -> ValueRef<'a> {
         self.read(s, row, None)

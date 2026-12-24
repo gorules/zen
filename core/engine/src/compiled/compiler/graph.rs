@@ -176,6 +176,21 @@ impl Compiler {
             Err(e) => Child::Invalid(e.to_string()),
         }
     }
+    /// What a node writes back to the very place it reads it from. Functions,
+    /// tables and custom nodes make all they return.
+    fn handed(&mut self, place: &str, op: &Op, arg: Slot) -> Handed {
+        let same = |a: &&Assignment| a.target.path == a.source.source;
+        Handed(match op {
+            Op::Call(_) => vec![(place.into(), arg)],
+            Op::Assign(list) => (list.iter().filter(same).map(|a| &a.target.path))
+                .map(|field| {
+                    let path = [place, field].join(".");
+                    (path.trim_start_matches('.').into(), self.path(arg, field))
+                })
+                .collect(),
+            _ => vec![],
+        })
+    }
     fn patches(
         &mut self,
         path: Option<&Name>,
@@ -334,8 +349,29 @@ impl Compiler {
         let keys = Self::keys(&changes, routed);
         let place = |key: &Name| keys.iter().position(|k| *k == key);
         let orders = changes.iter().map(|c| c.iter().filter_map(place).collect());
+        let mut seen = vec![false; nodes.len()];
+        let origin = |e: &Edge| {
+            let mut trail = vec![false; nodes.len()];
+            trail[e.from.0] = true;
+            let mut shared = vec![];
+            for i in (0..=e.from.0).rev() {
+                if !trail[i] {
+                    continue;
+                }
+                let known = std::mem::replace(&mut seen[i], true);
+                if known {
+                    shared.push(NodeId(i))
+                }
+                if nodes[i].hands_on() && !(known && nodes[i].carries()) {
+                    nodes[i].edges.iter().for_each(|e| trail[e.from.0] = true)
+                }
+            }
+            shared
+        };
+        let origins: Vec<_> = edges.iter().map(origin).collect();
         let mut join = Join {
             fresh: false,
+            origins,
             base,
             orders: orders.collect(),
             fields: vec![],
@@ -634,7 +670,13 @@ impl Compiler {
                     .then(|| path.map_or(output, |p| self.path(output, p)));
                 Each { item, list }
             });
-            let publish = match path.filter(|_| item.is_none()) {
+            let place = path.filter(|_| item.is_none());
+            let back = item.is_some() || attrs.input_field == attrs.output_path;
+            let handed = match back {
+                true => self.handed(place.map_or("", |p| p), &op, item.unwrap_or(arg)),
+                false => Default::default(),
+            };
+            let publish = match place {
                 path if attrs.pass_through => {
                     self.patches(path, &op, item.unwrap_or(input), value, output)
                 }
@@ -661,6 +703,7 @@ impl Compiler {
                 needs_history: enabled,
                 join,
                 publish,
+                handed,
                 changes: None,
                 scope: scope_path,
             });

@@ -158,10 +158,10 @@ impl Documents {
                     let context = || format!("{id} {} {graph}", rows[i]);
                     let input = match first {
                         true => node.input,
-                        false => replay::merge(json!({}), node.input),
+                        false => replay::merge(json!({}), node.input, &[]),
                     };
                     assert_eq!(Some(input), inputs[i], "input of {}", context());
-                    let returned = node.output.map(|v| replay::merge(json!({}), v));
+                    let returned = node.output.map(|v| replay::merge(json!({}), v, &[]));
                     assert_eq!(returned, outputs[i], "output of {}", context());
                     calls.extend(node.calls.into_iter().map(|c| (c.input, c.nodes)));
                     count += 1

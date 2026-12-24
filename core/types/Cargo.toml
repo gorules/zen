@@ -20,6 +20,7 @@ rust_decimal_macros = { workspace = true }
 thiserror = { workspace = true }
 nohash-hasher = { workspace = true }
 typed-arena = "2"
+recursive = { workspace = true }
 
 [features]
 default = []

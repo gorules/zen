@@ -281,10 +281,11 @@ impl<'a> Frame<'a> {
                     }
                 }
             }
-            frame.withhold(b, &items)
+            frame.withhold(&b.writes, &items)
         });
         self.traces = traces;
         if let (Some(k), Some(m)) = (list, &b.member) {
+            self.lift(k, &p.lists[m.list], m, rows);
             let escaped = self.data.items(self.members[k].id).escaped();
             let source = p.lists[m.list].source;
             self.changed(if escaped { Slot::ROOT } else { source })
@@ -298,9 +299,9 @@ impl<'a> Frame<'a> {
         items.into()
     }
     /// Nothing is stored below a null or any other value without fields.
-    fn withhold(&mut self, b: &Block, rows: &[usize]) {
+    fn withhold(&mut self, writes: &[Slot], rows: &[usize]) {
         let without = Kinds::from_iter([Kinds::NULL, Kinds::FIELDLESS]);
-        for &slot in &b.writes {
+        for &slot in writes {
             for parent in self.data.layout().ancestors(slot) {
                 let parent = self.data.reader(parent);
                 if parent.kinds(rows).has(without) {
@@ -310,6 +311,30 @@ impl<'a> Frame<'a> {
                     self.write(slot, &bare, |_, _| Cell::Missing)
                 }
             }
+        }
+    }
+    /// Give the parents what their items wrote to them. The last item wins.
+    fn lift(&mut self, k: usize, list: &EntityList, m: &Member, rows: &[usize]) {
+        for &(view, item, parent) in &m.lifts {
+            let state = &self.members[k];
+            let mut out = self.data.buffer();
+            let items = self.data.items(state.id);
+            let (mut own, mut last, mut written) = (vec![], vec![], vec![]);
+            for &r in rows {
+                let span = state.spans[r].0.clone();
+                let (kept, mut lent): (Vec<_>, Vec<_>) =
+                    span.partition(|&i| list.keeps(&items.observe(list.item, i)));
+                own.extend(kept);
+                if let Some(i) = lent.pop() {
+                    last.push(i);
+                    written.push(r)
+                }
+            }
+            own.sort_unstable();
+            items.copy(item, view, &own);
+            out.gather(&items.reader(view), &last);
+            self.scatter(parent, &written, out);
+            self.withhold(&[parent], &written)
         }
     }
     /// Run on the rows, or on the items of a list which it gets for the time,
@@ -378,14 +403,18 @@ impl<'a> Frame<'a> {
             self.data.bind_items(state.id, view, parent, &state.parents);
             let items = self.data.items(state.id);
             let own: Vec<_> = (0..items.len())
-                .filter(|&i| {
-                    let v = items.observe(list.item, i);
-                    let name = list.owner.as_ref().expect("owner");
-                    !v.is_record() || !matches!(v.field(name), Cell::Missing)
-                })
+                .filter(|&i| list.keeps(&items.observe(list.item, i)))
                 .collect();
             items.copy(view, item, &own)
         }
+    }
+}
+
+impl EntityList {
+    /// Does an item have a value of its own where others show their parent?
+    fn keeps(&self, item: &Cell) -> bool {
+        let owner = self.owner.as_ref().expect("owner");
+        !item.is_record() || !matches!(item.field(owner), Cell::Missing)
     }
 }
 

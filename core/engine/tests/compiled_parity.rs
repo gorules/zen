@@ -259,6 +259,70 @@ async fn a_record_inside_itself_is_a_copy() {
 }
 
 #[tokio::test]
+async fn items_write_to_their_parent() {
+    let number = |name: &str| json!({"id": name, "name": name, "type": "number", "optional": true});
+    let link = |array: bool| json!({"id": "l", "name": "companies", "type": "relationship", "target": "company", "optional": true, "array": array});
+    let blocks = [
+        ("company.customer.y", "company.rev"),
+        ("company.customer.a.b", "company.rev"),
+        ("company.r", "company.customer.n"),
+        ("company.z", "company.customer.y ?? 0"),
+        ("total", "customer.n"),
+    ];
+    let case = |array: bool| {
+        let models = [
+            ("customer", json!([number("n"), link(array)])),
+            ("company", json!([number("rev")])),
+        ];
+        Case::new(Case::policy(&models, &blocks))
+    };
+    let made = |rev: usize, n: usize, z: usize| json!({"rev": rev, "r": n, "z": z});
+    let own = json!({"rev": 5, "customer": {"n": 9}});
+    let kept = json!({"rev": 5, "customer": {"n": 9, "y": 5, "a": {"b": 5}}, "r": 9, "z": 5});
+    let rows = [
+        json!({"customer": {"n": 3, "companies": [{"rev": 1}, {"rev": 7}]}}),
+        json!({"customer": {"n": 4, "companies": []}}),
+        json!({"customer": {"n": 5, "companies": [{"rev": 2}, own]}}),
+        json!({"customer": {"n": 6, "companies": [own]}}),
+    ];
+    let expected = [
+        json!({"customer": {"n": 3, "y": 7, "a": {"b": 7}, "companies": [made(1, 3, 7), made(7, 3, 7)]}, "total": 3}),
+        json!({"customer": {"n": 4, "companies": []}, "total": 4}),
+        json!({"customer": {"n": 5, "y": 2, "a": {"b": 2}, "companies": [made(2, 5, 2), kept]}, "total": 5}),
+        json!({"customer": {"n": 6, "companies": [kept]}, "total": 6}),
+    ];
+    case(true).as_v1(&rows, &expected).await;
+    let rows = [
+        json!({"customer": {"n": 3, "companies": {"rev": 1}}}),
+        json!({"customer": {"n": 4}}),
+    ];
+    let expected = [
+        json!({"customer": {"n": 3, "y": 1, "a": {"b": 1}, "companies": made(1, 3, 1)}, "total": 3}),
+        json!({"customer": {"n": 4}, "total": 4}),
+    ];
+    case(false).as_v1(&rows, &expected).await;
+}
+
+#[tokio::test]
+async fn arms_with_one_id_keep_their_own_reads() {
+    let arm =
+        |condition: &str, value: &str| json!({"id": "a", "condition": condition, "value": value});
+    let arms = [arm("customer.n > 5", "customer.x"), arm("", "customer.y")];
+    let model = json!([{"id": "n", "name": "n", "type": "number"}]);
+    let blocks = [("customer.x", "'X'"), ("customer.y", "'Y'")];
+    let mut policy = Case::policy(&[("customer", model)], &blocks);
+    let kind =
+        json!({"id": "m", "type": "match", "props": {"data": {"key": "customer.m", "arms": arms}}});
+    policy["blocks"].as_array_mut().unwrap().push(kind);
+    let rows = [3, 9].map(|n| json!({"customer": {"n": n}}));
+    let expected = [
+        json!({"customer": {"n": 3, "y": "Y", "m": "Y"}}),
+        json!({"customer": {"n": 9, "x": "X", "m": "X"}}),
+    ];
+    Case::new(policy).answers(&rows, &expected).await;
+}
+
+#[tokio::test]
 async fn a_link_shows_what_is_computed_later() {
     let blocks = [
         ("customer.best", "customer.companies[0]"),

@@ -4,7 +4,7 @@ use zen_engine::{
     compiled::{Column, Columns, Version, View},
     loader::{ClosureLoader, DecisionLoader, DynamicLoader, MemoryLoader},
     model::GraphContent,
-    DecisionEngine, EvaluationOptions,
+    DecisionEngine, EvaluationOptions, Variable,
 };
 
 #[path = "support/pack.rs"]
@@ -427,4 +427,47 @@ async fn a_loop_keeps_a_record_whose_only_field_is_null() {
     let first = sets("n0", each.clone(), &[("r.s", "p")]);
     let nodes = vec![first, sets("n1", each, &[("r", "r")])];
     agree(&[("main", "i>n0 n0>n1 n1>o", nodes)], &rows, &expected).await;
+}
+
+#[tokio::test]
+async fn deep_values_do_not_end_the_process() {
+    const DEPTH: usize = 2000;
+    let path = vec!["a"; DEPTH].join(".");
+    let list = format!("{}x{}", "[".repeat(DEPTH), "]".repeat(DEPTH));
+    let record = format!("{}x{}", "{a: ".repeat(DEPTH), "}".repeat(DEPTH));
+    let rows = [json!({"x": 1}), json!({"x": 2})];
+    for (key, value, depth) in [
+        (path.as_str(), "x", DEPTH),
+        ("r", list.as_str(), DEPTH + 1),
+        ("r", record.as_str(), DEPTH + 1),
+    ] {
+        let nodes = ["n", "m"].map(|id| sets(id, pass(), &[(key, value)]));
+        let loader = Arc::new(MemoryLoader::default());
+        loader.add("main", graph("i>n n>m m>o", &nodes));
+        let engine = DecisionEngine::default().with_loader(loader);
+        let program = engine.prepare("main", &[]).await.unwrap();
+        for trace in [false, true] {
+            let options = EvaluationOptions {
+                trace,
+                ..Default::default()
+            };
+            let mut session = program.session();
+            session.run(&rows[..], options).await;
+            for (i, row) in rows.iter().enumerate() {
+                let (mut value, mut found) = (session.result(i).unwrap().clone(), 0);
+                loop {
+                    value = match &value {
+                        Variable::Object(fields) => {
+                            fields.borrow().values().last().unwrap().clone()
+                        }
+                        Variable::Array(items) => items.borrow()[0].clone(),
+                        _ => break,
+                    };
+                    found += 1
+                }
+                assert_eq!((json!(value), found), (row["x"].clone(), depth));
+                assert_eq!(session.trace(i).is_some(), trace)
+            }
+        }
+    }
 }

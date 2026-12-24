@@ -363,6 +363,7 @@ impl<'a> ValueRef<'a> {
     /// inside of records, and missing leaves it alone. Only a record which both
     /// sides still hold as it was in their origin keeps its nulls: the first of
     /// `origins`, or below it the first which has a record there.
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
     pub fn merge(&self, next: Self, origins: &[Self]) -> Self {
         match next {
             Self::Missing => self.clone(),
@@ -430,13 +431,16 @@ impl<'a> ValueRef<'a> {
                 let fields = self.fields().into_iter();
                 Self::record(fields.map(|(k, v)| (k.as_str().into(), v)), omit)
             }
-            list => Variable::from_array(
-                (0..list.list_len().unwrap_or(0))
-                    .map(|i| list.element(i).build(omit))
-                    .collect(),
-            ),
+            list => list.items(omit),
         }
     }
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
+    fn items(&self, omit: Omit) -> Variable {
+        let len = self.list_len().unwrap_or(0);
+        let items = (0..len).map(|i| self.element(i).build(omit));
+        Variable::from_array(items.collect())
+    }
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
     fn record(fields: impl Iterator<Item = (Symbol, ValueRef<'a>)>, omit: Omit) -> Variable {
         let mut map = VariableMap::with_capacity(fields.size_hint().0);
         for (k, v) in fields {

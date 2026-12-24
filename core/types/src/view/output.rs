@@ -1185,6 +1185,10 @@ impl<'a> Storage<'a> {
         if base != Kinds::MISSING {
             return (!base.has(Kinds::MISSING)).then_some(base);
         }
+        self.kinds_below(s, rows)
+    }
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
+    fn kinds_below(&self, s: Slot, rows: &[usize]) -> Option<Kinds> {
         let mut present = Kinds::MISSING;
         for &child in self.layers(s).flat_map(|s| &self[s].children) {
             let child = self.reader(child).kinds(rows);

@@ -697,6 +697,8 @@ pub(super) struct Member {
     pub list: usize,
     pub parents: Vec<Slot>,
     pub owners: Vec<(Slot, Slot, Slot)>,
+    /// Fields of the parent which the items write, in the same form.
+    pub lifts: Vec<(Slot, Slot, Slot)>,
 }
 pub(super) struct Block {
     pub effects: usize,

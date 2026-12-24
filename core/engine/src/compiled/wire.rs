@@ -129,15 +129,17 @@ impl Json {
             Cell::Text(text) => self.string(text),
             Cell::String(text) => self.string(text),
             Cell::Dynamic(d) => self.string(&d.to_string()),
-            v => match v.list_len() {
-                Some(len) => self.list(0..len, |json, i| json.encoded(&v.element(i))),
-                None => {
-                    let fields = v.entries();
-                    let fields = fields.iter().map(|(k, v)| (k.as_str(), v));
-                    self.record(fields, Self::encoded)
-                }
-            },
+            v => self.nested(v),
         }
+    }
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
+    fn nested(&mut self, v: &Cell) {
+        if let Some(len) = v.list_len() {
+            return self.list(0..len, |json, i| json.encoded(&v.element(i)));
+        }
+        let fields = v.entries();
+        let fields = fields.iter().map(|(k, v)| (k.as_str(), v));
+        self.record(fields, Self::encoded)
     }
     /// An object with any names, which must not read as markers. The history
     /// is left out, as no result keeps it.
@@ -231,19 +233,23 @@ impl<'j> Delta<'j> {
         }
         if let (Some(a), Some(b)) = (from.list_len(), to.list_len()) {
             if a == b {
-                let depth = self.path.len();
-                for i in 0..a {
-                    write!(self.path, "/{i}").expect("text");
-                    self.value(&from.element(i), &to.element(i));
-                    self.path.truncate(depth)
-                }
-                return;
+                return self.items(a, from, to);
             }
         }
         if !from.equals(to) {
             self.write(to)
         }
     }
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
+    fn items(&mut self, len: usize, from: &Cell, to: &Cell) {
+        let depth = self.path.len();
+        for i in 0..len {
+            write!(self.path, "/{i}").expect("text");
+            self.value(&from.element(i), &to.element(i));
+            self.path.truncate(depth)
+        }
+    }
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
     fn record(&mut self, from: &Cell, to: &Cell) {
         if from.same_source(to) {
             return;

@@ -1,6 +1,6 @@
 use super::*;
 use crate::policy::{
-    blocks::{assertion::ConditionOperator, BlockKind},
+    blocks::{assertion::ConditionOperator, BlockKind, ConditionalReads},
     evaluator::EvalArtifact,
     queries::{dependency::WriteScope, scope::EntityForm},
     BlockRef, EvaluationError as Error, Severity, Workspace,
@@ -142,12 +142,9 @@ impl Program {
         let mut blocks = Vec::new();
         while let Some(owner) = demand.queue.get(blocks.len()).cloned() {
             let rule = &schema.rule_by_ref[&owner];
-            let plan = schema.read_plans.get(&owner);
-            let needs = plan
-                .into_iter()
-                .flat_map(|p| p.unconditional.iter())
-                .map(|path| demand.read(path))
-                .collect();
+            let plan = &schema.read_plans[&owner];
+            let needs = plan.unconditional.iter();
+            let needs = needs.map(|path| demand.read(path)).collect();
             let operands = schema
                 .reads
                 .get(&owner)
@@ -186,16 +183,16 @@ impl Program {
                     Op::Assert(compiler.target(scope.input, &a.output), conditions)
                 }
                 BlockKind::Match(m) => {
+                    let ConditionalReads::Match(arms) = &plan.conditional else {
+                        unreachable!("the plan of a match")
+                    };
                     let cases = m
                         .arms
                         .iter()
-                        .map(|arm| {
-                            let reads = plan
-                                .and_then(|p| p.match_arm_reads(&arm.id))
-                                .unwrap_or_default()
-                                .iter()
-                                .map(|path| demand.read(path))
-                                .collect();
+                        .zip(arms.iter())
+                        .map(|(arm, plan)| {
+                            let reads = plan.value_reads.iter();
+                            let reads = reads.map(|path| demand.read(path)).collect();
                             Case {
                                 tests: vec![(!arm.condition.is_empty())
                                     .then(|| compiler.expression(scope, &arm.condition))],
@@ -235,10 +232,8 @@ impl Program {
                             .outputs
                             .iter()
                             .map(|out| {
-                                plan.into_iter()
-                                    .flat_map(|p| p.cell_reads(row as u32, &out.id))
-                                    .map(|p| demand.read(&p))
-                                    .collect()
+                                let reads = plan.cell_reads(row as u32, &out.id);
+                                reads.iter().map(|path| demand.read(path)).collect()
                             })
                             .collect();
                     }
@@ -386,14 +381,20 @@ impl Compiler {
         }
     }
     fn member(&mut self, id: usize, list: &EntityList, op: &mut Op) -> Member {
-        for target in op.targets() {
-            target.slot = self.rebase(list.item, list.entity, target.slot);
-        }
-        let reads: Vec<_> = (op.expressions()).flat_map(|e| e.reads()).collect();
         let owner = list.owner.as_ref().map(|name| {
             let parent = self.slots[list.source].parent;
             (self.slots.field(list.entity, name), parent)
         });
+        let mut lifts = vec![];
+        for target in op.targets() {
+            let field = target.slot;
+            let item = self.rebase(list.item, list.entity, field);
+            match owner.filter(|(view, _)| self.slots.ancestors(field).any(|s| s == *view)) {
+                Some((view, parent)) => lifts.push((field, item, self.rebase(parent, view, field))),
+                None => target.slot = item,
+            }
+        }
+        let reads: Vec<_> = (op.expressions()).flat_map(|e| e.reads()).collect();
         let mut parents = vec![];
         let mut owners = vec![];
         for slot in reads {
@@ -424,6 +425,7 @@ impl Compiler {
             list: id,
             parents,
             owners,
+            lifts,
         }
     }
 }

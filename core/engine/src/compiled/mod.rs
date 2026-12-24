@@ -4,6 +4,7 @@ mod cache;
 mod compiler;
 mod intake;
 mod output;
+mod plan;
 mod program;
 mod runtime;
 mod trace;
@@ -28,11 +29,12 @@ use crate::loader::DynamicLoader;
 use crate::model::{Expression, ExpressionNodeContent};
 use crate::nodes::function::v2::function::Bytecode;
 use crate::{EvaluationError, EvaluationOptions, Variable};
+use plan::{Courses, Demand, Walk};
 use program::*;
 use std::sync::Arc;
 use zen_expression::{
-    lane::{self, Mapping, Output, Slot, Slots, Step, Storage},
-    IsolateError,
+    lane::{self, Output, Slot, Slots, Step, Storage},
+    ExpressionKind, IsolateError,
 };
 /// The expressions which have both a key and a value.
 trait Used {

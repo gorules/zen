@@ -1,10 +1,12 @@
 use super::*;
 use std::cell::{Cell as Count, RefCell};
 
-/// The input and loop items never change, so a name can stand for their slot.
-#[derive(Clone, Copy, PartialEq)]
+/// The input and loop items never change, so a name can stand for a part of
+/// them.
+#[derive(Clone, PartialEq)]
 enum Place {
-    Slot(Slot),
+    /// The number of loops around an item, or none, and a path from there.
+    Path(usize, Vec<Step>),
     /// A register and the number of loops around it.
     Reg(Reg, usize),
 }
@@ -15,11 +17,11 @@ enum Place {
 pub(super) struct Name {
     value: Place,
     maybe: bool,
-    fields: Vec<(Slot, Self)>,
+    fields: Vec<(Step, Self)>,
 }
 impl Default for Name {
     fn default() -> Self {
-        Self::new(Place::Slot(Slot::ROOT), false)
+        Self::new(Place::Path(0, vec![]), false)
     }
 }
 impl Name {
@@ -31,18 +33,18 @@ impl Name {
             fields,
         }
     }
-    fn field(&self, s: Slot) -> Option<&Self> {
-        if s == Slot::ROOT {
-            return Some(self);
-        }
-        self.fields.iter().find(|(k, _)| *k == s).map(|(_, v)| v)
+    fn field(&self, key: &Step) -> Option<&Self> {
+        self.fields.iter().find(|(k, _)| k == key).map(|(_, v)| v)
     }
-    fn set(&mut self, s: Slot, name: Self) {
-        match self.fields.iter_mut().find(|(k, _)| *k == s) {
-            _ if s == Slot::ROOT => *self = name,
+    fn set(&mut self, key: &Step, name: Self) {
+        match self.fields.iter_mut().find(|(k, _)| k == key) {
             Some((_, v)) => *v = name,
-            None => self.fields.push((s, name)),
+            None => self.fields.push((key.clone(), name)),
         }
+    }
+    /// One of the written names, or all of them as one.
+    fn get(&self, key: &Option<Step>) -> Option<&Self> {
+        key.as_ref().map_or(Some(self), |key| self.field(key))
     }
     /// Can a row be without this value?
     fn optional(&self) -> bool {
@@ -58,7 +60,7 @@ impl Name {
 impl<'a> Compiler<'a> {
     /// The names assigned in a node. The order of all names is part of a
     /// value when the program reads `$root`, so that then counts as one name.
-    pub(super) fn written(&mut self, n: &'a Node<'a>) -> Vec<Slot> {
+    pub(super) fn written(&mut self, n: &'a Node<'a>) -> Vec<Option<Step>> {
         let keys = RefCell::new(Vec::new());
         n.walk(|n| {
             if let Node::Assignments { list, .. } = n {
@@ -69,17 +71,14 @@ impl<'a> Compiler<'a> {
         for key in keys.into_inner() {
             let Node::String(key) = key else { continue };
             let name = key.split('.').next().unwrap_or(key);
-            let s = match self.whole {
-                true => Slot::ROOT,
-                false => self.slots.field(Slot::ROOT, name),
-            };
-            if !names.contains(&s) {
-                names.push(s)
+            let name = (!self.whole).then(|| Step::Field(name.into()));
+            if !names.contains(&name) {
+                names.push(name)
             }
         }
         names
     }
-    pub(super) fn mentions(&self, s: Slot, n: &Node) -> isize {
+    pub(super) fn mentions(&self, key: &Option<Step>, n: &Node) -> isize {
         let count = Count::new(0);
         n.walk(|n| {
             count.set(match n {
@@ -89,7 +88,7 @@ impl<'a> Compiler<'a> {
                     property: Node::String(_) | Node::Number(_),
                 } => count.get() - 1,
                 Node::Identifier(k) => {
-                    let same = matches!(&self.slots[s].step, Step::Field(name) if name == k);
+                    let same = matches!(key, Some(Step::Field(name)) if name == k);
                     count.get() + isize::from(same)
                 }
                 _ => count.get(),
@@ -97,14 +96,14 @@ impl<'a> Compiler<'a> {
         });
         count.get()
     }
-    fn revisited(&self, s: Slot) -> bool {
-        self.starts.iter().any(|(_, k, used)| *k == s && *used)
+    fn revisited(&self, key: &Option<Step>) -> bool {
+        self.starts.iter().any(|(_, k, used)| k == key && *used)
     }
     /// Does anything after this node read what it writes to a name?
-    fn outlives(&self, s: Slot, n: &'a Node<'a>) -> bool {
-        s == Slot::ROOT
-            || self.revisited(s)
-            || self.mentions(s, self.root.unwrap_or(n)) > self.mentions(s, n)
+    fn outlives(&self, key: &Option<Step>, n: &'a Node<'a>) -> bool {
+        key.is_none()
+            || self.revisited(key)
+            || self.mentions(key, self.root.unwrap_or(n)) > self.mentions(key, n)
     }
 
     pub(super) fn put(&mut self, op: Op, code: &mut Vec<Instruction>) -> Reg {
@@ -135,44 +134,35 @@ impl<'a> Compiler<'a> {
         }
         r
     }
-    fn below(&mut self, place: Place, path: &[Slot], mode: Lookup) -> Op {
+    fn below(&mut self, place: &Place, rest: &[Step], mode: Lookup) -> Op {
         match place {
-            Place::Slot(base) => {
-                let s = (path.iter()).fold(base, |at, s| {
-                    self.slots.add(at, self.slots[*s].step.clone())
-                });
-                self.reads.push(s);
-                Op::Read(s, mode)
+            Place::Path(depth, base) => {
+                let path = [base, rest].concat();
+                Op::Read(self.source(*depth, path), mode)
             }
-            Place::Reg(r, depth) => {
-                let steps = path.iter().map(|s| self.slots[*s].step.clone()).collect();
-                Op::Project(self.bring(r, depth), steps)
-            }
+            Place::Reg(r, depth) => Op::Project(self.bring(*r, *depth), rest.into()),
         }
     }
-    fn steps_to(&self, s: Slot) -> Vec<Slot> {
-        let mut path: Vec<_> = std::iter::once(s).chain(self.slots.ancestors(s)).collect();
-        path.reverse();
-        path
-    }
-    /// Read a slot as the assignments before this point left it.
-    pub(super) fn read(&mut self, s: Slot, mode: Lookup, code: &mut Vec<Instruction>) -> Op {
-        let path = self.steps_to(s);
-        if mode == Lookup::Original || path[0] != Slot::ROOT {
-            self.reads.push(s);
-            return Op::Read(s, mode);
+    /// Read a path as the assignments before this point left it.
+    pub(super) fn read(
+        &mut self,
+        depth: usize,
+        path: Vec<Step>,
+        mode: Lookup,
+        code: &mut Vec<Instruction>,
+    ) -> Op {
+        if mode == Lookup::Original || depth > 0 {
+            return Op::Read(self.source(depth, path), mode);
         }
-        let (mut name, mut rest) = (&self.names, &path[1..]);
-        while let Some(next) = rest.first().and_then(|s| name.field(*s)) {
+        let (mut name, mut rest) = (&self.names, &path[..]);
+        while let Some(next) = rest.first().and_then(|key| name.field(key)) {
             (name, rest) = (next, &rest[1..])
         }
         let name = name.clone();
         match rest.first() {
             None => self.record(&name, false, mode, code),
-            Some(s) if !name.fields.is_empty() && matches!(self.slots[*s].step, Step::Index(_)) => {
-                Op::Literal(Literal::Null)
-            }
-            _ => self.below(name.value, rest, mode),
+            Some(Step::Index(_)) if !name.fields.is_empty() => Op::Literal(Literal::Null),
+            _ => self.below(&name.value, rest, mode),
         }
     }
     fn record(
@@ -183,15 +173,15 @@ impl<'a> Compiler<'a> {
         code: &mut Vec<Instruction>,
     ) -> Op {
         if name.fields.is_empty() {
-            return self.below(name.value, &[], mode);
+            return self.below(&name.value, &[], mode);
         }
-        let base = self.below(name.value, &[], Lookup::Env);
+        let base = self.below(&name.value, &[], Lookup::Env);
         let base = (self.put(base, code), name.maybe);
         let mut fields = Vec::with_capacity(name.fields.len());
-        for (s, field) in &name.fields {
+        for (key, field) in &name.fields {
             let value = self.record(field, fixed, Lookup::Env, code);
             let value = self.put(value, code);
-            if let Step::Field(k) = &self.slots[*s].step {
+            if let Step::Field(k) = key {
                 fields.push((k.clone(), value, field.optional()))
             }
         }
@@ -201,25 +191,31 @@ impl<'a> Compiler<'a> {
             fields,
         }))
     }
-    fn write(&mut self, mut name: &mut Name, s: Slot, value: Place, code: &mut Vec<Instruction>) {
-        let path = self.steps_to(s);
-        for &s in &path[1..path.len() - 1] {
-            if name.field(s).is_none() {
-                let value = match name.value {
-                    Place::Slot(base) => {
-                        Place::Slot(self.slots.add(base, self.slots[s].step.clone()))
+    fn write(
+        &mut self,
+        mut name: &mut Name,
+        path: &[Step],
+        value: Place,
+        code: &mut Vec<Instruction>,
+    ) {
+        let (last, path) = path.split_last().expect("a name");
+        for key in path {
+            if name.field(key).is_none() {
+                let value = match &name.value {
+                    Place::Path(depth, base) => {
+                        Place::Path(*depth, [&base[..], std::slice::from_ref(key)].concat())
                     }
-                    Place::Reg(..) => {
-                        let op = self.below(name.value, &[s], Lookup::Env);
+                    place => {
+                        let op = self.below(place, std::slice::from_ref(key), Lookup::Env);
                         Place::Reg(self.emit(op, code), self.lifts.len())
                     }
                 };
-                name.set(s, Name::new(value, true))
+                name.set(key, Name::new(value, true))
             }
-            let next = name.fields.iter_mut().find(|(k, _)| *k == s);
+            let next = name.fields.iter_mut().find(|(k, _)| k == key);
             name = &mut next.expect("opened field").1
         }
-        name.set(s, Name::new(value, false))
+        name.set(last, Name::new(value, false))
     }
     pub(super) fn assignments(
         &mut self,
@@ -246,15 +242,16 @@ impl<'a> Compiler<'a> {
             {
                 if dst == r {
                     code.pop();
-                    value = Place::Slot(s)
+                    let (depth, path) = self.paths[s.index()].clone();
+                    value = Place::Path(depth, path)
                 }
             }
-            let s = self.slots.intern(key);
+            let path = Self::keys(key);
             if let Some(result) = &mut result {
-                self.write(result, s, value, code)
+                self.write(result, &path, value.clone(), code)
             }
             let mut names = std::mem::take(&mut self.names);
-            self.write(&mut names, s, value, code);
+            self.write(&mut names, &path, value, code);
             self.names = names
         }
         Ok(match (output, result) {
@@ -264,19 +261,22 @@ impl<'a> Compiler<'a> {
     }
 
     /// The value of a name where two ways meet. Missing means never written.
-    fn settle(&mut self, s: Slot, code: &mut Vec<Instruction>) -> (Reg, bool) {
-        let maybe = self.names.field(s).is_none_or(Name::optional);
-        let op = self.read(s, Lookup::Env, code);
+    fn settle(&mut self, key: &Option<Step>, code: &mut Vec<Instruction>) -> (Reg, bool) {
+        let maybe = self.names.get(key).is_none_or(Name::optional);
+        let op = self.read(0, key.iter().cloned().collect(), Lookup::Env, code);
         let r = self.put(op, code);
         if maybe {
             return (r, true);
         }
         (self.emit(Op::Given(r), code), false)
     }
-    fn bind(&mut self, s: Slot, maybe: bool) -> Reg {
+    fn bind(&mut self, key: &Option<Step>, maybe: bool) -> Reg {
         let r = self.reserve();
-        self.names
-            .set(s, Name::new(Place::Reg(r, self.lifts.len()), maybe));
+        let name = Name::new(Place::Reg(r, self.lifts.len()), maybe);
+        match key {
+            Some(key) => self.names.set(key, name),
+            None => self.names = name,
+        }
         r
     }
     pub(super) fn branch(
@@ -298,28 +298,34 @@ impl<'a> Compiler<'a> {
             },
         };
         let other = std::mem::replace(&mut self.names, before);
-        let mut names: Vec<_> = taken.fields.iter().map(|(s, _)| *s).collect();
-        let more = other.fields.iter().map(|(s, _)| *s);
-        names.extend(more.filter(|s| taken.field(*s).is_none()));
+        let mut names: Vec<_> = taken.fields.iter().map(|(k, _)| Some(k.clone())).collect();
+        let more = other
+            .fields
+            .iter()
+            .filter(|(k, _)| taken.field(k).is_none());
+        names.extend(more.map(|(k, _)| Some(k.clone())));
         if self.whole {
-            names = vec![Slot::ROOT]
+            names = vec![None]
         }
         let mut merges = vec![];
-        for s in names {
-            match (taken.field(s), other.field(s)) {
+        for key in &names {
+            match (taken.get(key), other.get(key)) {
                 (Some(a), Some(b)) if a == b => {
-                    self.names.set(s, a.clone());
+                    match key {
+                        Some(key) => self.names.set(key, a.clone()),
+                        None => self.names = a.clone(),
+                    }
                     continue;
                 }
-                _ if !self.outlives(s, n) => continue,
+                _ if !self.outlives(key, n) => continue,
                 _ => {}
             }
             let after = std::mem::replace(&mut self.names, taken.clone());
-            let (a, left) = self.settle(s, &mut yes.code);
+            let (a, left) = self.settle(key, &mut yes.code);
             self.names = other.clone();
-            let (c, right) = self.settle(s, &mut no.code);
+            let (c, right) = self.settle(key, &mut no.code);
             self.names = after;
-            merges.push((self.bind(s, left || right), a, c))
+            merges.push((self.bind(key, left || right), a, c))
         }
         Ok(Op::Branch(
             test,
@@ -350,21 +356,21 @@ impl<'a> Compiler<'a> {
             Node::Closure { body, alias } => (*body, *alias),
             n => (n, None),
         };
-        let scope = self.slots.scope();
         let (before, draws) = (self.names.clone(), self.draws);
-        self.scopes.push((scope, alias));
+        self.scopes.push(alias);
         self.lifts.push(vec![]);
         let written = self.written(inner);
-        for &s in &written {
-            let start = self.bind(s, true);
-            self.starts.push((start, s, false))
+        for key in &written {
+            let start = self.bind(key, true);
+            self.starts.push((start, key.clone(), false))
         }
         let first = self.starts.len() - written.len();
         let mut body = self.block(inner)?;
         let mut ends = vec![];
-        for (i, s) in written.into_iter().enumerate() {
-            if self.outlives(s, inner) {
-                ends.push((s, first + i, self.settle(s, &mut body.code)))
+        for (i, key) in written.into_iter().enumerate() {
+            if self.outlives(&key, inner) {
+                let end = self.settle(&key, &mut body.code);
+                ends.push((key, first + i, end))
             }
         }
         self.scopes.pop();
@@ -373,9 +379,9 @@ impl<'a> Compiler<'a> {
         let draws = self.draws - draws;
         let mut in_turn = draws > 1 || draws > 0 && kind.stop().is_some();
         let mut carries = vec![];
-        for (s, start, (end, _)) in ends {
-            let (before, maybe) = self.settle(s, code);
-            let after = self.bind(s, maybe);
+        for (key, start, (end, _)) in ends {
+            let (before, maybe) = self.settle(&key, code);
+            let after = self.bind(&key, maybe);
             let (start, _, used) = self.starts[start];
             if used {
                 in_turn = true;
@@ -390,7 +396,6 @@ impl<'a> Compiler<'a> {
             kind,
             input,
             body,
-            scope,
             sum,
             lifts,
             carries,

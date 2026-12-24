@@ -15,7 +15,7 @@ pub use output::{Output, Storage};
 pub use reader::Reader;
 pub use scan::{Patched, Scan};
 pub use series::Series;
-pub use slots::{Key, Mapping, Path, Slot, Slots, Step};
+pub use slots::{Key, Path, Slot, Slots, Step};
 
 use crate::rccell::RcCell;
 use crate::symbol::{Symbol, Text};
@@ -762,21 +762,6 @@ impl<'a> Selection<'a> {
             Self::All => Some(row),
             Self::Indices(v) => v.get(row).copied(),
         }
-    }
-    /// Refine in logical order. Duplicate physical rows retain distinct
-    /// positions. The caller owns scratch for each nesting level.
-    pub fn refine<'b>(
-        self,
-        len: usize,
-        out: &'b mut Vec<usize>,
-        mut keep: impl FnMut(usize) -> bool,
-    ) -> Selection<'b> {
-        out.clear();
-        match self {
-            Self::All => out.extend((0..len).filter(|&i| keep(i))),
-            Self::Indices(rows) => out.extend(rows.iter().copied().filter(|&i| keep(i))),
-        }
-        Selection::Indices(out)
     }
     pub fn compose<'b>(self, positions: &[usize], out: &'b mut Vec<usize>) -> Selection<'b> {
         out.clear();

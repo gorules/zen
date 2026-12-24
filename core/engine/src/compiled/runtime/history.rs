@@ -1,6 +1,5 @@
 //! A borrowed view of the outputs published before a graph visit. A linked
 //! child shares storage. A new row domain changes only the row mapping.
-use super::scheduler::{Outcomes, Route};
 use super::*;
 use lane::Projection;
 use std::cell::{Cell as Counter, RefCell};
@@ -68,23 +67,19 @@ impl History for Rows<'_, '_> {
 
 pub(super) struct Published<'s> {
     pub graph: &'s Graph,
-    pub routes: &'s [Route],
-    pub outcomes: &'s Outcomes,
-    pub current: usize,
+    pub paths: &'s Paths<'s, Graph>,
     pub parent: Option<&'s dyn History>,
 }
 impl Published<'_> {
-    fn visible(&self, row: usize) -> impl DoubleEndedIterator<Item = &Node> {
-        self.graph
-            .nodes
-            .iter()
-            .enumerate()
-            .filter(move |(i, n)| {
-                *i != self.current
-                    && self.routes[*i].published(n, row)
-                    && self.outcomes.before(row, *i, self.current)
-            })
-            .map(|(_, n)| n)
+    /// The nodes whose results a row can see, the last one first.
+    fn visible(&self, row: usize) -> impl Iterator<Item = &Node> {
+        self.paths.before(row).map(|i| &self.graph.nodes[i])
+    }
+    /// The same nodes in the order they ran.
+    fn ran(&self, row: usize) -> Vec<&Node> {
+        let mut ran: Vec<_> = self.visible(row).collect();
+        ran.reverse();
+        ran
     }
     fn value(
         &self,
@@ -141,7 +136,7 @@ impl History for Published<'_> {
             ([Step::Field(k), rest @ ..], Projection::Value) => (k.as_str(), rest),
             ([], Projection::Keys) => {
                 let mut keys = Vec::new();
-                for node in self.visible(row) {
+                for node in self.ran(row) {
                     let k = node.model.name.as_ref();
                     if !keys.iter().any(|v: &Variable| v.as_str() == Some(k)) {
                         keys.push(Variable::String(k.into()));
@@ -154,7 +149,7 @@ impl History for Published<'_> {
                 let history = Variable::empty_object();
                 let object = history.as_object().expect("object");
                 let mut map = object.borrow_mut();
-                for n in self.visible(row) {
+                for n in self.ran(row) {
                     map.insert(
                         n.model.name.as_ref().into(),
                         self.value(data, row, n, &[], whole),
@@ -168,7 +163,6 @@ impl History for Published<'_> {
         };
         Some(
             self.visible(row)
-                .rev()
                 .find(|n| n.model.name.as_ref() == name)
                 .map_or(Variable::Null, |n| self.value(data, row, n, rest, whole)),
         )
@@ -182,23 +176,17 @@ pub(super) struct Records<'s, 'a> {
     pub whole: &'s Counter<usize>,
 }
 impl lane::Records for Records<'_, '_> {
-    fn is_record(&self, slot: Slot, row: usize) -> bool {
-        if slot == Slot::ROOT {
-            self.bindings
-                .root
-                .is_some_and(|s| self.data.observe(s, row).is_record())
-        } else {
-            self.history.is_some()
-                && self
-                    .bindings
-                    .history
-                    .iter()
-                    .any(|(s, path)| *s == slot && path.is_empty())
-        }
+    fn is_record(&self, slot: Option<Slot>, row: usize) -> bool {
+        let Some(slot) = slot else {
+            let root = self.bindings.root;
+            return root.is_some_and(|s| self.data.observe(s, row).is_record());
+        };
+        let mut history = self.bindings.history.iter();
+        self.history.is_some() && history.any(|(s, path)| *s == slot && path.is_empty())
     }
 
-    fn project(&self, slot: Slot, row: usize, request: Projection) -> Option<Variable> {
-        if slot != Slot::ROOT {
+    fn project(&self, slot: Option<Slot>, row: usize, request: Projection) -> Option<Variable> {
+        if let Some(slot) = slot {
             let (_, path) = self.bindings.history.iter().find(|(s, _)| *s == slot)?;
             return self
                 .history?
@@ -258,7 +246,6 @@ impl Context<'_> {
         Context {
             evaluation: self.evaluation,
             history: view,
-            code: self.code,
             steps: self.steps,
             options: self.options,
             host: self.host,

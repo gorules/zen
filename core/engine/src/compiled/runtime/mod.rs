@@ -2,20 +2,22 @@ mod observe;
 mod record;
 pub use observe::{Diagnostics, Entry, Journal, Submission};
 mod demand;
-mod dispatch;
 mod dynamic;
 mod execution;
 mod history;
 mod host;
 mod javascript;
 mod matching;
+mod paths;
 mod scheduler;
 use super::*;
 use crate::model::DecisionNodeKind as Kind;
 use crate::nodes::NodeHandlerExtensions;
 use crate::policy::EvaluationError as PolicyError;
-use matching::Pick;
+use matching::Picks;
+use paths::Paths;
 use record::{Executions, Items, Note, Notes};
+use std::borrow::Cow;
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::Instant;
@@ -32,7 +34,6 @@ pub struct Session<'a> {
 struct Context<'s> {
     evaluation: &'s Rc<EvaluationContext>,
     history: Option<&'s dyn history::History>,
-    code: &'s [Result<lane::Program, IsolateError>],
     steps: bool,
     options: EvaluationOptions,
     host: Option<&'s Host>,
@@ -45,14 +46,11 @@ struct Context<'s> {
 pub(super) struct Frame<'a> {
     pub(super) data: Storage<'a>,
     vm: lane::Runner<'a>,
-    routing: Vec<Vec<scheduler::Route>>,
     members: Vec<demand::Members<'a>>,
     pub(super) errors: Vec<Option<Failure>>,
     pub(super) traces: Vec<Trace>,
     notes: Notes,
     children: Vec<Box<Frame<'a>>>,
-    indices: Vec<usize>,
-    visited: Vec<Vec<bool>>,
     origins: Vec<usize>,
     failed: usize,
 }
@@ -94,7 +92,6 @@ impl<'a> Session<'a> {
         let mut cx = Context {
             evaluation: &evaluation,
             history: None,
-            code: &self.plan.code,
             steps: self.plan.steps,
             options,
             host: self.plan.host.as_ref(),
@@ -169,14 +166,11 @@ impl<'a> Frame<'a> {
         Self {
             data: Storage::new(layout, 0),
             vm: lane::Runner::new(),
-            routing: vec![],
             members: vec![],
             errors: vec![],
             traces: vec![],
             notes: Notes::default(),
             children: vec![],
-            indices: vec![],
-            visited: vec![],
             origins: vec![],
             failed: 0,
         }
@@ -210,18 +204,45 @@ impl<'a> Frame<'a> {
             .pop()
             .unwrap_or_else(|| Box::new(Self::new(self.data.layout())))
     }
-    fn start_child(&mut self, n: usize, cx: &mut Context) {
-        self.reset(n, cx.options.trace);
+    /// The items of a list as rows, with the offsets and the row of each, and
+    /// the rows without a list. A record can stand for the only item.
+    fn open(
+        &mut self,
+        list: Slot,
+        item: Slot,
+        rows: &[usize],
+        single: bool,
+        cx: &mut Context,
+    ) -> (Box<Self>, Vec<usize>, Vec<usize>, Vec<(usize, Cell<'a>)>) {
+        let mut child = self.take_child();
+        let own = rows.iter().copied();
+        let (offsets, mut items, absent) = self.data.spread(list, own, &mut child.data);
+        let mut parents = Column::parents(&offsets, rows.iter().copied());
+        for (r, v) in absent.iter().filter(|(_, v)| single && v.is_record()) {
+            items.push(v.clone());
+            parents.push(*r)
+        }
+        child.start_child(self, &parents, cx);
+        child.data.adopt(item, items);
+        (child, offsets, parents, absent)
+    }
+    /// Take one row for each of these rows of the parent.
+    fn start_child(&mut self, parent: &Frame<'_>, rows: &[usize], cx: &mut Context) {
+        self.reset(rows.len(), cx.options.trace);
         self.instrument(cx);
+        self.origins.extend(rows.iter().map(|&r| parent.origin(r)))
     }
     fn origin(&self, row: usize) -> usize {
         self.origins.get(row).copied().unwrap_or(row)
     }
-    fn descend(&mut self, parent: &Frame<'_>, rows: impl Iterator<Item = usize>) {
-        self.origins.extend(rows.map(|r| parent.origin(r)))
-    }
     fn live(&self, row: usize) -> bool {
         self.errors[row].is_none()
+    }
+    fn lively<'r>(&self, mut rows: Cow<'r, [usize]>) -> Cow<'r, [usize]> {
+        if self.failed > 0 {
+            rows.to_mut().retain(|&r| self.live(r))
+        }
+        rows
     }
     fn fail(&mut self, row: usize, error: EvaluationError) {
         if self.live(row) {

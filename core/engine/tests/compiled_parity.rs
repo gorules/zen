@@ -394,6 +394,29 @@ async fn a_policy_leaves_the_values_of_its_caller_alone() {
 }
 
 #[tokio::test]
+async fn a_choice_for_the_items_of_a_list_needs_no_items() {
+    let customer = json!([
+        {"id": "l", "name": "companies", "type": "relationship", "target": "company", "optional": false, "array": true},
+        {"id": "m", "name": "limit", "type": "number"}
+    ]);
+    let company = json!([{"id": "v", "name": "rev", "type": "number"}]);
+    let models = [("customer", customer), ("company", company)];
+    let mut policy = Case::policy(&models, &[("customer.rate", "2")]);
+    let arms = json!([
+        {"id": "big", "condition": "company.rev > customer.limit", "value": "customer.rate"},
+        {"id": "small", "condition": "", "value": "0"}
+    ]);
+    let choice = json!({"id": "m", "type": "match", "props": {"data": {"key": "company.fee", "arms": arms}}});
+    policy["blocks"].as_array_mut().unwrap().push(choice);
+    let empty = json!({"customer": {"companies": [], "limit": 1}});
+    let rejected = json!({"customer": {"companies": [{"rev": 1}]}});
+    let rows = [empty.clone(), rejected, empty.clone()];
+    let case = Case::new(policy);
+    case.as_v1(&rows[..1], &[empty.clone()]).await;
+    case.answers(&rows, &[empty]).await;
+}
+
+#[tokio::test]
 async fn a_later_loop_knows_no_more_of_its_items_than_the_first() {
     let each = json!({
         "executionMode": "loop", "inputField": "items", "outputPath": "items",
@@ -429,4 +452,18 @@ async fn a_chain_over_an_input_without_fields_finds_what_its_nodes_add() {
     let expected = [json!({"a": 1, "k": 7, "p": 7}), json!({"a": 2, "p": 0})];
     let expected = [&expected[..], &[found.clone(), found]].concat();
     case.as_v1(&rows, &expected).await;
+}
+
+#[tokio::test]
+async fn history_lists_names_and_results_in_the_same_order() {
+    let fields = |list: Value| Case::node("n", "expressionNode", json!({ "expressions": list }));
+    let first = json!([{"id": "x", "key": "x", "value": "p + 1"}]);
+    let read = json!([{"id": "k", "key": "k", "value": "keys($nodes)"},
+        {"id": "v", "key": "v", "value": "values($nodes)"}]);
+    let mut nodes = vec![fields(first), fields(read)];
+    nodes[1]["id"] = json!("m");
+    nodes[1]["name"] = json!("m");
+    let expected = json!({"k": ["i", "n"], "v": [{"p": 1}, {"x": 2}]});
+    let case = Case::new(Case::chain(nodes));
+    case.answers(&[json!({"p": 1})], &[expected]).await;
 }

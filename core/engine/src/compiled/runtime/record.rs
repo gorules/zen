@@ -1,4 +1,3 @@
-use super::scheduler::Route;
 use super::*;
 use crate::compiled::trace::{Labels, Mark, Model};
 use crate::compiled::wire::{Delta, Json};
@@ -175,14 +174,14 @@ impl Node {
         out.push_str(path);
         out.push('}')
     }
-    fn rules(&self, data: &Storage, row: usize, pick: &Pick, out: &mut Json, one: bool) {
+    fn rules(&self, data: &Storage, row: usize, hits: &[usize], out: &mut Json, one: bool) {
         let (table, s) = self.table().expect("table");
         let input = |j: usize| data.observe(s.inputs[j].slot, row);
         let rule = |out: &mut Json, &i: &usize| self.model.rule(table, s, i, input, out);
         if one {
-            rule(out, &pick.hits[0])
+            rule(out, &hits[0])
         } else {
-            out.list(&pick.hits, rule)
+            out.list(hits, rule)
         }
     }
     fn steps<'s>(
@@ -269,19 +268,18 @@ impl<'a> Frame<'a> {
     pub(super) fn begin(
         &mut self,
         g: &Graph,
-        index: usize,
-        routes: &[Route],
-        trail: &mut [Option<usize>],
+        node: &Node,
+        paths: &Paths<Graph>,
         live: &[usize],
-    ) {
-        let node = &g.nodes[index];
+    ) -> Rc<std::cell::Cell<u64>> {
+        let time = Rc::default();
         for &r in live {
             let trace = &mut self.traces[r];
             trace.text.item().push_str(&node.model.labels().head);
-            trace.mark(Mark::Perf(0));
-            let last = trail[r].replace(index);
-            let from = (node.edges.iter()).filter(|e| routes[e.from.0].passes(e, r));
-            let mut from: SmallVec<[usize; 4]> = from.map(|e| e.from.0).collect();
+            trace.mark(Mark::Time(Rc::clone(&time)));
+            let last = paths.previous(r);
+            let from = paths.incoming(r).iter().map(|&k| node.edges[k].from.0);
+            let mut from: SmallVec<[usize; 4]> = from.collect();
             let sent = |i: usize| self.data.observe(g.nodes[i].output, r);
             while from.len() > 1 && sent(from[0]).same_source(&sent(from[1])) {
                 from.remove(0);
@@ -296,16 +294,10 @@ impl<'a> Frame<'a> {
                 out.push('}')
             }
         }
+        time
     }
 
-    pub(super) fn record(
-        &mut self,
-        node: &Node,
-        live: &[usize],
-        picks: &[Pick],
-        items: &[Items],
-        perf: u64,
-    ) {
+    pub(super) fn record(&mut self, node: &Node, live: &[usize], picks: &Picks, items: &[Items]) {
         let labels = node.model.labels();
         let notes = self.notes.take();
         let Self {
@@ -346,7 +338,6 @@ impl<'a> Frame<'a> {
         let record = node.given.is_none_or(|s| data.record_scope(s));
         for &r in live {
             let trace = &mut traces[r];
-            trace.time(perf);
             let failed = errors[r].is_some();
             let out = &mut trace.text;
             if let Some(e) = &errors[r] {
@@ -389,8 +380,7 @@ impl<'a> Frame<'a> {
                 Kind::OutputNode { .. } if !failed => out.push_str(",\"type\":\"output\""),
                 Kind::SwitchNode { .. } => {
                     out.push_str(",\"type\":\"switch\",\"branches\":");
-                    let hits = picks.get(r).map_or(&[][..], |p| &p.hits);
-                    out.list(hits, |out, &i| out.push_str(&labels.keys[i]))
+                    out.list(picks.hits(r), |out, &i| out.push_str(&labels.keys[i]))
                 }
                 Kind::FunctionNode { .. } => {
                     out.push_str(",\"type\":\"function\"");
@@ -416,11 +406,11 @@ impl<'a> Frame<'a> {
                 }
                 Kind::DecisionTableNode { content } if !node.looped() => {
                     let multiple = Model::multiple(content);
-                    let pick = picks.get(r).filter(|p| multiple || !p.hits.is_empty());
+                    let hits = picks.hits(r);
                     out.push_str(&labels.kind);
-                    if let Some(pick) = pick {
+                    if multiple && !failed || !hits.is_empty() {
                         out.key(if multiple { "rules" } else { "rule" });
-                        node.rules(data, r, pick, out, !multiple)
+                        node.rules(data, r, hits, out, !multiple)
                     }
                 }
                 Kind::CustomNode { .. } => {
@@ -442,7 +432,7 @@ impl<'a> Frame<'a> {
         rows: &[usize],
         offsets: &[usize],
         frame: &mut Self,
-        picks: &[Pick],
+        picks: &Picks,
     ) -> Vec<Items> {
         let labels = node.model.labels();
         let notes = frame.notes.take();
@@ -488,13 +478,11 @@ impl<'a> Frame<'a> {
                 }
             } else if let Some((table, _)) = node.table() {
                 out.push_str(&labels.kind);
-                let none = Pick::default();
-                let pick = |i: usize| picks.get(i).unwrap_or(&none);
-                let one = |i: usize| pick(i).hits.len() == 1;
+                let one = |i: usize| picks.hits(i).len() == 1;
                 let single = !Model::multiple(table) && range.clone().all(one);
                 out.key(if single { "rules" } else { "rulesPerItem" });
                 out.list(range, |out, i| {
-                    node.rules(&frame.data, i, pick(i), out, single)
+                    node.rules(&frame.data, i, picks.hits(i), out, single)
                 })
             } else {
                 trace.calls(&mut frame.traces[range])
@@ -515,10 +503,13 @@ struct Access {
 pub(super) struct Executions<'p, 's, 'a> {
     policy: &'p Policy,
     block: &'p Block,
-    picks: &'s [Pick],
+    picks: &'s Picks,
     notes: Notes,
     head: Json,
     fields: Vec<(&'p Target, Reader<'s, 'a>)>,
+    /// The quoted paths of the fields, and the order in which they sort.
+    paths: Vec<Box<str>>,
+    sorted: Vec<usize>,
     operands: Vec<(Reader<'s, 'a>, Option<bool>)>,
     known: ahash::HashMap<Facts, Access>,
 }
@@ -527,7 +518,7 @@ impl<'p, 's, 'a> Executions<'p, 's, 'a> {
         policy: &'p Policy,
         block: &'p Block,
         data: &'s Storage<'a>,
-        picks: &'s [Pick],
+        picks: &'s Picks,
         notes: Notes,
     ) -> Self {
         let (kind, targets): (_, Vec<_>) = match &block.op {
@@ -557,12 +548,18 @@ impl<'p, 's, 'a> Executions<'p, 's, 'a> {
             (reader, even.then_some(kinds != Kinds::MISSING))
         };
         let operands = block.operands.iter();
+        let paths = targets.iter().map(|t| Json::quoted(&Json::path(&t.path)));
+        let paths: Vec<_> = paths.collect();
+        let mut sorted: Vec<_> = (0..paths.len()).collect();
+        sorted.sort_by_key(|&j| &paths[j]);
         Self {
             policy,
             block,
             picks,
             notes,
             head,
+            sorted,
+            paths,
             fields: targets
                 .into_iter()
                 .map(|t| (t, data.reader(t.slot)))
@@ -588,10 +585,8 @@ impl<'p, 's, 'a> Executions<'p, 's, 'a> {
         let mut order: SmallVec<[usize; 8]> = (0..self.fields.len()).collect();
         if let Some(s) = self.switch() {
             order.sort_by_key(|&j| {
-                let mut cells = self.picks[i].cells.iter();
-                let cell = cells.find(|c| c.1 == j && s.cases[c.0].values[j].is_some());
-                cell.filter(|_| !s.outputs[j].collect)
-                    .map_or(usize::MAX, |c| c.0)
+                let first = s.winners(self.picks.hits(i), j).next();
+                first.filter(|_| !s.gathers(j)).unwrap_or(usize::MAX)
             })
         }
         order
@@ -607,7 +602,6 @@ impl<'p, 's, 'a> Executions<'p, 's, 'a> {
     }
     fn column(
         out: &mut Json,
-        key: &str,
         items: &[usize],
         mut write: impl FnMut(&mut Json, usize) -> bool,
     ) -> bool {
@@ -619,7 +613,6 @@ impl<'p, 's, 'a> Executions<'p, 's, 'a> {
             }
             present |= written
         };
-        out.key(key);
         match items {
             [i] => each(out, *i),
             _ => out.list(items, |out, &i| each(out, i)),
@@ -628,10 +621,10 @@ impl<'p, 's, 'a> Executions<'p, 's, 'a> {
     }
     fn table(&self, s: &Switch, items: &[usize], out: &mut Json) {
         let hits = |out: &mut Json, i: usize| {
-            out.integers(self.picks[i].hits.iter().copied());
+            out.integers(self.picks.hits(i).iter().copied());
             true
         };
-        Self::column(out, "rows", items, hits);
+        Self::column(out.key("rows"), items, hits);
         let rules = if s.inputs.is_empty() {
             0
         } else {
@@ -639,16 +632,14 @@ impl<'p, 's, 'a> Executions<'p, 's, 'a> {
         };
         out.key("ruleCount").integer(rules as u64);
         out.key("inputCount").integer(s.inputs.len() as u64);
-        let mut sorted: Vec<_> = (0..self.fields.len()).collect();
-        let paths: Vec<_> = self.fields.iter().map(|f| Json::path(&f.0.path)).collect();
-        sorted.sort_by_key(|&j| &paths[j]);
         let paths = |out: &mut Json, used: &dyn Fn(usize) -> bool| {
-            let used = sorted.iter().filter(|&&j| used(j));
-            out.list(used, |out, &j| out.string(&paths[j]))
+            let used = self.sorted.iter().filter(|&&j| used(j));
+            out.list(used, |out, &j| out.push_str(&self.paths[j]))
         };
         let failed = |out: &mut Json, i: usize| {
-            let mut failed = self.picks[i].failed.clone();
-            failed.sort_by_key(|f| f.0);
+            let mut failed = self.picks.failed(i).to_vec();
+            failed.sort_unstable();
+            failed.dedup();
             if failed.is_empty() {
                 return false;
             }
@@ -662,20 +653,22 @@ impl<'p, 's, 'a> Executions<'p, 's, 'a> {
         };
         let collects = s.outputs.iter().any(|o| o.collect);
         let evaluations = |out: &mut Json, i: usize| {
-            let Pick { hits, cells, .. } = &self.picks[i];
-            let direct = hits.len() == 1 && cells.len() == s.outputs.len() && !collects;
-            if hits.is_empty() || direct {
+            let hits = self.picks.hits(i);
+            let full = |&hit: &usize| s.cases[hit].values.iter().all(Option::is_some);
+            if hits.is_empty() || hits.len() == 1 && hits.iter().all(full) && !collects {
                 return false;
             }
-            out.list(hits, |out, &hit| paths(out, &|j| cells.contains(&(hit, j))));
+            out.list(hits, |out, &hit| {
+                paths(out, &|j| s.winners(hits, j).any(|i| i == hit))
+            });
             true
         };
         let collected = |out: &mut Json, i: usize| {
-            let cells = &self.picks[i].cells;
+            let hits = self.picks.hits(i);
             let used = |j: usize| {
                 let path = &s.outputs[j].target.path;
-                let same = |c: &(usize, usize)| s.outputs[c.1].target.path == *path;
-                s.outputs[j].collect && cells.iter().any(same)
+                let same = |c: (usize, usize)| s.outputs[c.1].target.path == *path;
+                s.outputs[j].collect && s.cells(hits).any(same)
             };
             let any = (0..s.outputs.len()).any(used);
             if any {
@@ -690,7 +683,7 @@ impl<'p, 's, 'a> Executions<'p, 's, 'a> {
         ];
         for (key, write) in optional {
             let start = out.len();
-            if !Self::column(out, key, items, write) {
+            if !Self::column(out.key(key), items, write) {
                 out.truncate(start)
             }
         }
@@ -698,7 +691,7 @@ impl<'p, 's, 'a> Executions<'p, 's, 'a> {
     fn access(&self, i: usize, present: &[usize]) -> Access {
         let mut reads: Vec<_> = self.block.needs.iter().map(|rd| &rd.path).collect();
         if let Some(s) = self.switch() {
-            reads.extend(self.picks[i].reads(s).map(|rd| &rd.path))
+            reads.extend(s.needs(self.picks.hits(i)).map(|rd| &rd.path))
         }
         reads.sort();
         reads.dedup();
@@ -750,7 +743,7 @@ impl<'p, 's, 'a> Executions<'p, 's, 'a> {
         let mut facts: Facts = present.map(|(j, _)| j).collect();
         if let Some(s) = self.switch() {
             facts.push(usize::MAX);
-            for &(i, j) in &self.picks[i].cells {
+            for (i, j) in s.cells(self.picks.hits(i)) {
                 if !s.cases[i].needs[j].is_empty() {
                     facts.extend([i, j])
                 }
@@ -789,7 +782,6 @@ impl<'p, 's, 'a> Executions<'p, 's, 'a> {
     ) {
         let first = items[0];
         let many = items.len() > 1;
-        trace.mark(Mark::Execution);
         let out = &mut trace.text;
         out.item().push_str(&self.head);
         if let Some(path) = member {
@@ -804,36 +796,34 @@ impl<'p, 's, 'a> Executions<'p, 's, 'a> {
                 out.key("items").integers(items.iter().map(|i| i - all[0]))
             }
         }
-        let conditions = |out: &mut Json, i: usize| {
-            out.list(&self.picks[i].conditions, |out, flag| {
-                out.encoded(&Cell::Bool(*flag))
+        let conditions = |out: &mut Json, count: usize| {
+            Self::column(out, items, |out, i| {
+                let failed = |at| self.picks.failed(i).contains(&(at, 0));
+                out.list(0..count, |out, at| out.encoded(&Cell::Bool(!failed(at))));
+                true
             });
-            true
         };
         match &self.block.op {
-            Op::Assert(..) => {
-                Self::column(out, "conditions", items, conditions);
-            }
-            Op::Switch(s) if s.mode == Mode::Match => {
-                Self::column(out, "arms", items, conditions);
-            }
+            Op::Assert(_, list) => conditions(out.key("conditions"), list.len()),
+            Op::Switch(s) if s.mode == Mode::Match => conditions(out.key("arms"), s.cases.len()),
             Op::Switch(s) => self.table(s, items, out),
             _ => {}
         }
         let shared = !self.policy.written.is_empty();
-        let held = &mut trace.held;
+        let marks = &mut trace.marks;
         let mut result = |out: &mut Json, key: &str, j: usize| {
             let nested = |&i: &usize| {
                 let v = self.result(i, j);
                 v.is_record() || v.list_len().is_some()
             };
+            out.item().push_str(key);
+            out.push(':');
             if shared && items.iter().any(nested) {
-                out.key(key);
                 let values = items.iter().map(|&i| self.result(i, j).materialize());
-                held.push((out.len(), values.collect()));
+                marks.push((out.len(), Mark::Held(values.collect())));
                 return;
             }
-            Self::column(out, key, items, |out, i| {
+            Self::column(out, items, |out, i| {
                 out.encoded(&self.result(i, j));
                 true
             });
@@ -842,13 +832,13 @@ impl<'p, 's, 'a> Executions<'p, 's, 'a> {
             [] => {}
             [j] => {
                 out.key("writes").push('{');
-                result(out, &Json::path(&self.fields[*j].0.path), *j);
+                result(out, &self.paths[*j], *j);
                 out.push('}')
             }
             order => out.key("writes").list(order, |out, &j| {
                 out.push('{');
-                out.key("path").string(&Json::path(&self.fields[j].0.path));
-                result(out, if many { "values" } else { "value" }, j);
+                out.key("path").push_str(&self.paths[j]);
+                result(out, if many { "\"values\"" } else { "\"value\"" }, j);
                 out.push('}')
             }),
         }
@@ -861,12 +851,7 @@ impl<'p, 's, 'a> Executions<'p, 's, 'a> {
         if !access.text.is_empty() {
             out.item().push_str(&access.text)
         }
-        if !access.reads {
-            trace.mark(Mark::Reads)
-        }
-        if !access.operands {
-            trace.mark(Mark::Operands)
-        }
+        trace.mark(Mark::Execution([!access.reads, !access.operands]));
         trace.text.push('}')
     }
 }

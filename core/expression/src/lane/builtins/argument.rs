@@ -1,7 +1,8 @@
 use super::Fail;
 use crate::context::{Instant, Timezone};
+use crate::lane::compiler::Read;
 use crate::lane::kernels::Numbers;
-use crate::lane::{Column, EvaluationContext, Slot, ValueRef as Cell, View};
+use crate::lane::{Column, EvaluationContext, ValueRef as Cell, View};
 use crate::variable::DynamicVariable;
 use crate::variable::Symbol;
 use crate::vm::date::{system_timezone, utc_now, Duration, DurationUnit, VmDate};
@@ -62,7 +63,7 @@ impl Env<'_> {
 }
 
 pub(in crate::lane) trait Rows {
-    fn cell(&self, slot: Slot, row: usize) -> Cell<'_>;
+    fn cell(&self, s: Read, row: usize) -> Cell<'_>;
 }
 
 #[derive(Clone, Copy)]
@@ -71,7 +72,7 @@ pub(in crate::lane) enum Input<'v> {
     Dates(&'v [VmDate]),
     Column(Column<'v>),
     View(View<'v, 'v>),
-    Rows(&'v dyn Rows, Slot),
+    Rows(&'v dyn Rows, Read),
     /// The items of filtered lists, the offsets and the rows of the items.
     Picked(View<'v, 'v>, &'v [usize], &'v [usize]),
     Spread(&'v [Input<'v>]),

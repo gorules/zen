@@ -22,16 +22,8 @@ pub(in crate::compiled) enum Hit {
     Case(usize),
     Undecided,
 }
-impl Hit {
-    pub fn case(self) -> Option<usize> {
-        match self {
-            Self::Case(i) => Some(i),
-            _ => None,
-        }
-    }
-}
 impl Verdicts {
-    pub fn words(&self, i: usize) -> &[(u64, u64)] {
+    fn words(&self, i: usize) -> &[(u64, u64)] {
         &self.words[i * self.width..(i + 1) * self.width]
     }
     pub fn exact(&self, i: usize) -> bool {
@@ -105,15 +97,37 @@ impl Dispatch {
         }
         (Cow::Borrowed(grid), cells)
     }
+    /// The cases a row can still hit, and whether no test of them is left.
+    pub fn open<'v>(
+        &'v self,
+        verdicts: &'v Verdicts,
+        i: usize,
+        whole: bool,
+    ) -> impl Iterator<Item = (usize, bool)> + 'v {
+        let words = verdicts.words(i).iter().zip(&self.residual).enumerate();
+        let cases = words.flat_map(move |(w, (&(live, open), residual))| {
+            let live = if whole { !0 } else { live };
+            Bits(live).map(move |bit| (w * 64 + bit, !whole && (open | residual) >> bit & 1 == 0))
+        });
+        cases.take_while(|&(case, _)| case < self.settled.len())
+    }
 }
+struct Bits(u64);
+impl Iterator for Bits {
+    type Item = usize;
+    fn next(&mut self) -> Option<usize> {
+        let bit = self.0.trailing_zeros() as usize;
+        self.0 &= self.0.checked_sub(1)?;
+        Some(bit)
+    }
+}
+/// A field, and the slot whose records make what it is read from one, or the
+/// input which has to be evaluated for it.
 #[derive(Clone, Copy, PartialEq)]
-pub(in crate::compiled) enum Subject {
-    /// A field, and the slot whose records make what it is read from one.
-    Slot {
-        slot: Slot,
-        root: Option<Slot>,
-    },
-    Input(usize),
+pub(in crate::compiled) struct Subject {
+    pub slot: Slot,
+    pub root: Option<Slot>,
+    pub input: Option<usize>,
 }
 pub(in crate::compiled) struct Address {
     pub subject: Subject,
@@ -142,7 +156,7 @@ pub(in crate::compiled) struct Classes {
     integers: Option<Vec<i64>>,
 }
 impl Classes {
-    const NULL: usize = 0;
+    pub const NULL: usize = 0;
     const FLAGS: usize = 1;
     const RECORD: usize = 3;
     const TEXT: usize = 4;
@@ -159,6 +173,9 @@ impl Classes {
             None => self.numbers.binary_search(&n.into()),
         })
     }
+    pub fn number(&self, n: &Decimal) -> usize {
+        self.rank(self.numbers.binary_search(n))
+    }
     pub fn text(&self, text: &str) -> usize {
         self.texts.get(text).copied().unwrap_or(Self::TEXT)
     }
@@ -166,7 +183,7 @@ impl Classes {
         match v {
             Cell::Missing | Cell::Null => Self::NULL,
             Cell::Bool(b) => Self::FLAGS + *b as usize,
-            Cell::Number(n) => self.rank(self.numbers.binary_search(n)),
+            Cell::Number(n) => self.number(n),
             Cell::Dynamic(_) => Self::OPEN,
             v => match v.text() {
                 Some(text) => self.text(text),
@@ -214,6 +231,11 @@ impl Address {
             let mark = marks.next_if(|mark| mark.word == word);
             mark.map_or((*untested, 0), |mark| (mark.pass, mark.open))
         })
+    }
+    /// The cases with a test that this class does not pass.
+    pub fn failed(&self, class: usize) -> impl Iterator<Item = usize> + '_ {
+        let sets = self.sets(class).enumerate();
+        sets.flat_map(|(w, (pass, _))| Bits(!pass).map(move |bit| w * 64 + bit))
     }
     fn build(subject: Subject, column: usize, rules: &[Rule], cases: usize) -> Self {
         let mut classes = Classes::default();
@@ -290,7 +312,7 @@ impl Address {
 impl Compiler {
     pub(super) fn optimize(&self, op: &mut Op) {
         let Op::Switch(s) = op else { return };
-        if s.reference.is_some() || s.expressions().any(|e| e.draws) {
+        if s.reference.is_some() || s.expressions().any(|e| e.draws()) {
             return;
         }
         let strict = matches!(s.mode, Mode::Fields | Mode::Match);
@@ -331,7 +353,7 @@ impl Compiler {
             return;
         }
         addresses.sort_by_key(|(_, column, _)| *column);
-        let constant = |e: &Expr| e.literal(&self.code).is_some();
+        let constant = |e: &Expr| e.literal().is_some();
         let settled = |c: &Case| {
             !matches!(s.mode, Mode::First | Mode::Collect)
                 || c.values.iter().flatten().all(constant)
@@ -365,7 +387,7 @@ impl Compiler {
                 let slot = field.target.slot;
                 e.records.is_some()
                     || e.reads_context
-                    || (e.reads(&self.code))
+                    || e.reads()
                         .any(|r| r == slot || within(r, slot) || within(slot, r))
             })
         };
@@ -373,31 +395,31 @@ impl Compiler {
         cells.any(|(j, e)| e.as_ref().is_some_and(|e| sees(e, j)))
     }
     fn addressed<'v>(
-        &'v self,
+        &self,
         input: Option<&Input>,
         column: usize,
-        test: &Expr,
+        test: &'v Expr,
     ) -> Option<Vec<(Subject, &'v lane::Test)>> {
         if test.records.is_some() {
             return None;
         }
-        let map = test.linked.as_ref().ok()?;
-        let tests = self.code[test.id.0].as_ref().ok()?.facts.tests.as_ref()?;
+        let program = test.program.as_ref().ok()?;
+        let tests = program.facts.tests.as_ref()?;
         let field = input.and_then(|f| Some((f.slot, f.source.as_ref()?)));
         let locate = |slot: Slot| match field {
-            Some((own, e)) if map[slot] == own => {
-                let links = e.linked.as_ref().ok()?;
-                Some(match e.projection.filter(|_| e.records.is_none()) {
-                    Some(slot) => Subject::Slot {
-                        slot,
-                        root: links.record,
-                    },
-                    None => Subject::Input(column),
+            Some((own, e)) if slot == own => {
+                let root = e.program.as_ref().ok()?.record;
+                let read = e.projection();
+                Some(Subject {
+                    slot: read.unwrap_or(own),
+                    root: root.filter(|_| read.is_some()),
+                    input: read.is_none().then_some(column),
                 })
             }
-            _ => Some(Subject::Slot {
-                slot: map[slot],
-                root: map.record,
+            _ => Some(Subject {
+                slot,
+                root: program.record,
+                input: None,
             }),
         };
         (tests.iter())

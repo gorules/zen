@@ -8,6 +8,7 @@ use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::ops::RangeBounds;
 use zen_types::view::{Slot, ValueRef};
 
+/// Fields are only known to programs which work on slots.
 #[derive(Default)]
 pub struct Facts {
     pub literal: Option<Literal>,
@@ -98,7 +99,8 @@ impl<'a> Compiler<'a> {
         })
     }
     fn field(&mut self, n: &'a Node<'a>) -> Option<Slot> {
-        self.path(Self::inner(n)).map(|(s, _)| s)
+        let (_, path, _) = self.path(Self::inner(n))?;
+        Some(self.scope.as_mut()?.slot(&path))
     }
     fn number(n: &'a Node<'a>) -> Option<Decimal> {
         let (n, negative) = match Self::inner(n) {

@@ -1,12 +1,14 @@
+mod support;
+
 use serde_json::json;
+use support::Place;
 use zen_expression::lane::rows::{ByRow, BySlot};
 use zen_expression::{compile_expression, lane::*};
 
 #[test]
 fn linked_selection_and_conditional_publication() {
-    let code = Program::standard("sum(map(items, #.n)) + prior").unwrap();
     let mut slots = Slots::new();
-    let map = slots.link(code.slots());
+    let code = Place(&mut slots, Slot::ROOT).standard("sum(map(items, #.n)) + prior");
     let prior = slots.intern("prior");
     let items = slots.intern("items");
     let child = Columns::new(3).with("n", Column::I64(&[1, 2, 3]));
@@ -16,10 +18,10 @@ fn linked_selection_and_conditional_publication() {
     store.bind(prior, Column::I64(&[1, 2, 3]));
     let mut runner = Runner::new();
     let mut out = Output::new();
-    runner.run(&code.link(&map, &store), &mut out);
+    runner.run(&code.link(&store), &mut out);
     assert_eq!(out.at(1).materialize().to_string(), "2");
     let rows = [2, 0, 2];
-    runner.run(&code.link(&map, &store).select(&rows), &mut out);
+    runner.run(&code.link(&store).select(&rows), &mut out);
     assert!(runner.failed_rows().is_empty());
     store.publish_selected(prior, &rows, &out);
     for (i, v) in [4, 2, 6].iter().enumerate() {
@@ -70,13 +72,13 @@ fn composed_selection_and_dictionary_predicates() {
         let stats = vm.diagnostics().unwrap();
         assert_eq!(stats.scalar_cells, 0);
         let mut slots = Slots::new();
-        let mapping = slots.link(p.slots());
+        let linked = Place(&mut slots, Slot::ROOT).standard(src);
         let mut vm = Runner::new();
         vm.enable_diagnostics(true);
         let mut out = Output::new();
         let mut data = Storage::new(&slots, view.len());
         data.bind_view(Slot::ROOT, view);
-        vm.run(&p.link(&mapping, &data).select(&[1, 3, 0, 2, 3]), &mut out);
+        vm.run(&linked.link(&data).select(&[1, 3, 0, 2, 3]), &mut out);
         for (i, j) in [1, 3, 0, 2, 3].into_iter().enumerate() {
             assert!(matches!(out.at(i),ValueRef::Bool(b) if b==flags[j]))
         }
@@ -294,9 +296,8 @@ fn nested_result_checks_list_presence_without_reading_items() {
 
 #[test]
 fn mapped_parent_columns_keep_numeric_execution_and_selection_order() {
-    let program = Program::standard("base + 2").unwrap();
     let mut slots = Slots::new();
-    let map = slots.link(program.slots());
+    let program = Place(&mut slots, Slot::ROOT).standard("base + 2");
     let base = slots.intern("base");
     let list = slots.scope();
     let item = slots.scope();
@@ -312,10 +313,10 @@ fn mapped_parent_columns_keep_numeric_execution_and_selection_order() {
     let mut runner = Runner::new();
     let mut out = Output::new();
     runner.enable_diagnostics(true);
-    runner.run(&program.link(&map, items), &mut out);
+    runner.run(&program.link(items), &mut out);
     assert!(matches!(out.column(), Column::I64(v) if v == [6,11,11,6]));
     assert_eq!(runner.diagnostics().unwrap().scalar_cells, 0);
-    runner.run(&program.link(&map, items).select(&[1, 0, 1]), &mut out);
+    runner.run(&program.link(items).select(&[1, 0, 1]), &mut out);
     assert!(matches!(out.column(), Column::I64(v) if v == [11,6,11]));
     assert_eq!(runner.diagnostics().unwrap().scalar_cells, 0);
 }
@@ -362,9 +363,8 @@ fn collection_buffers_cross_registers_and_resets() {
 
 #[test]
 fn sparse_linked_lists_keep_empty_and_absent_parents_separate() {
-    let p = Program::standard("sum(map(xs, # + 1))").unwrap();
     let mut slots = Slots::new();
-    let map = slots.link(p.slots());
+    let p = Place(&mut slots, Slot::ROOT).standard("sum(map(xs, # + 1))");
     let s = slots.intern("xs");
     let item = slots.scope();
     let mut data = Storage::new(&slots, 5);
@@ -375,7 +375,7 @@ fn sparse_linked_lists_keep_empty_and_absent_parents_separate() {
     let mut vm = Runner::new();
     vm.enable_diagnostics(true);
     let mut out = Output::new();
-    vm.run(&p.link(&map, &data).select(&[3, 1, 2, 4, 0, 3]), &mut out);
+    vm.run(&p.link(&data).select(&[3, 1, 2, 4, 0, 3]), &mut out);
     assert_eq!(vm.diagnostics().unwrap().scalar_cells, 0);
     assert_eq!(vm.failed_rows(), [1, 3]);
     for (i, x) in [(0, 10), (2, 0), (4, 7), (5, 10)] {
@@ -526,9 +526,8 @@ fn neighbouring_rows_draw_independently() {
 
 #[test]
 fn nested_loops_ignore_unused_items_of_a_longer_buffer() {
-    let code = Program::standard("map(items, sum(map(items, #.n)))").unwrap();
     let mut slots = Slots::new();
-    let map = slots.link(code.slots());
+    let code = Place(&mut slots, Slot::ROOT).standard("map(items, sum(map(items, #.n)))");
     let items = slots.intern("items");
     let item = slots.scope();
     let number = slots.field(item, "n");
@@ -537,16 +536,15 @@ fn nested_loops_ignore_unused_items_of_a_longer_buffer() {
     let mut data = Storage::new(&slots, 2);
     data.publish_list(items, vec![0, 1, 3], &mut child, item);
     let mut out = Output::new();
-    Runner::new().run(&code.link(&map, &data), &mut out);
+    Runner::new().run(&code.link(&data), &mut out);
     let rows = [0, 1].map(|i| out.at(i).materialize().to_string());
     assert_eq!(rows, ["[1]", "[5,5]"]);
 }
 
 #[test]
 fn grouped_items_must_fill_their_offsets() {
-    let code = Program::standard("map(items, sum(map(items, #)))").unwrap();
     let mut slots = Slots::new();
-    let map = slots.link(code.slots());
+    let code = Place(&mut slots, Slot::ROOT).standard("map(items, sum(map(items, #)))");
     let items = slots.intern("items");
     for (offsets, expected) in [
         ([0, 2, 5], ["[3,3]", "[12,12,12]"]),
@@ -564,7 +562,7 @@ fn grouped_items_must_fill_their_offsets() {
         whole.set(items, lists());
         for data in [&data, &whole] {
             let mut out = Output::new();
-            Runner::new().run(&code.link(&map, data), &mut out);
+            Runner::new().run(&code.link(data), &mut out);
             let rows = [0, 1].map(|i| out.at(i).materialize().to_string());
             assert_eq!(rows, expected, "{offsets:?}");
         }

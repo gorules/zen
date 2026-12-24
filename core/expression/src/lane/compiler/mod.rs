@@ -1,5 +1,5 @@
 use super::builtins::Call;
-use super::{Key, Slot, Slots, Step, ValueRef as Cell};
+use super::{Key, Slot, Step, ValueRef as Cell};
 mod facts;
 mod names;
 use crate::compiler::CompilerError as Error;
@@ -58,39 +58,89 @@ impl<'a> From<&'a Literal> for Cell<'a> {
     }
 }
 
+/// Gives the names of an expression their slots.
+pub trait Names {
+    fn root(&self) -> Slot {
+        Slot::ROOT
+    }
+    /// The root is a record on every row where this slot is one, or on all
+    /// rows without it.
+    fn record(&self) -> Option<Slot> {
+        Some(self.root())
+    }
+    fn slot(&mut self, path: &[Step]) -> Slot;
+}
+
+/// What an expression reads from outside, by its number in the program.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Read(u32);
+impl Read {
+    pub fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+/// A path starts at the item of a loop, by the number of loops around it.
+/// Outside of them it starts at the input, and is only kept for all of it, or
+/// if the program was compiled without slots.
+#[derive(Debug)]
+pub(super) enum Source {
+    Slot(Slot),
+    Path(usize, Vec<Step>),
+}
+impl Source {
+    pub fn depth(&self) -> usize {
+        match self {
+            Self::Slot(_) => 0,
+            Self::Path(depth, _) => *depth,
+        }
+    }
+}
+
 pub struct Program {
     pub facts: Facts,
+    pub root: Slot,
+    pub record: Option<Slot>,
     /// The source of each step, and whether a loop repeats it.
     pub(super) steps: Vec<(std::sync::Arc<str>, bool)>,
     pub(super) body: Block,
     pub(super) count: usize,
-    pub(super) dollar: Option<Slot>,
+    pub(super) dollar: Option<Read>,
     pub(super) draws: bool,
     pub(super) in_turn: bool,
     pub(super) clock: bool,
-    slots: Slots,
-    reads: Vec<Slot>,
+    pub(super) sources: Vec<Source>,
 }
 
 impl Program {
     pub fn standard(source: &str) -> Result<Self, IsolateError> {
-        Self::compile(source, ExpressionKind::Standard)
+        Self::build(source, ExpressionKind::Standard, false, None)
     }
     pub fn unary(source: &str) -> Result<Self, IsolateError> {
-        Self::compile(source, ExpressionKind::Unary)
+        Self::build(source, ExpressionKind::Unary, false, None)
     }
-    pub fn compile(source: &str, kind: ExpressionKind) -> Result<Self, IsolateError> {
-        Self::build(source, kind, false)
+    /// Work on the slots of a layout, which other programs share.
+    pub fn linked(
+        source: &str,
+        kind: ExpressionKind,
+        steps: bool,
+        names: &mut dyn Names,
+    ) -> Result<Self, IsolateError> {
+        Self::build(source, kind, steps, Some(names))
     }
     /// Preserve instruction locations for optional observation of the
     /// intermediate results actually produced by a graph assignment.
     pub fn standard_with_steps(source: &str) -> Result<Self, IsolateError> {
-        Self::build(source, ExpressionKind::Standard, true)
+        Self::build(source, ExpressionKind::Standard, true, None)
     }
     pub fn has_steps(&self) -> bool {
         !self.steps.is_empty()
     }
-    fn build(source: &str, kind: ExpressionKind, steps: bool) -> Result<Self, IsolateError> {
+    fn build(
+        source: &str,
+        kind: ExpressionKind,
+        steps: bool,
+        scope: Option<&mut dyn Names>,
+    ) -> Result<Self, IsolateError> {
         let arena = Bump::new();
         let mut lexer = Lexer::new();
         let tokens = lexer.tokenize(&arena, source)?;
@@ -109,17 +159,16 @@ impl Program {
             source,
             root: Some(parsed.root),
             metadata: parsed.metadata,
+            scope: scope.map(|names| names as _),
             ..Default::default()
         };
         let dollar = if kind == ExpressionKind::Unary {
-            let slot = c.slots.intern("$");
-            c.reads.push(slot);
-            Some(slot)
+            Some(c.source(0, vec![Step::Field("$".into())]))
         } else {
             None
         };
         c.assigns = !c.written(parsed.root).is_empty();
-        c.whole = c.assigns && c.mentions(Slot::ROOT, parsed.root) > 0;
+        c.whole = c.assigns && c.mentions(&None, parsed.root) > 0;
         let mut code = Vec::new();
         let result = c.node(parsed.root, &mut code)?;
         let mut body = Block { code, result };
@@ -130,25 +179,43 @@ impl Program {
             last.step = 0
         }
         let facts = c.facts(parsed.root, dollar.is_some());
+        let sources = c.sources();
+        let root = c.scope.as_ref().map_or(Slot::ROOT, |names| names.root());
+        let record = c.scope.as_ref().and_then(|names| names.record());
         Ok(Self {
             facts,
+            root,
+            record,
+            sources,
             steps: c.steps,
             body,
             dollar,
             count: c.peak,
-            slots: c.slots,
-            reads: c.reads,
             draws: c.draws > 0,
             in_turn: c.in_turn,
             clock: c.clock,
         })
     }
-    pub fn slots(&self) -> &Slots {
-        &self.slots
-    }
     /// The slots read at known addresses, in evaluation order.
     pub fn reads(&self) -> impl Iterator<Item = Slot> + '_ {
-        self.reads.iter().copied()
+        self.sources.iter().filter_map(|source| match source {
+            Source::Slot(slot) => Some(*slot),
+            Source::Path(0, _) => Some(self.root),
+            Source::Path(..) => None,
+        })
+    }
+    /// Does it read all of its input?
+    pub fn whole(&self) -> bool {
+        self.sources
+            .iter()
+            .any(|s| matches!(s, Source::Path(0, path) if path.is_empty()))
+    }
+    /// What loops read of their items.
+    pub fn items(&self) -> impl Iterator<Item = &[Step]> {
+        self.sources.iter().filter_map(|source| match source {
+            Source::Path(1.., path) => Some(&path[..]),
+            _ => None,
+        })
     }
     pub fn is_unary(&self) -> bool {
         self.dollar.is_some()
@@ -190,7 +257,6 @@ pub(super) enum Lookup {
 pub(super) struct Iteration {
     pub input: Reg,
     pub kind: Loop,
-    pub scope: Slot,
     pub body: Block,
     pub sum: bool,
     /// Registers of an item, filled from registers around the loop.
@@ -209,7 +275,7 @@ pub(super) struct Carry {
 
 pub(super) enum Op {
     Literal(Literal),
-    Read(Slot, Lookup),
+    Read(Read, Lookup),
     PointerError,
     Fetch(Reg, Reg),
     Neg(Reg),
@@ -270,13 +336,14 @@ struct Compiler<'a> {
         >,
     >,
     steps: Vec<(std::sync::Arc<str>, bool)>,
-    slots: Slots,
-    reads: Vec<Slot>,
-    scopes: Vec<(Slot, Option<&'a str>)>,
+    scope: Option<&'a mut (dyn Names + 'a)>,
+    paths: Vec<(usize, Vec<Step>)>,
+    /// The names of the items of the loops around.
+    scopes: Vec<Option<&'a str>>,
     root: Option<&'a Node<'a>>,
     names: Name,
     /// What names hold when an item starts, and whether an item reads that.
-    starts: Vec<(Reg, Slot, bool)>,
+    starts: Vec<(Reg, Option<Step>, bool)>,
     lifts: Vec<Vec<(Reg, Reg)>>,
     assigns: bool,
     whole: bool,
@@ -302,15 +369,30 @@ impl<'a> Compiler<'a> {
         self.steps.push((text.into(), !self.scopes.is_empty()));
         id
     }
-    fn scope(&self) -> Slot {
-        self.scopes.last().map_or(Slot::ROOT, |s| s.0)
+    fn alias(&self, name: &str) -> Option<usize> {
+        let found = self.scopes.iter().rposition(|a| *a == Some(name));
+        found.map(|i| i + 1)
     }
-    fn alias(&self, name: &str) -> Option<Slot> {
-        self.scopes
-            .iter()
-            .rev()
-            .find(|(_, a)| *a == Some(name))
-            .map(|s| s.0)
+    fn source(&mut self, depth: usize, path: Vec<Step>) -> Read {
+        let key = (depth, path);
+        let known = self.paths.iter().position(|p| *p == key);
+        Read(known.unwrap_or_else(|| {
+            self.paths.push(key);
+            self.paths.len() - 1
+        }) as u32)
+    }
+    fn sources(&mut self) -> Vec<Source> {
+        let place = |(depth, path): (usize, Vec<Step>)| match &mut self.scope {
+            Some(names) if depth == 0 && !path.is_empty() => Source::Slot(names.slot(&path)),
+            _ => Source::Path(depth, path),
+        };
+        std::mem::take(&mut self.paths)
+            .into_iter()
+            .map(place)
+            .collect()
+    }
+    fn keys(name: &str) -> Vec<Step> {
+        name.split('.').map(|key| Step::Field(key.into())).collect()
     }
     fn block(&mut self, node: &'a Node<'a>) -> Result<Block, Error> {
         let mark = self.next;
@@ -340,22 +422,24 @@ impl<'a> Compiler<'a> {
         dst
     }
     #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
-    fn path(&mut self, n: &'a Node<'a>) -> Option<(Slot, Lookup)> {
+    fn path(&self, n: &'a Node<'a>) -> Option<(usize, Vec<Step>, Lookup)> {
         match n {
-            Node::Root => Some((Slot::ROOT, Lookup::Original)),
-            Node::Identifier(name) => Some((
-                self.alias(name).unwrap_or_else(|| self.slots.intern(name)),
-                Lookup::Env,
-            )),
-            Node::Pointer if !self.scopes.is_empty() => Some((self.scope(), Lookup::Env)),
+            Node::Root => Some((0, vec![], Lookup::Original)),
+            Node::Identifier(name) => Some(match self.alias(name) {
+                Some(depth) => (depth, vec![], Lookup::Env),
+                None => (0, Self::keys(name), Lookup::Env),
+            }),
+            Node::Pointer if !self.scopes.is_empty() => {
+                Some((self.scopes.len(), vec![], Lookup::Env))
+            }
             Node::Member { node, property } => {
-                let (p, mode) = self.path(node)?;
-                let s = match property {
-                    Node::String(k) => self.slots.field(p, k),
-                    Node::Number(n) => self.slots.element(p, n.to_u32()? as usize),
+                let (depth, mut path, mode) = self.path(node)?;
+                path.push(match property {
+                    Node::String(k) => Step::Field((*k).into()),
+                    Node::Number(n) => Step::Index(n.to_u32()? as usize),
                     _ => return None,
-                };
-                Some((s, mode))
+                });
+                Some((depth, path, mode))
             }
             _ => None,
         }
@@ -402,14 +486,14 @@ impl<'a> Compiler<'a> {
             }
             Node::Pointer if self.scopes.is_empty() => Op::PointerError,
             Node::Member { .. } | Node::Root | Node::Identifier(_) | Node::Pointer => {
-                if let Some((s, mut mode)) = self.path(n) {
+                if let Some((depth, path, mut mode)) = self.path(n) {
                     if matches!(n, Node::Root) {
                         mode = Lookup::Env
                     }
                     if matches!(n,Node::Identifier(k) if self.alias(k).is_none()) {
                         mode = Lookup::Identifier
                     }
-                    let op = self.read(s, mode, code);
+                    let op = self.read(depth, path, mode, code);
                     // Adjacent reads of the same live sibling need one load,
                     // unless an assignment stands between them.
                     if let Some(Instruction {
@@ -421,8 +505,8 @@ impl<'a> Compiler<'a> {
                         let text = |step: u32| self.steps.get((step as usize).wrapping_sub(1));
                         let same = match (&op, last) {
                             _ if step > 0 => text(step) == text(*noted),
-                            (Op::Read(s, mode), Op::Read(slot, lookup)) => {
-                                slot == s && lookup == mode
+                            (Op::Read(s, mode), Op::Read(other, lookup)) => {
+                                other == s && lookup == mode
                             }
                             _ => false,
                         } && !self.names.holds(*prev);

@@ -78,7 +78,7 @@ impl<'a> Runner<'a> {
                 }
                 (&run.offsets[..], Selection::Indices(&run.picks))
             };
-            let items = b.items(lists.items().reader(), picks, it.scope);
+            let items = b.items(lists.items().reader(), picks);
             let items = Items {
                 bound: &items.within(b, offsets),
                 offsets,
@@ -97,7 +97,7 @@ impl<'a> Runner<'a> {
                 }
                 run.offsets.push(values.len());
             }
-            let items = b.items(Reader::from(&run.items), Selection::All, it.scope);
+            let items = b.items(Reader::from(&run.items), Selection::All);
             let items = Items {
                 bound: &items.within(b, &run.offsets),
                 offsets: &run.offsets,
@@ -346,7 +346,7 @@ impl<'a> Runner<'a> {
             }
             (Loop::Filter, None) => totals
                 .lists(&kept.offsets)
-                .collect_typed(kept.rows.len(), |i| bound.direct(it.scope, kept.rows[i])),
+                .collect_typed(kept.rows.len(), |i| bound.item(kept.rows[i])),
             (kind, _) => totals.booleans().extend(counts.iter().map(|&n| match kind {
                 Loop::Some => n > 0,
                 Loop::One => n == 1,

@@ -279,52 +279,25 @@ impl Program {
         let mut pools: Vec<_> = references.iter().map(|r| r.target.clone()).collect();
         pools.sort();
         pools.dedup();
-        // Guarded writers count even if only a subset of rows will need
-        // them. Keep the visited mask across phases so each runs once.
-        let span = if compiler.effects == 0 {
-            Span::default()
-        } else {
-            let mut seen = vec![false; blocks.len()];
-            Span::plan(roots.iter().map(|&root| {
-                let mut pending = vec![root];
-                let mut count = 0;
-                seen.fill(false);
-                while let Some(id) = pending.pop() {
-                    if std::mem::replace(&mut seen[id.0], true) {
-                        continue;
-                    }
-                    let b = &blocks[id.0];
-                    count += b.effects;
-                    pending.extend(b.needs.iter().flat_map(|read| &read.writers));
-                    if let Op::Switch(s) = &b.op {
-                        pending.extend(
-                            s.cases
-                                .iter()
-                                .flat_map(|case| case.needs.iter().flatten())
-                                .flat_map(|read| &read.writers),
-                        );
-                    }
-                }
-                (count, count > 1)
-            }))
-        };
-        let body = Body::Policy(Policy {
-            span,
+        let mut policy = Policy {
             entry: key.into(),
             schema,
             goals,
             required,
             asked,
             roots,
+            ranks: vec![0; blocks.len()],
             blocks,
+            courses: Default::default(),
             lists,
             written,
             pools,
             references,
-        });
+        };
+        policy.arrange();
         Ok(Self {
-            body,
-            code: compiler.code,
+            body: Body::Policy(policy),
+            expressions: compiler.code.len(),
             sites: compiler.sites,
             modules: 0,
             slots: compiler.slots,
@@ -374,7 +347,7 @@ impl Demand<'_> {
 
 impl Switch {
     fn share(&mut self) {
-        if self.chained || self.values().any(|e| e.draws) {
+        if self.chained || self.values().any(|e| e.draws()) {
             return;
         }
         let mut seen = HashMap::default();
@@ -417,9 +390,7 @@ impl Compiler {
         for target in op.targets() {
             target.slot = self.rebase(list.item, list.entity, target.slot);
         }
-        let reads: Vec<_> = (op.expressions())
-            .flat_map(|e| e.reads(&self.code))
-            .collect();
+        let reads: Vec<_> = (op.expressions()).flat_map(|e| e.reads()).collect();
         let owner = list.owner.as_ref().map(|name| {
             let parent = self.slots[list.source].parent;
             (self.slots.field(list.entity, name), parent)

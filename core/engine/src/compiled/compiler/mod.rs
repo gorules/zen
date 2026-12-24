@@ -11,17 +11,15 @@ use crate::model::*;
 use ahash::HashMap;
 pub(super) use dispatch::{Address, Classes, Dispatch, Hit, Subject};
 
-#[derive(Copy, Clone, Eq, PartialEq, Hash)]
-enum Form {
-    Standard,
-    Unary,
-}
+/// What the names of an expression mean: the input, the local `$`, and the
+/// graph with the number of nodes before it.
+type Place = (Slot, Option<Slot>, Option<(Slot, usize)>);
 
 #[derive(Default)]
 struct Compiler {
     validators: crate::nodes::validator_cache::ValidatorCache,
-    code: Vec<Result<lane::Program, IsolateError>>,
-    ids: HashMap<(Name, Form), ExprId>,
+    code: Vec<Arc<Code>>,
+    ids: HashMap<(Name, ExpressionKind, Place), ExprId>,
     sites: usize,
     steps: bool,
     effects: usize,

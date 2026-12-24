@@ -1,8 +1,11 @@
+mod support;
+
 use serde_json::{json, Value};
 use std::fmt::{Display, Formatter};
+use support::Place;
 use zen_expression::lane::rows::ByRow;
 use zen_expression::lane::{Column, Columns, Output, Program, Runner, Slot, Slots, Storage, View};
-use zen_expression::{evaluate_expression, Variable};
+use zen_expression::{evaluate_expression, ExpressionKind, Variable};
 
 struct Random(u64);
 impl Random {
@@ -373,10 +376,11 @@ fn random_programs_have_plain_value_semantics() {
         for view in views {
             for (program, steps) in [(&plain, false), (&stepped, true)] {
                 let mut slots = Slots::new();
-                let map = slots.link(program.slots());
+                let mut place = Place(&mut slots, Slot::ROOT);
+                let linked = place.compile(&source, ExpressionKind::Standard, steps);
                 let mut storage = Storage::new(&slots, rows.len());
                 storage.bind_view(Slot::ROOT, *view);
-                for bound in [program.bind(*view), program.link(&map, &storage)] {
+                for bound in [program.bind(*view), linked.link(&storage)] {
                     let (mut runner, mut out) = (Runner::new(), Output::new());
                     match steps {
                         true => runner.run_with_steps(&bound, &mut out),
@@ -404,10 +408,10 @@ fn a_null_has_no_fields_to_write() {
     for (source, valid) in [("x = 1; x", false), ("x.y = 1", false), ("x", true)] {
         let program = Program::standard(source).unwrap();
         let mut slots = Slots::new();
-        let map = slots.link(program.slots());
+        let linked = Place(&mut slots, Slot::ROOT).standard(source);
         let mut storage = Storage::new(&slots, 1);
         storage.bind_view(Slot::ROOT, (&row).into());
-        let linked = Runner::new().one(&program.link(&map, &storage)).is_ok();
+        let linked = Runner::new().one(&linked.link(&storage)).is_ok();
         assert_eq!(linked, valid, "{source}");
         assert_eq!(program.evaluate(&row).is_ok(), valid, "{source}");
         assert_eq!(evaluate_expression(source, Variable::Null).is_ok(), valid);

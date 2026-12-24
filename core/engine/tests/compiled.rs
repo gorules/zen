@@ -307,12 +307,9 @@ async fn shares_code_without_reusing_draws_or_local_versions() {
     run.enable_diagnostics(true);
     run.run(&rows, Default::default()).await;
     let stats = run.diagnostics().unwrap();
-    let (ordered, pure) = stats.submissions.split_at(2 * 512);
-    assert_eq!(stats.widths()[1024..], [512; 3]);
-    for group in ordered.chunks_exact(2) {
-        assert_eq!(group[0].id, group[1].id);
-        assert!(group.iter().all(|e| e.width == 1));
-    }
+    let (draws, pure) = stats.submissions.split_at(2);
+    assert_eq!(stats.widths(), [512; 5]);
+    assert_eq!(draws[0].id, draws[1].id);
     assert_eq!(pure[1].id, pure[2].id);
     assert_eq!(json!(run.result(511).unwrap())["c"], 3);
 }
@@ -1258,13 +1255,9 @@ async fn independent_work_inside_draw_interval_keeps_error_order() {
         for opts in [traced(), Default::default()] {
             run.run(&data, opts).await;
             let d = run.diagnostics().unwrap();
-            assert_eq!(
-                d.submissions
-                    .iter()
-                    .filter(|s| s.id == d.submissions[0].id && s.width == 1)
-                    .count(),
-                7
-            );
+            let draws = d.submissions.iter();
+            let draws = draws.filter(|s| s.id == d.submissions[0].id);
+            assert_eq!(draws.map(|s| s.width).collect::<Vec<_>>(), [4, 3]);
             assert!(run.result(1).is_err());
             assert!(run.result(2).is_ok());
             if independent {
@@ -1336,13 +1329,9 @@ async fn independent_values_between_draws_keep_their_rows() {
     for opts in [traced(), Default::default()] {
         run.run(&data, opts).await;
         let d = run.diagnostics().unwrap();
-        assert_eq!(
-            d.submissions
-                .iter()
-                .filter(|s| s.id == d.submissions[0].id && s.width == 1)
-                .count(),
-            12
-        );
+        let draws = d.submissions.iter();
+        let draws = draws.filter(|s| s.id == d.submissions[0].id);
+        assert_eq!(draws.map(|s| s.width).collect::<Vec<_>>(), [4; 3]);
         let v = json!(run.result(2).unwrap());
         assert_eq!(
             (&v["a"], &v["b"], &v["c"]),

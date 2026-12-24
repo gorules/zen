@@ -1,8 +1,10 @@
 use super::*;
 use crate::compiled::intake::Intake;
+use crate::compiled::plan::{Choice, Demand, Part};
 use crate::compiled::wire::Json;
 use crate::policy::refs::Pools;
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use zen_expression::lane::rows::{BySlot, Observe};
 
 impl<'a> Frame<'a> {
@@ -55,7 +57,7 @@ impl<'a> Frame<'a> {
                 match d.list {
                     None => self.publish(d.slot, out),
                     Some(list) => {
-                        let k = self.expand(p, list, cx).expect("items with dates");
+                        let k = self.expand(p, list, cx);
                         let id = self.members[k].id;
                         self.data.items(id).set(d.slot, out)
                     }
@@ -151,102 +153,149 @@ impl<'a> Frame<'a> {
         }
     }
     pub(super) fn policy(&mut self, p: &Policy, rows: &[usize], cx: &mut Context) {
-        // Imports are linked into the same block address space. Reuse
-        // per-block demand masks across runs, including partial selections.
-        let mut visited = std::mem::take(&mut self.visited);
-        visited.resize_with(p.blocks.len(), Vec::new);
-        for mask in &mut visited {
-            mask.clear();
-            mask.resize(self.data.len(), false)
-        }
-        for (roots, group, _) in p.span.batches(&p.roots, rows) {
-            for &root in roots {
-                self.demand(p, root, group, &mut visited, cx)
+        let mut paths = Paths::new(p, rows);
+        let mut chosen = BTreeMap::new();
+        while let Some((index, part)) = paths.next(None, usize::MAX, self.data.len()) {
+            let b = &p.blocks[index];
+            let picks = match part {
+                Part::Whole => &mut Picks::default(),
+                _ => chosen.entry(index).or_default(),
+            };
+            let live = self.lively(paths.rows());
+            if !live.is_empty() {
+                self.block(p, b, part, &live, picks, cx)
+            }
+            drop(live);
+            match part {
+                Part::Choose => {
+                    paths.part(|at, r| self.live(r).then(|| self.asked(b, picks, at, r)))
+                }
+                _ => paths.pass(),
             }
         }
-        self.visited = visited;
         for members in &self.members {
             self.data.items(members.id).unshare()
         }
     }
-    fn demand(
+    /// The blocks which must run for a row before the block can finish.
+    fn asked(&self, b: &Block, picks: &Picks, at: &Demand, row: usize) -> Choice {
+        let Op::Switch(s) = &b.op else { unreachable!() };
+        let mut items = row..row + 1;
+        if let Some(m) = &b.member {
+            let mut members = self.members.iter();
+            let state = members.find(|state| state.list == m.list);
+            items = state.expect("an open list").spans[row].0.clone()
+        }
+        let mut reads: Vec<_> = items.flat_map(|i| s.needs(picks.hits(i))).collect();
+        if b.member.is_some() {
+            reads.sort_by_key(|read| &read.path)
+        }
+        let mut asked = Choice::new();
+        for id in reads.into_iter().flat_map(Read::blocks) {
+            if at.pending(id) && !asked.contains(&id) {
+                asked.push(id)
+            }
+        }
+        asked
+    }
+    /// Choose for some rows, write the results, or both.
+    fn block(
         &mut self,
         p: &Policy,
-        id: BlockId,
+        b: &Block,
+        part: Part,
         rows: &[usize],
-        visited: &mut [Vec<bool>],
+        picks: &mut Picks,
         cx: &mut Context,
     ) {
-        let b = &p.blocks[id.0];
-        let seen = &mut visited[id.0];
-        let mut active = Cow::Borrowed(rows);
-        if self.failed != 0 || rows.iter().any(|&r| seen[r]) {
-            active = Cow::Owned(
-                rows.iter()
-                    .copied()
-                    .filter(|&r| self.live(r) && !std::mem::replace(&mut seen[r], true))
-                    .collect(),
-            );
-        } else {
-            for &r in rows {
-                seen[r] = true
-            }
-        }
-        if active.is_empty() {
-            return;
-        }
-        for read in &b.needs {
-            for &dep in &read.writers {
-                self.demand(p, dep, &active, visited, cx)
-            }
-        }
-        if self.failed != 0 {
-            active.to_mut().retain(|&r| self.live(r));
-        }
-        if active.is_empty() {
-            return;
-        }
         let caller = cx.journal.as_deref_mut().and_then(|journal| {
-            let rows = active.iter().copied();
+            let rows = rows.iter().copied().filter(|_| part != Part::Finish);
             journal.enter(Some(&b.owner.policy_path), &b.owner.block_id, rows)
         });
-        match &b.member {
-            Some(member) => self.member(p, b, member, &active, visited, cx),
-            None => self.single(p, b, active, visited, cx),
-        }
+        self.fill(p, b, part, rows, picks, cx);
+        self.report(rows, cx);
         if let Some(journal) = cx.journal.as_deref_mut() {
             journal.leave(caller, std::iter::empty())
         }
     }
-    fn single(
+    /// A block of a list works on its items as rows.
+    fn fill(
         &mut self,
         p: &Policy,
         b: &Block,
-        mut active: Cow<[usize]>,
-        visited: &mut [Vec<bool>],
+        part: Part,
+        rows: &[usize],
+        picks: &mut Picks,
         cx: &mut Context,
     ) {
-        let mut picks = if let Op::Switch(s) = &b.op {
-            let mut picks = vec![];
-            self.select(s, &active, Site::Policy(b), &mut picks, cx);
-            self.conditional(p, s, &picks, &active, None, visited, cx);
-            if self.failed != 0 {
-                active.to_mut().retain(|&r| self.live(r));
-            }
-            picks
-        } else {
-            vec![]
-        };
-        self.block(b, &active, &mut picks, cx);
-        self.report(&active, cx);
-        if cx.options.trace {
-            let notes = self.notes.take();
-            let mut executions = Executions::new(p, b, &self.data, &picks, notes);
-            for &r in active.iter().filter(|&&r| self.errors[r].is_none()) {
-                executions.write(&mut self.traces[r], &[r], None)
-            }
+        let list = b.member.as_ref().map(|m| self.expand(p, m.list, cx));
+        let items = self.items(list, rows);
+        if items.is_empty() {
+            return;
         }
-        self.withhold(b, &active)
+        if let (Some(k), Some(m)) = (list, &b.member) {
+            self.bind(k, &p.lists[m.list], b, m, cx)
+        }
+        let site = Site::Policy(b);
+        // Items share the draws of their row, so each one finishes in turn.
+        let single = list.is_some() && b.effects > 0 && b.op.in_turn();
+        let step = |items: &[usize]| if single { 1 } else { items.len().max(1) };
+        if let (Op::Switch(s), Part::Whole | Part::Choose) = (&b.op, part) {
+            self.lend(list, rows, |frame, _| {
+                for items in items.chunks(step(&items)) {
+                    frame.select(s, items, site, picks, cx)
+                }
+            })
+        }
+        if part == Part::Choose {
+            return;
+        }
+        let live = self.lively(Cow::Borrowed(rows));
+        let items = match live.len() < rows.len() {
+            true => self.items(list, &live),
+            false => items,
+        };
+        let rows = &*live;
+        let mut traces = std::mem::take(&mut self.traces);
+        self.lend(list, rows, |frame, spans| {
+            for items in items.chunks(step(&items)) {
+                match &b.op {
+                    Op::Assign(a) => frame.assign(a, items, site, cx),
+                    Op::Assert(t, c) => frame.assertion(b, t, c, items, picks, cx),
+                    Op::Switch(s) => frame.commit(s, items, site, picks, cx),
+                    _ => unreachable!(),
+                }
+            }
+            if cx.options.trace {
+                let notes = frame.notes.take();
+                let mut executions = Executions::new(p, b, &frame.data, picks, notes);
+                for &r in rows {
+                    let (span, single) = spans.get(r).cloned().unwrap_or((r..r + 1, true));
+                    let items: Vec<_> = span.take_while(|&i| frame.live(i)).collect();
+                    let mut path = b.member.as_ref().map(|m| Json::path(&p.lists[m.list].path));
+                    if let Some(path) = path.as_mut().filter(|_| !single && items.len() == 1) {
+                        path.push_str("/0")
+                    }
+                    if !items.is_empty() {
+                        executions.write(&mut traces[r], &items, path.as_deref())
+                    }
+                }
+            }
+            frame.withhold(b, &items)
+        });
+        self.traces = traces;
+        if let (Some(k), Some(m)) = (list, &b.member) {
+            let escaped = self.data.items(self.members[k].id).escaped();
+            let source = p.lists[m.list].source;
+            self.changed(if escaped { Slot::ROOT } else { source })
+        }
+    }
+    fn items<'r>(&self, list: Option<usize>, rows: &'r [usize]) -> Cow<'r, [usize]> {
+        let Some(k) = list else { return rows.into() };
+        let spans = rows.iter().map(|&r| self.members[k].spans[r].0.clone());
+        let mut items: Vec<_> = spans.flatten().collect();
+        items.sort_unstable();
+        items.into()
     }
     /// Nothing is stored below a null or any other value without fields.
     fn withhold(&mut self, b: &Block, rows: &[usize]) {
@@ -263,185 +312,39 @@ impl<'a> Frame<'a> {
             }
         }
     }
-    // Coalesce the next requested writer of each parent. Different
-    // dependency orders must not reorder a parent's first failure.
-    fn conditional(
+    /// Run on the rows, or on the items of a list which it gets for the time,
+    /// and then give their errors to the rows.
+    fn lend(
         &mut self,
-        p: &Policy,
-        s: &Switch,
-        picks: &[Pick],
-        rows: &[usize],
         list: Option<usize>,
-        visited: &mut [Vec<bool>],
-        cx: &mut Context,
-    ) {
-        self.report(rows, cx);
-        let mut waves: Vec<Vec<(BlockId, Vec<usize>)>> = Vec::new();
-        let mut writers = Vec::new();
-        for &r in rows.iter().filter(|r| self.live(**r)) {
-            writers.clear();
-            let mut add = |read: &Read| {
-                for &id in &read.writers {
-                    if !visited[id.0][r] && !writers.contains(&id) {
-                        writers.push(id)
-                    }
-                }
-            };
-            if let Some(k) = list {
-                let mut reads: Vec<_> = picks[self.members[k].spans[r].0.clone()]
-                    .iter()
-                    .flat_map(|pick| pick.reads(s))
-                    .collect();
-                reads.sort_by_key(|rd| &rd.path);
-                reads.into_iter().for_each(add);
-            } else {
-                picks[r].reads(s).for_each(&mut add)
-            }
-            for (j, &id) in writers.iter().enumerate() {
-                if j == waves.len() {
-                    waves.push(vec![])
-                }
-                let wave = &mut waves[j];
-                if let Some((_, batch)) = wave.iter_mut().find(|(dep, _)| *dep == id) {
-                    batch.push(r)
-                } else {
-                    wave.push((id, vec![r]))
-                }
-            }
-        }
-        for (id, mut batch) in waves.into_iter().flatten() {
-            batch.retain(|&r| self.live(r) && !visited[id.0][r]);
-            if batch.is_empty() {
-                continue;
-            }
-            self.demand(p, id, &batch, visited, cx)
-        }
-    }
-    fn block(&mut self, b: &Block, rows: &[usize], picks: &mut Vec<Pick>, cx: &mut Context) {
-        let site = Site::Policy(b);
-        match &b.op {
-            Op::Assign(a) => self.assign(a, rows, site, cx),
-            Op::Assert(t, c) => self.assertion(b, t, c, rows, picks, cx),
-            Op::Switch(s) => self.commit(s, rows, site, picks, cx),
-            _ => unreachable!(),
-        }
-    }
-    fn member(
-        &mut self,
-        p: &Policy,
-        b: &Block,
-        m: &Member,
         rows: &[usize],
-        visited: &mut [Vec<bool>],
-        cx: &mut Context,
+        run: impl FnOnce(&mut Self, &[(Range<usize>, bool)]),
     ) {
-        let Some(k) = self.expand(p, m.list, cx) else {
-            return;
-        };
-        let list = &p.lists[m.list];
-        let id = self.members[k].id;
-        let spans = |f: &Self, r: usize| f.members[k].spans[r].0.clone();
-        let mut selected: Vec<_> = rows.iter().flat_map(|&r| spans(self, r)).collect();
-        selected.sort_unstable();
-        if selected.is_empty() {
-            return;
-        }
-        // Items share the draws of their row, so each one finishes in turn.
-        let step = match b.effects > 0 && b.op.in_turn() {
-            true => 1,
-            false => selected.len(),
-        };
-        let mut picks = vec![];
-        let mut rows = Cow::Borrowed(rows);
-        if let Op::Switch(s) = &b.op {
-            self.bind(k, list, b, m, cx);
-            self.lend(k, &rows, |_, state| {
-                for items in selected.chunks(step) {
-                    (state.frame).select(s, items, Site::Policy(b), &mut picks, cx)
-                }
-            });
-            self.conditional(p, s, &picks, &rows, Some(k), visited, cx);
-            if self.failed > 0 {
-                rows.to_mut().retain(|&r| self.live(r))
-            }
-        }
-        self.bind(k, list, b, m, cx);
-        self.lend(k, &rows, |parent, state| {
-            if parent.failed > 0 {
-                selected.retain(|&i| parent.errors[state.parents[i]].is_none())
-            }
-            for items in selected.chunks(step) {
-                state.frame.block(b, items, &mut picks, cx)
-            }
-            if cx.options.trace {
-                let notes = state.frame.notes.take();
-                let mut executions = Executions::new(p, b, &state.frame.data, &picks, notes);
-                for &r in &*rows {
-                    let (span, single) = state.spans[r].clone();
-                    let items: Vec<_> = span
-                        .take_while(|&i| state.frame.live(i))
-                        .filter(|i| selected.binary_search(i).is_ok())
-                        .collect();
-                    let mut path = Json::path(&list.path);
-                    if !single && items.len() == 1 {
-                        path.push_str("/0")
-                    }
-                    if !items.is_empty() {
-                        executions.write(&mut parent.traces[r], &items, Some(&path))
-                    }
-                }
-            }
-            state.frame.withhold(b, &selected);
-        });
-        self.report(&rows, cx);
-        let escaped = self.data.items(id).escaped();
-        self.changed(if escaped { Slot::ROOT } else { list.source })
-    }
-    /// Lend the list domain to its items while `run` executes, then raise
-    /// their errors to the parent rows.
-    fn lend(&mut self, k: usize, rows: &[usize], run: impl FnOnce(&mut Self, &mut Members<'a>)) {
+        let Some(k) = list else { return run(self, &[]) };
         let mut members = std::mem::take(&mut self.members);
         let state = &mut members[k];
         self.data.lend(state.id, &mut state.frame.data);
-        run(self, state);
+        run(&mut state.frame, &state.spans);
         self.data.lend(state.id, &mut state.frame.data);
         let spans = rows.iter().map(|&r| (r, state.spans[r].0.clone()));
         self.raise(&mut state.frame, spans);
         self.members = members
     }
-    fn expand(&mut self, p: &Policy, index: usize, cx: &mut Context) -> Option<usize> {
+    fn expand(&mut self, p: &Policy, index: usize, cx: &mut Context) -> usize {
         if let Some(k) = self.members.iter().position(|m| m.list == index) {
-            return Some(k);
+            return k;
         }
         let list = &p.lists[index];
-        let n = self.data.len();
-        let mut frame = self.take_child();
-        let data = &mut frame.data;
-        let (offsets, mut items, mut absent) = self.data.spread(list.source, 0..n, data);
-        let mut singles = vec![];
-        for (k, (_, v)) in absent.iter().enumerate() {
-            if v.is_record() {
-                items.push(v.clone());
-                singles.push(k)
-            }
-        }
-        let len = offsets[n] + singles.len();
-        if len == 0 {
-            self.children.push(frame);
-            return None;
-        }
-        frame.start_child(len, cx);
-        frame.data.adopt(list.item, items);
+        let rows: Vec<_> = (0..self.data.len()).collect();
+        let (mut frame, offsets, parents, mut absent) =
+            self.open(list.source, list.item, &rows, true, cx);
         frame.data.share(list.item);
-        let mut parents = Column::parents(&offsets, 0..n);
         let mut spans: Vec<_> = offsets.windows(2).map(|w| (w[0]..w[1], false)).collect();
-        for (i, k) in (offsets[n]..).zip(singles) {
-            let (r, v) = &mut absent[k];
+        let singles = absent.iter_mut().filter(|(_, v)| v.is_record());
+        for (i, (r, v)) in (offsets[rows.len()]..).zip(singles) {
             *v = frame.data.at(list.item, i);
-            spans[*r] = (i..i + 1, true);
-            parents.push(*r)
+            spans[*r] = (i..i + 1, true)
         }
-        frame.descend(self, parents.iter().copied());
         let id = (self.data).publish_list(list.source, offsets, &mut frame.data, list.item);
         self.data.list_exceptions(list.source, absent);
         self.members.push(Members {
@@ -452,7 +355,7 @@ impl<'a> Frame<'a> {
             bound: vec![],
             frame,
         });
-        Some(self.members.len() - 1)
+        self.members.len() - 1
     }
     fn bind(&mut self, k: usize, list: &EntityList, b: &Block, m: &Member, cx: &Context) {
         let layout = self.data.layout();

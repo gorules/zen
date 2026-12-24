@@ -13,7 +13,7 @@ pub struct ExprId(pub usize);
 
 /// Prepared snapshot. Re-prepare after replacing a document or loader.
 pub struct Program {
-    pub(super) code: Vec<Result<lane::Program, IsolateError>>,
+    pub(super) expressions: usize,
     pub(super) sites: usize,
     pub(super) modules: usize,
     pub(super) slots: Slots,
@@ -63,7 +63,7 @@ impl Program {
         self.sites
     }
     pub fn unique_expressions(&self) -> usize {
-        self.code.len()
+        self.expressions
     }
     pub fn slots(&self) -> &Slots {
         &self.slots
@@ -79,17 +79,16 @@ impl Program {
     }
 }
 
-pub(super) struct Expr {
+/// An expression compiled for the slots which its names lead to.
+pub(super) struct Code {
+    pub id: ExprId,
     pub source: Name,
+    pub program: Result<lane::Program, IsolateError>,
     pub uses_dollar: bool,
     pub reads_context: bool,
     pub records: Option<Box<Bindings>>,
-    pub id: ExprId,
-    pub predicate: Option<usize>,
-    pub projection: Option<Slot>,
-    pub draws: bool,
-    pub linked: Result<Mapping, IsolateError>,
 }
+pub(super) type Expr = Arc<Code>;
 /// Only unresolved record reads need a callback. Ordinary input, local
 /// and statically published node fields are addressed by the Lane mapping.
 pub(super) struct Bindings {
@@ -97,25 +96,21 @@ pub(super) struct Bindings {
     pub dollar: Option<Slot>,
     pub history: Vec<(Slot, Box<[Step]>)>,
 }
-impl Expr {
+impl Code {
+    /// The slot it only passes on.
     pub fn projection(&self) -> Option<Slot> {
-        self.projection
+        let program = self.program.as_ref().ok()?;
+        program.facts.projection.filter(|_| self.records.is_none())
     }
     /// The slots which the expression reads at known addresses.
-    pub fn reads<'e>(
-        &'e self,
-        code: &'e [Result<lane::Program, IsolateError>],
-    ) -> impl Iterator<Item = Slot> + 'e {
-        let linked = self.linked.as_ref().ok().zip(code[self.id.0].as_ref().ok());
-        linked
-            .into_iter()
-            .flat_map(|(map, code)| code.reads().map(|s| map[s]))
+    pub fn reads(&self) -> impl Iterator<Item = Slot> + '_ {
+        self.program.iter().flat_map(lane::Program::reads)
     }
-    pub fn literal<'c>(
-        &self,
-        code: &'c [Result<lane::Program, IsolateError>],
-    ) -> Option<&'c lane::Literal> {
-        code[self.id.0].as_ref().ok()?.facts.literal.as_ref()
+    pub fn literal(&self) -> Option<&lane::Literal> {
+        self.program.as_ref().ok()?.facts.literal.as_ref()
+    }
+    pub fn draws(&self) -> bool {
+        self.program.as_ref().is_ok_and(lane::Program::draws)
     }
 }
 
@@ -186,7 +181,6 @@ pub(super) enum Op {
 #[derive(Default)]
 pub(super) struct Assign {
     pub list: Vec<Assignment>,
-    pub span: Span,
     pub clash: bool,
     /// A record is written whole and then a field of it.
     pub reopens: bool,
@@ -237,15 +231,24 @@ impl Op {
     /// has to finish before the next one starts.
     pub fn in_turn(&self) -> bool {
         match self {
-            Self::Switch(s) if s.inputs.iter().flat_map(|f| &f.source).any(|e| e.draws) => true,
-            Self::Switch(_) | Self::Assert(..) => {
-                self.expressions().filter(|e| e.draws).nth(1).is_some()
+            Self::Switch(s) if s.inputs.iter().flat_map(|f| &f.source).any(|e| e.draws()) => true,
+            Self::Switch(_) | Self::Assert(..) | Self::Assign(_) => {
+                self.expressions().filter(|e| e.draws()).nth(1).is_some()
             }
             Self::Call(Child::Linked(g)) => g.nodes.iter().any(Node::in_turn),
             Self::Call(Child::Dynamic(_)) | Self::Custom | Self::Legacy => true,
             Self::Function(script) => script.sharing == Sharing::Nothing || script.draws,
             _ => false,
         }
+    }
+    /// The blocks which one of its arms or cells needs.
+    pub fn asks(&self) -> impl Iterator<Item = usize> + '_ {
+        let cases = match self {
+            Self::Switch(s) => &s.cases[..],
+            _ => &[],
+        };
+        let reads = cases.iter().flat_map(|c| c.needs.iter().flatten());
+        reads.flat_map(Read::blocks)
     }
     pub fn expressions(&self) -> impl Iterator<Item = &Expr> {
         let (list, conditions, switch) = match self {
@@ -283,7 +286,6 @@ pub(super) enum Mode {
 #[derive(Default)]
 pub(super) struct Switch {
     pub mode: Mode,
-    pub predicates: usize,
     /// The local `$`, and the one of the input which counts until it is set.
     pub reference: Option<(Slot, Slot)>,
     pub inputs: Vec<Input>,
@@ -294,7 +296,6 @@ pub(super) struct Switch {
     pub chained: bool,
     pub cases: Vec<Case>,
     pub dispatch: Option<Box<compiler::Dispatch>>,
-    pub connected: Vec<bool>,
 }
 impl Switch {
     pub fn expressions(&self) -> impl Iterator<Item = &Expr> {
@@ -313,9 +314,38 @@ impl Switch {
             |last| (0..self.outputs.len()).filter(move |&j| self.outputs[j].collect == last);
         written(false).chain(written(true))
     }
+    /// Whether a row takes the cells of all its hits in one column.
+    pub fn gathers(&self, j: usize) -> bool {
+        self.mode == Mode::Collect || self.outputs[j].collect
+    }
+    /// Whether a row that hit these cases is done with the others.
+    pub fn satisfied(&self, hits: &[usize]) -> bool {
+        let filled = |j| !self.gathers(j) && self.winners(hits, j).next().is_some();
+        !hits.is_empty()
+            && match self.mode {
+                Mode::Route | Mode::Match => true,
+                Mode::Routes | Mode::Collect => false,
+                Mode::First => !self.outputs.iter().any(|o| o.collect),
+                Mode::Fields => (0..self.outputs.len()).all(filled),
+            }
+    }
+    /// The cells which count for a row that hit these cases.
+    pub fn cells<'s>(&'s self, hits: &'s [usize]) -> impl Iterator<Item = (usize, usize)> + 's {
+        let all = hits
+            .iter()
+            .flat_map(|&i| (0..self.outputs.len()).map(move |j| (i, j)));
+        all.filter(|&(i, j)| {
+            self.cases[i].values[j].is_some()
+                && (self.gathers(j) || self.winners(hits, j).next() == Some(i))
+        })
+    }
+    /// What the values of these cases need to be computed first.
+    pub fn needs<'s>(&'s self, hits: &'s [usize]) -> impl Iterator<Item = &'s Read> {
+        self.cells(hits).flat_map(|(i, j)| &self.cases[i].needs[j])
+    }
     /// The cases whose cell in one column counts for a row that hit these.
     pub fn winners<'s>(&'s self, hits: &'s [usize], j: usize) -> impl Iterator<Item = usize> + 's {
-        let all = self.mode == Mode::Collect || self.outputs[j].collect;
+        let all = self.gathers(j);
         let hits = match self.mode {
             Mode::First if !all => &hits[..hits.len().min(1)],
             _ => hits,
@@ -380,27 +410,10 @@ pub(super) struct Case {
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct NodeId(pub usize);
-/// What the source of an edge must have picked for a row to follow it.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Gate {
-    Open,
-    /// The edge leaves an arm which does not exist.
-    Closed,
-    /// The arms which lead here, as several may have the same id.
-    Arms(Vec<bool>),
-}
-impl Gate {
-    pub fn admits(&self, hits: &[usize]) -> bool {
-        match self {
-            Self::Open => true,
-            Self::Closed => false,
-            Self::Arms(arms) => hits.iter().any(|&i| arms[i]),
-        }
-    }
-}
 pub(super) struct Edge {
     pub from: NodeId,
-    pub gate: Gate,
+    /// The links it stands for, of which one is enough.
+    pub links: Vec<usize>,
 }
 impl Edge {
     /// The nodes that ran one after the other up to these edges, last first.
@@ -485,18 +498,25 @@ pub(super) enum Publish {
 pub(super) struct Link {
     pub from: usize,
     pub to: usize,
-    pub gate: Gate,
+    /// The arms of a switch which lead here, as several may have the same id.
+    pub arms: Option<Vec<bool>>,
 }
-pub(super) struct Walk {
-    pub links: Vec<Link>,
-    pub gated: Vec<bool>,
+impl Link {
+    pub fn admits(&self, hits: &[usize]) -> bool {
+        let arms = self.arms.as_ref();
+        arms.is_none_or(|arms| hits.iter().any(|&i| arms[i]))
+    }
 }
 pub(super) struct Graph {
-    pub span: Span,
-    pub visits: Vec<NodeId>,
-    pub links: Vec<Link>,
-    pub walk: Option<Walk>,
+    /// The first of several nodes with effects which others can see.
+    pub serial: Option<usize>,
     pub nodes: Vec<Node>,
+    pub entry: usize,
+    pub links: Vec<Link>,
+    /// The links into each node, and out of it.
+    pub into: Vec<Vec<usize>>,
+    pub out: Vec<Vec<usize>>,
+    pub courses: Courses<Walk>,
     pub result: Slot,
     pub value: Slot,
     pub exports: Vec<Patch>,
@@ -519,7 +539,8 @@ impl Graph {
 }
 impl Node {
     pub fn in_turn(&self) -> bool {
-        self.effects > 0 && self.op.in_turn()
+        let select = self.select.as_ref().is_some_and(|e| e.draws());
+        self.effects > 0 && self.op.in_turn() || self.effects > 1 && select
     }
     pub fn patched(&self) -> bool {
         matches!(self.publish, Publish::Fields(_))
@@ -579,7 +600,6 @@ pub(super) struct Node {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct BlockId(pub usize);
 pub(super) struct Policy {
-    pub span: Span,
     pub entry: Name,
     pub schema: Arc<EvalArtifact>,
     pub goals: Vec<Name>,
@@ -588,6 +608,8 @@ pub(super) struct Policy {
     pub asked: Vec<(Slot, Vec<Slot>)>,
     pub roots: Vec<BlockId>,
     pub blocks: Vec<Block>,
+    pub ranks: Vec<usize>,
+    pub courses: Courses<Demand>,
     pub lists: Vec<EntityList>,
     pub written: Vec<usize>,
     pub pools: Vec<Name>,
@@ -629,50 +651,8 @@ pub(super) struct Read {
     pub path: Name,
     pub writers: Vec<BlockId>,
 }
-
-/// Only the interval between observable sites needs request-major order.
-/// A nested operation can schedule its own interval when it is the sole site.
-#[derive(Clone, Copy, Default)]
-pub(super) struct Span {
-    pub start: usize,
-    pub end: usize,
-}
-impl Span {
-    pub fn plan(effects: impl Iterator<Item = (usize, bool)>) -> Self {
-        let mut first = None;
-        let mut last = 0;
-        let mut split = false;
-        for (i, (count, atomic)) in effects.enumerate() {
-            if count == 0 {
-                continue;
-            }
-            first.get_or_insert(i);
-            last = i;
-            split |= atomic;
-        }
-        match first {
-            Some(start) if split || start != last => Self {
-                start,
-                end: last + 1,
-            },
-            _ => Self::default(),
-        }
-    }
-    pub fn batches<'s, T>(
-        self,
-        steps: &'s [T],
-        rows: &'s [usize],
-    ) -> impl Iterator<Item = (&'s [T], &'s [usize], bool)> {
-        [
-            (&steps[..self.start], false),
-            (&steps[self.start..self.end], true),
-            (&steps[self.end..], false),
-        ]
-        .into_iter()
-        .filter(|(part, _)| !part.is_empty())
-        .flat_map(move |(part, serial)| {
-            rows.chunks(if serial { 1 } else { rows.len().max(1) })
-                .map(move |batch| (part, batch, serial))
-        })
+impl Read {
+    pub fn blocks(&self) -> impl DoubleEndedIterator<Item = usize> + '_ {
+        self.writers.iter().map(|id| id.0)
     }
 }

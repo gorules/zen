@@ -798,6 +798,24 @@ async fn deep_values_reach_the_trace_of_an_error() {
     assert_eq!((&nodes[1].input, &nodes[1].output), (&rows[0], &None));
 }
 
+/// Like V1, which only lists the fields it could read.
+#[tokio::test]
+async fn a_failing_field_is_no_reference() {
+    let content = json!({"hitPolicy": "first", "inputs": [{"id": "a", "name": "a", "field": "len(k)"}],
+        "outputs": [{"id": "o", "name": "o", "field": "o"}], "rules": [{"_id": "q", "a": "> 9", "o": "0"}, {"_id": "r", "a": "", "o": "1"}]});
+    let documents = Documents::one("decisionTableNode", content);
+    let program = documents.prepare(documents.0["main"].clone()).await;
+    let rows = vec![json!({"k": 5}), json!({"k": [1, 2]})];
+    let mut session = program.session();
+    session.run(&rows, traced()).await;
+    let references = |i| {
+        let trace = serde_json::to_value(session.trace(i).unwrap()).unwrap();
+        trace["nodes"][1]["rule"].get("references").cloned()
+    };
+    assert_eq!(references(0), None);
+    assert_eq!(references(1), Some(json!({"len(k)": 2})));
+}
+
 /// Rows of a program with a custom node run one after the other.
 #[tokio::test]
 async fn a_trace_changes_no_result() {

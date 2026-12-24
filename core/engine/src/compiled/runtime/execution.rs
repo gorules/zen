@@ -15,13 +15,12 @@ impl<'a> Frame<'a> {
             out.clear();
             return out;
         }
-        match &e.linked {
-            Ok(map) => {
-                let code = cx.code[e.id.0].as_ref().expect("linked code");
+        match &e.program {
+            Ok(code) => {
                 let whole = Default::default();
                 let records;
                 let mut bound = code
-                    .link(map, &self.data)
+                    .link(&self.data)
                     .with_context(cx.evaluation)
                     .with_origins(&self.origins);
                 if let Some(bindings) = &e.records {
@@ -86,67 +85,60 @@ impl<'a> Frame<'a> {
         if let Some(slot) = record {
             self.write(slot, rows, |_, _| Cell::EmptyRecord)
         }
-        for (list, rows, _) in op.span.batches(op, rows) {
-            let mut active = std::borrow::Cow::Borrowed(rows);
-            if self.failed > 0 {
-                active.to_mut().retain(|&r| self.live(r))
+        let mut active = self.lively(Cow::Borrowed(rows));
+        for a in op.iter() {
+            if active.is_empty() {
+                break;
             }
-            for a in list {
-                if active.is_empty() {
-                    break;
-                }
-                let before = self.failed;
-                let mut out = self.eval(&a.source, &active, site, cx);
-                out.resolve_missing();
-                if record.is_some() || a.source.reads_context && matches!(site, Site::Node(_)) {
-                    out.detach()
-                }
-                let stepped = |p: &&lane::Program| traced && p.has_steps();
-                let stepped = cx.code[a.source.id.0].as_ref().ok().filter(stepped);
-                let position = || op.iter().position(|other| std::ptr::eq(other, a));
-                let noted = traced && op.clash;
-                if stepped.is_some() || noted {
-                    for (i, &r) in active.iter().enumerate() {
-                        if !self.live(r) {
-                            continue;
-                        }
-                        if let Some(program) = stepped {
-                            let steps = self.vm.steps(program, i);
-                            if !steps.is_empty() {
-                                self.notes
-                                    .push(r, Note::Steps(a.target.path.clone(), steps))
-                            }
-                        }
-                        if noted {
-                            let k = position().expect("assignment");
-                            self.notes.push(r, Note::Value(k, out.at(i).into()))
+            let before = self.failed;
+            let mut out = self.eval(&a.source, &active, site, cx);
+            out.resolve_missing();
+            if record.is_some() || a.source.reads_context && matches!(site, Site::Node(_)) {
+                out.detach()
+            }
+            let stepped = |p: &&lane::Program| traced && p.has_steps();
+            let stepped = a.source.program.as_ref().ok().filter(stepped);
+            let position = || op.iter().position(|other| std::ptr::eq(other, a));
+            let noted = traced && op.clash;
+            if stepped.is_some() || noted {
+                for (i, &r) in active.iter().enumerate() {
+                    if !self.live(r) {
+                        continue;
+                    }
+                    if let Some(program) = stepped {
+                        let steps = self.vm.steps(program, i);
+                        if !steps.is_empty() {
+                            self.notes
+                                .push(r, Note::Steps(a.target.path.clone(), steps))
                         }
                     }
-                }
-                match record {
-                    Some(slot) => {
-                        self.changed(slot);
-                        self.data
-                            .update(slot, &active, |i, record| match self.errors[active[i]] {
-                                Some(_) => record,
-                                None => {
-                                    Target::insert(record.into(), &a.target.path, out.at(i).into())
-                                        .into()
-                                }
-                            });
-                        self.data.recycle(out)
-                    }
-                    None => self.scatter(a.target.slot, &active, out),
-                }
-                if self.failed != before {
-                    if traced {
+                    if noted {
                         let k = position().expect("assignment");
-                        for &r in active.iter().filter(|&&r| self.errors[r].is_some()) {
-                            self.notes.push(r, Note::Stopped(k))
-                        }
+                        self.notes.push(r, Note::Value(k, out.at(i).into()))
                     }
-                    active.to_mut().retain(|&i| self.live(i))
                 }
+            }
+            match record {
+                Some(slot) => {
+                    self.changed(slot);
+                    self.data
+                        .update(slot, &active, |i, record| match self.errors[active[i]] {
+                            Some(_) => record,
+                            None => Target::insert(record.into(), &a.target.path, out.at(i).into())
+                                .into(),
+                        });
+                    self.data.recycle(out)
+                }
+                None => self.scatter(a.target.slot, &active, out),
+            }
+            if self.failed != before {
+                if traced {
+                    let k = position().expect("assignment");
+                    for &r in active.iter().filter(|&&r| self.errors[r].is_some()) {
+                        self.notes.push(r, Note::Stopped(k))
+                    }
+                }
+                active.to_mut().retain(|&i| self.live(i))
             }
         }
     }
@@ -156,12 +148,9 @@ impl<'a> Frame<'a> {
         target: &Target,
         conditions: &[Condition],
         rows: &[usize],
-        picks: &mut Vec<Pick>,
+        picks: &mut Picks,
         cx: &mut Context,
     ) {
-        if cx.options.trace {
-            picks.resize_with(self.data.len(), Pick::default)
-        }
         #[derive(Clone, Copy, Default)]
         struct Group {
             value: Option<bool>,
@@ -178,7 +167,7 @@ impl<'a> Frame<'a> {
         }
         let mut groups = vec![vec![Group::default(); rows.len()]];
         let mut active = rows.to_vec();
-        for c in conditions {
+        for (at, c) in conditions.iter().enumerate() {
             let d = c.depth as usize;
             while groups.len() <= d {
                 groups.push(vec![Group::default(); rows.len()])
@@ -202,8 +191,8 @@ impl<'a> Frame<'a> {
                 let pos = rows.binary_search(&r).expect("active row");
                 groups[d][pos].push(flag);
                 groups[d][pos].and = c.and;
-                if let Some(pick) = picks.get_mut(r) {
-                    pick.conditions.push(flag)
+                if cx.options.trace && !flag {
+                    picks.fail(r, (at, 0))
                 }
             }
             self.data.recycle(out);

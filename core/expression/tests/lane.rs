@@ -1,5 +1,8 @@
+mod support;
+
 use rust_decimal::Decimal;
 use serde_json::{json, Value};
+use support::Place;
 use zen_expression::lane::rows::{ByRow, BySlot};
 use zen_expression::lane::*;
 use zen_expression::{compile_expression, compile_unary_expression, Variable};
@@ -23,87 +26,70 @@ fn check(source: &str, env: Value) {
     }
 }
 
-fn field(p: &Program, key: &str) -> Slot {
-    p.slots()
-        .iter()
-        .find(|(_, path)| matches!(&path.step,Step::Field(k) if k==key))
-        .unwrap()
-        .0
-}
-
-fn run_into<'a>(
-    vm: &mut Runner<'a>,
-    p: &Program,
-    map: &Mapping,
-    storage: &mut Storage<'a>,
-    dst: Slot,
-) {
+fn run_into<'a>(vm: &mut Runner<'a>, p: &Program, storage: &mut Storage<'a>, dst: Slot) {
     let mut out = storage.buffer();
-    vm.run(&p.link(map, storage), &mut out);
+    vm.run(&p.link(storage), &mut out);
     storage.set(dst, out);
 }
 
 #[test]
-fn independently_linked_slots() {
-    let line = Program::standard("customer.price * customer.quantity").unwrap();
-    let quote = Program::standard("customer.total + customer.price").unwrap();
-    let dynamic = Program::standard("useTotal ? customer[key] : customer.price").unwrap();
+fn programs_on_the_same_slots() {
     let mut layout = Slots::new();
-    let dst = layout.intern("customer.total");
-    let a = layout.link(line.slots());
-    let b = layout.link(quote.slots());
-    let c = layout.link(dynamic.slots());
     let scope = layout.scope();
-    let d = layout.link_at(scope, line.slots());
-    let price = field(&line, "price");
-    assert_ne!(price, field(&quote, "price"));
-    assert_eq!(a[price], b[field(&quote, "price")]);
-    assert_ne!(a[price], d[price]);
-    assert_eq!(dst, b[field(&quote, "total")]);
+    let line = "customer.price * customer.quantity";
+    let mut at = |root, source| Place(&mut layout, root).standard(source);
+    let a = at(Slot::ROOT, line);
+    let b = at(Slot::ROOT, "customer.total + customer.price");
+    let c = at(Slot::ROOT, "useTotal ? customer[key] : customer.price");
+    let d = at(scope, line);
+    let [total, price, quantity] =
+        ["total", "price", "quantity"].map(|key| layout.intern(&format!("customer.{key}")));
+    assert!(a.reads().eq([price, quantity]) && b.reads().eq([total, price]));
+    let other: Vec<_> = d.reads().collect();
+    assert!(!other.contains(&price) && !other.contains(&quantity));
+    let (key, choice) = (layout.intern("key"), layout.intern("useTotal"));
     let final_slot = layout.intern("result");
     let mut data = Storage::new(&layout, 2);
-    data.bind(a[price], Column::I64(&[3, 5]));
-    data.bind(a[field(&line, "quantity")], Column::I64(&[2, 4]));
-    data.bind(d[price], Column::I64(&[100, 200]));
-    data.bind(d[field(&line, "quantity")], Column::I64(&[2, 3]));
-    data.bind(
-        c[field(&dynamic, "key")],
-        Column::Text(&["total", "quantity"]),
-    );
-    data.bind(c[field(&dynamic, "useTotal")], Column::Bool(&[true, false]));
+    data.bind(price, Column::I64(&[3, 5]));
+    data.bind(quantity, Column::I64(&[2, 4]));
+    data.bind(other[0], Column::I64(&[100, 200]));
+    data.bind(other[1], Column::I64(&[2, 3]));
+    data.bind(key, Column::Text(&["total", "quantity"]));
+    data.bind(choice, Column::Bool(&[true, false]));
     let mut vm = Runner::new();
-    run_into(&mut vm, &line, &a, &mut data, dst);
-    assert!(matches!(data.view(dst).whole(), Some(Column::I64([6, 20]))));
-    run_into(&mut vm, &quote, &b, &mut data, final_slot);
+    run_into(&mut vm, &a, &mut data, total);
+    assert!(matches!(
+        data.view(total).whole(),
+        Some(Column::I64([6, 20]))
+    ));
+    run_into(&mut vm, &b, &mut data, final_slot);
     assert!(matches!(
         data.view(final_slot).whole(),
         Some(Column::I64([9, 25]))
     ));
-    run_into(&mut vm, &dynamic, &c, &mut data, final_slot);
+    run_into(&mut vm, &c, &mut data, final_slot);
     assert_eq!(data.at(final_slot, 0).number(), Some(6.into()));
     assert_eq!(data.at(final_slot, 1).number(), Some(5.into()));
-    run_into(&mut vm, &line, &d, &mut data, final_slot);
+    run_into(&mut vm, &d, &mut data, final_slot);
     assert_eq!(data.at(final_slot, 0).number(), Some(200.into()));
-    run_into(&mut vm, &quote, &b, &mut data, dst);
-    assert_eq!(data.at(dst, 1).number(), Some(25.into()));
-    assert_eq!(data.at(a[price], 1).number(), Some(5.into()));
+    run_into(&mut vm, &b, &mut data, total);
+    assert_eq!(data.at(total, 1).number(), Some(25.into()));
+    assert_eq!(data.at(price, 1).number(), Some(5.into()));
 }
 
 #[test]
 fn link_to_unary_and_track_guarded_writes() {
-    let value = Program::standard("x + 3").unwrap();
-    let condition = Program::unary("> 5").unwrap();
     let mut slots = Slots::new();
     let source = slots.intern("x");
     let reference = slots.intern("$");
     let answer = slots.intern("matched");
-    let a = slots.link(value.slots());
-    let b = slots.link(condition.slots());
+    let value = Place(&mut slots, Slot::ROOT).standard("x + 3");
+    let condition = Place(&mut slots, Slot::ROOT).unary("> 5");
     let mut storage = Storage::new(&slots, 2);
     storage.bind(source, Column::I64(&[1, 4]));
     let mut runner = Runner::new();
-    run_into(&mut runner, &value, &a, &mut storage, reference);
-    run_into(&mut runner, &condition, &b, &mut storage, answer);
+    run_into(&mut runner, &value, &mut storage, reference);
+    run_into(&mut runner, &condition, &mut storage, answer);
     assert_eq!(storage.at(answer, 0).materialize(), Variable::Bool(false));
     assert_eq!(storage.at(answer, 1).materialize(), Variable::Bool(true));
 
@@ -704,22 +690,20 @@ fn integer_results_with_dynamic_exceptions_are_reusable() {
         verify_rows(src, View::from(&cols).select(&[4, 1, 3, 1, 0, 5, 2, 4]));
     }
     let mut layout = Slots::new();
-    let first = Program::standard("x * 2").unwrap();
-    let second = Program::standard("p + x").unwrap();
-    let a = layout.link(first.slots());
-    let b = layout.link(second.slots());
+    let first = Place(&mut layout, Slot::ROOT).standard("x * 2");
+    let second = Place(&mut layout, Slot::ROOT).standard("p + x");
     let x = layout.intern("x");
     let product = layout.intern("p");
     let sum = layout.intern("sum");
     let mut storage = Storage::new(&layout, values.len());
     storage.bind(x, Column::Any(&values));
     let mut r = Runner::new();
-    run_into(&mut r, &first, &a, &mut storage, product);
+    run_into(&mut r, &first, &mut storage, product);
     assert!(r.error(1).is_some());
     assert!(
         matches!(storage.view(product).whole(),Some(Column::Overlay(o)) if matches!(o.base(),Column::I64(_)))
     );
-    run_into(&mut r, &second, &b, &mut storage, sum);
+    run_into(&mut r, &second, &mut storage, sum);
     assert_eq!(storage.at(sum, 0).number(), Some(6.into()));
     assert_eq!(storage.at(sum, 4).number(), Some(Decimal::new(375, 2)));
     assert!(matches!(storage.at(sum, 1), ValueRef::Missing));
@@ -784,7 +768,7 @@ fn sparse_and_dense_faults_survive_masks_and_reuse() {
 #[test]
 fn facts_follow_the_syntax() {
     use std::ops::Bound::*;
-    let of = |source: &str| Program::standard(source).unwrap().facts;
+    let of = |source: &str| Place(&mut Slots::new(), Slot::ROOT).standard(source).facts;
     let n = |n: i64| Decimal::from(n);
     assert_eq!(of("('a')").literal, Some(Literal::Text("a".into())));
     assert!(of("-5").literal.is_none() && of("(x)").projection.is_some());
@@ -820,7 +804,7 @@ fn facts_follow_the_syntax() {
     ] {
         assert_eq!(range(source), expected, "{source}");
     }
-    let unary = Program::unary("> 5").unwrap().facts;
+    let unary = Place(&mut Slots::new(), Slot::ROOT).unary("> 5").facts;
     let range = Test::Range((Excluded(n(5)), Unbounded));
     assert_eq!(unary.tests.unwrap()[0].1, range);
 }

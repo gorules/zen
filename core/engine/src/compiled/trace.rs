@@ -5,7 +5,9 @@ use crate::model::{
 };
 use serde::{ser::SerializeStruct, Serialize, Serializer};
 use serde_json::Value;
+use std::cell::Cell;
 use std::fmt::Write;
+use std::rc::Rc;
 use std::sync::OnceLock;
 
 const RAW: &str = "$serde_json::private::RawValue";
@@ -13,20 +15,20 @@ const RAW: &str = "$serde_json::private::RawValue";
 #[derive(Debug, Clone, Default)]
 pub struct Trace {
     pub(super) text: Json,
-    marks: Vec<(usize, Mark)>,
+    pub(super) marks: Vec<(usize, Mark)>,
     steps: Vec<(String, String)>,
     scope: String,
     pub(super) lists: bool,
-    pub(super) held: Vec<(usize, Vec<Variable>)>,
 }
-#[derive(Debug, Clone, Copy)]
+/// What belongs at a place in the text and is not known when it is written.
+#[derive(Debug, Clone)]
 pub(super) enum Mark {
-    Perf(u64),
-    Open,
-    Close,
-    Execution,
-    Reads,
-    Operands,
+    /// The time a node took, once it is done.
+    Time(Rc<Cell<u64>>),
+    /// Results whose links show what is computed later.
+    Held(Rc<[Variable]>),
+    /// The end of an execution, which may have no reads or no operands.
+    Execution([bool; 2]),
 }
 
 impl Serialize for Trace {
@@ -87,37 +89,20 @@ impl Trace {
         self.marks.clear();
         self.steps.clear();
         self.scope.clear();
-        self.held.clear();
         self.lists = false
     }
     pub(super) fn mark(&mut self, mark: Mark) {
         self.marks.push((self.text.len(), mark))
-    }
-    pub(super) fn time(&mut self, perf: u64) {
-        let mut depth = 0;
-        for (_, mark) in self.marks.iter_mut().rev() {
-            match mark {
-                Mark::Close => depth += 1,
-                Mark::Open => depth -= 1,
-                Mark::Perf(ns) if depth == 0 => {
-                    *ns = perf;
-                    return;
-                }
-                _ => {}
-            }
-        }
     }
     pub(super) fn called(&self) -> bool {
         !self.text.is_empty()
     }
     pub(super) fn open_call(&mut self, id: &str) {
         self.text.push_str(Self::CALL);
-        self.mark(Mark::Open);
         self.scope.push('/');
         self.scope.push_str(&Json::escape(id))
     }
     pub(super) fn close_call(&mut self) {
-        self.mark(Mark::Close);
         self.text.push('}');
         self.scope
             .truncate(self.scope.rfind('/').expect("open call"))
@@ -128,33 +113,53 @@ impl Trace {
     pub(super) fn append(&mut self, child: Trace) {
         let base = self.text.len();
         self.text.push_str(&child.text);
-        self.marks
-            .extend(child.marks.iter().map(|&(at, mark)| (base + at, mark)));
+        let marks = child.marks.into_iter();
+        self.marks.extend(marks.map(|(at, mark)| (base + at, mark)));
         self.lists |= child.lists;
         let steps = child.steps.into_iter();
         let steps = steps.map(|(at, body)| (format!("{}{at}", self.scope), body));
         self.steps.extend(steps)
     }
 
-    fn splice(
-        text: &str,
-        range: std::ops::Range<usize>,
-        marks: &[(usize, Mark)],
-        out: &mut Json,
-        mut times: Option<&mut Vec<u64>>,
-    ) {
-        out.reserve(range.len());
-        let mut at = range.start;
-        for &(position, mark) in marks {
-            let Mark::Perf(perf) = mark else { continue };
-            out.push_str(&text[at..position]);
-            at = position;
-            match &mut times {
-                Some(times) => times.push(perf),
-                None => out.key("perf").integer(perf),
+    /// Whether no execution had reads, and whether none had operands. That is
+    /// said once for all of them.
+    fn absent(&self) -> [bool; 2] {
+        let ends = self.marks.iter().filter_map(|(_, mark)| match mark {
+            Mark::Execution(without) => Some(*without),
+            _ => None,
+        });
+        let many = ends.clone().nth(1).is_some();
+        ends.fold([many; 2], |[a, b], [c, d]| [a && c, b && d])
+    }
+    /// Write the text with what was open, but for the times if there is a
+    /// place for them.
+    fn write(&self, from: usize, out: &mut Json, mut times: Option<&mut Vec<u64>>) {
+        out.reserve(self.text.len() - from);
+        let absent = self.absent();
+        let mut at = from;
+        for (position, mark) in &self.marks {
+            out.push_str(&self.text[at..*position]);
+            at = *position;
+            match (mark, &mut times) {
+                (Mark::Time(ns), Some(times)) => times.push(ns.get()),
+                (Mark::Time(ns), None) => out.key("perf").integer(ns.get()),
+                (Mark::Held(values), _) => {
+                    let encode = |out: &mut Json, v: &Variable| out.encoded(&v.clone().into());
+                    match &values[..] {
+                        [v] => encode(out, v),
+                        _ => out.list(&values[..], encode),
+                    }
+                }
+                (Mark::Execution(without), _) => {
+                    for (i, key) in ["readsAbsent", "operandsAbsent"].iter().enumerate() {
+                        if without[i] && !absent[i] {
+                            out.key(key).push_str("true")
+                        }
+                    }
+                }
             }
         }
-        out.push_str(&text[at..range.end])
+        out.push_str(&self.text[at..])
     }
 
     pub(super) fn calls(&mut self, items: &mut [Trace]) {
@@ -170,8 +175,7 @@ impl Trace {
         let subs: Vec<_> = items.iter().filter(|item| item.called()).collect();
         let path = |sub: &Trace, times: Option<&mut Vec<u64>>| {
             let mut path = Json::default();
-            let range = Self::CALL.len() - 1..sub.text.len();
-            Self::splice(&sub.text, range, &sub.marks, &mut path, times);
+            sub.write(Self::CALL.len() - 1, &mut path, times);
             path
         };
         let raw = |out: &mut Json, path: &Json| out.push_str(path);
@@ -203,69 +207,39 @@ impl Trace {
     }
 
     pub(super) fn finish(&mut self, policy: bool, spare: &mut Json) {
-        for (at, values) in std::mem::take(&mut self.held).into_iter().rev() {
-            let mut json = Json::default();
-            let mut values = values.into_iter().map(Cell::from);
-            match values.len() {
-                1 => json.encoded(&values.next().expect("result")),
-                _ => json.list(values, |json, v| json.encoded(&v)),
-            }
-            self.text.insert_str(at, &json);
-            let later = self.marks.iter_mut().filter(|(position, _)| *position > at);
-            later.for_each(|(position, _)| *position += json.len())
-        }
         spare.clear();
         spare.push_str("{\"version\":1,\"kind\":");
         let mut requires = vec![];
         if policy {
-            let count =
-                |kind: fn(&Mark) -> bool| self.marks.iter().filter(|(_, mark)| kind(mark)).count();
-            let executions = count(|m| matches!(m, Mark::Execution));
-            let absent = |n| executions > 1 && n == executions;
-            let reads = absent(count(|m| matches!(m, Mark::Reads)));
-            let operands = absent(count(|m| matches!(m, Mark::Operands)));
             spare.string("policy");
             spare.key("engine").string(crate::ENGINE_VERSION);
-            if reads || operands {
+            let absent = ["reads", "operands"].into_iter().zip(self.absent());
+            let absent: Vec<_> = absent.filter(|(_, absent)| *absent).collect();
+            if !absent.is_empty() {
                 requires.push("absent-default");
-                let absent = [("reads", reads), ("operands", operands)];
-                let absent = absent.into_iter().filter(|(_, absent)| *absent);
-                spare
-                    .key("absent")
-                    .list(absent, |out, (key, _)| out.string(key))
+                let name = |out: &mut Json, (name, _)| out.string(name);
+                spare.key("absent").list(absent, name)
             }
             spare.key("executions").push('[');
-            let mut at = 0;
-            for &(position, mark) in &self.marks {
-                let missing = match mark {
-                    Mark::Reads if !reads => "readsAbsent",
-                    Mark::Operands if !operands => "operandsAbsent",
-                    _ => continue,
-                };
-                spare.push_str(&self.text[at..position]);
-                spare.key(missing).push_str("true");
-                at = position
-            }
-            spare.push_str(&self.text[at..]);
+            self.write(0, spare, None);
             spare.push(']')
         } else {
-            spare.string("graph");
-            spare.push(',');
-            Self::splice(&self.text, 0..self.text.len(), &self.marks, spare, None);
-            if self.lists {
-                requires.push("result-rows")
-            }
-            if !self.steps.is_empty() {
-                requires.push("steps");
-                spare.key("steps").list(&self.steps, |out, (scope, body)| {
-                    out.push('{');
-                    if !scope.is_empty() {
-                        out.key("in").string(scope)
-                    }
-                    out.item().push_str(body);
-                    out.push('}')
-                })
-            }
+            spare.push_str("\"graph\",");
+            self.write(0, spare, None)
+        }
+        if self.lists {
+            requires.push("result-rows")
+        }
+        if !self.steps.is_empty() {
+            requires.push("steps");
+            spare.key("steps").list(&self.steps, |out, (scope, body)| {
+                out.push('{');
+                if !scope.is_empty() {
+                    out.key("in").string(scope)
+                }
+                out.item().push_str(body);
+                out.push('}')
+            })
         }
         if !requires.is_empty() {
             spare
@@ -381,7 +355,7 @@ impl Model {
         table: &DecisionTableContent,
         switch: &Switch,
         i: usize,
-        input: impl Fn(usize) -> Cell<'v>,
+        input: impl Fn(usize) -> ValueRef<'v>,
         out: &mut Json,
     ) {
         let rule = self.labels().rules[i].get_or_init(|| {
@@ -422,7 +396,7 @@ impl Model {
         let mut found = std::collections::BTreeMap::new();
         for &j in &rule.references {
             let v = input(j);
-            if !matches!(v, Cell::Missing) {
+            if !matches!(v, ValueRef::Missing) {
                 let source = switch.inputs[j].source.as_ref().expect("reference");
                 found.entry(source.source.as_ref()).or_insert(v);
             }

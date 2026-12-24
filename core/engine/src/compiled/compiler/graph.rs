@@ -43,7 +43,7 @@ impl Program {
             children: Cache::default(),
         });
         Ok(Self {
-            code: linker.code,
+            expressions: linker.code.len(),
             sites: linker.sites,
             modules,
             slots: linker.slots,
@@ -99,7 +99,29 @@ impl Compiler {
             order.push(i);
             stack.extend(outbound[i].iter().rev());
         }
+        let last = |&i: &usize| {
+            let output = matches!(model.nodes[i].kind, DecisionNodeKind::OutputNode { .. });
+            output && outbound[i].is_empty()
+        };
+        order.sort_by_key(last);
         order
+    }
+
+    /// The edges between nodes which can run, in the order of the model.
+    fn links(model: &GraphContent, order: &[usize]) -> Vec<Link> {
+        let ids = order.iter().enumerate();
+        let ids: HashMap<_, _> = ids.map(|(k, &i)| (&model.nodes[i].id, k)).collect();
+        let link = |e: &DecisionEdge| {
+            let from = *ids.get(&e.source_id)?;
+            let to = *ids.get(&e.target_id)?;
+            let mut arms = None;
+            if let DecisionNodeKind::SwitchNode { content } = &model.nodes[order[from]].kind {
+                let leads = |s: &SwitchStatement| Some(&s.id) == e.source_handle.as_ref();
+                arms = Some(content.statements.iter().map(leads).collect())
+            }
+            Some(Link { from, to, arms })
+        };
+        model.edges.iter().filter_map(|e| link(e)).collect()
     }
 
     fn schema(
@@ -243,9 +265,6 @@ impl Compiler {
         let roots = paths.into_iter().filter_map(|p| p.split('.').next());
         Some(roots.map(Name::from).collect())
     }
-    fn reads(&self, e: &Expr, slot: Slot) -> bool {
-        e.reads(&self.code).any(|s| s == slot)
-    }
     fn shape(&self, node: &Node, routed: bool, shapes: &[Option<Vec<Name>>]) -> Option<Vec<Name>> {
         let mut lists = vec![];
         if node.carries() {
@@ -352,11 +371,16 @@ impl Compiler {
         let history = self.slots.scope();
         let enabled = cache::Links::history_enabled();
         let mut nodes: Vec<Node> = Vec::new();
-        let mut links = Vec::new();
         let mut shapes = Vec::new();
-        let mut ids = HashMap::default();
         let mut terminals = Vec::new();
         let order = Self::topology(&model);
+        let links = Self::links(&model, &order);
+        let mut into = vec![vec![]; order.len()];
+        let mut out = into.clone();
+        for (k, link) in links.iter().enumerate() {
+            into[link.to].push(k);
+            out[link.from].push(k)
+        }
         let routed = (model.nodes.iter()).any(|n| matches!(n.kind, SwitchNode { .. }));
         let mut occurrences = HashMap::default();
         for n in &model.nodes {
@@ -400,42 +424,20 @@ impl Compiler {
                 }
             }
             let id = NodeId(nodes.len());
-            let outgoing = model.edges.iter().filter(|e| e.source_id == node.id);
-            let outgoing: Vec<_> = outgoing.map(|e| &e.source_handle).collect();
-            let mut edges = Vec::new();
-            let incoming = model.edges.iter().enumerate().rev();
-            for (index, e) in incoming.filter(|(_, e)| e.target_id == node.id) {
-                let from: NodeId = ids[&e.source_id];
-                let gate = match &nodes[from.0].model.kind {
-                    SwitchNode { content } => {
-                        let from = |s: &SwitchStatement| Some(&s.id) == e.source_handle.as_ref();
-                        let arms: Vec<_> = content.statements.iter().map(from).collect();
-                        match arms.contains(&true) {
-                            true => Gate::Arms(arms),
-                            false => Gate::Closed,
-                        }
-                    }
-                    _ => Gate::Open,
-                };
-                let (from, to) = (from.0, id.0);
-                edges.push(Edge {
-                    from: NodeId(from),
-                    gate: gate.clone(),
-                });
-                links.push((index, Link { from, to, gate }));
-            }
+            let incoming = into[id.0].iter().rev();
+            let mut edges: Vec<_> = incoming
+                .map(|&k| Edge {
+                    from: NodeId(links[k].from),
+                    links: vec![k],
+                })
+                .collect();
             // First-hit arms routed to a common successor are one edge.
             if edges.len() > 1 && edges.iter().all(|e| e.from == edges[0].from) {
                 if let Op::Switch(s) = &nodes[edges[0].from.0].op {
                     if s.mode == Mode::Route {
-                        let mut mask = vec![false; s.cases.len()];
-                        for e in &edges {
-                            if let Gate::Arms(arms) = &e.gate {
-                                mask.iter_mut().zip(arms).for_each(|(m, arm)| *m |= arm)
-                            }
-                        }
-                        edges.truncate(1);
-                        edges[0].gate = Gate::Arms(mask);
+                        let all = edges.iter().flat_map(|e| e.links.iter().copied());
+                        edges[0].links = all.collect();
+                        edges.truncate(1)
                     }
                 }
             }
@@ -499,7 +501,7 @@ impl Compiler {
                 Some(e) => e.projection().unwrap_or_else(|| self.slots.scope()),
                 None => input,
             };
-            let projected = select.as_ref().and_then(Expr::projection);
+            let projected = select.as_ref().and_then(|e| e.projection());
             let scope_path = projected.and_then(|slot| self.pointer(input, slot));
             let looped = matches!(attrs.execution_mode, TransformExecutionMode::Loop);
             let item = looped.then(|| {
@@ -545,17 +547,9 @@ impl Compiler {
                         SwitchStatementHitPolicy::First => Mode::Route,
                         _ => Mode::Routes,
                     };
-                    let linked = |s: &SwitchStatement| {
-                        outgoing.iter().any(|handle| handle.as_ref() == Some(&s.id))
-                    };
-                    let mut connected = vec![];
-                    if !outgoing.is_empty() {
-                        connected.extend(content.statements.iter().map(linked))
-                    }
                     Op::Switch(Switch {
                         mode,
                         cases,
-                        connected,
                         ..Default::default()
                     })
                 }
@@ -566,17 +560,10 @@ impl Compiler {
                         list.push(self.assignment(scope, value, &e.key, &e.value));
                         scope.dollar = Some(value);
                     }
-                    let draws = |a: &Assignment| (usize::from(a.source.draws), false);
-                    let span = if self.effects - prior_effects > 1 {
-                        Span::plan(list.iter().map(draws))
-                    } else {
-                        Span::default()
-                    };
                     Op::Assign(Assign {
                         clash: Target::clash(list.iter().map(|a| &a.target)),
                         reopens: Target::reopen(list.iter().map(|a| &a.target)),
                         list,
-                        span,
                     })
                 }
                 DecisionTableNode { content } => {
@@ -640,7 +627,7 @@ impl Compiler {
             } else {
                 value
             };
-            if outgoing.is_empty() {
+            if out[id.0].is_empty() {
                 terminals.push((i, id));
             }
             let path = attrs.output_path.as_ref();
@@ -660,16 +647,15 @@ impl Compiler {
             let join =
                 (sources.len() > 1).then(|| self.join(&nodes, &shapes, sources, input, routed));
             self.merges |= attrs.pass_through || join.is_some();
-            ids.insert(node.id.clone(), id);
             let retain = matches!(node.kind, InputNode { .. })
                 && model.edges.len() >= model.nodes.len()
-                || outgoing.len() > 1;
+                || out[id.0].len() > 1;
             let rereads = |a: &Assignment| {
                 let keys = a.target.path.split('.').map(|k| Step::Field(k.into()));
                 let head = keys.clone().next();
                 let start = scope.nodes.zip(head).map(|(n, key)| n.version(input, &key));
                 let own = keys.fold(start.or(Some(input)), |s, key| self.slots.get(s?, key));
-                own.is_some_and(|slot| self.reads(&a.source, slot))
+                own.is_some_and(|slot| a.source.reads().any(|s| s == slot))
             };
             let merges = attrs.pass_through
                 && match &op {
@@ -709,7 +695,7 @@ impl Compiler {
         let terminals: Vec<_> = terminals.into_iter().map(|(_, id)| id).collect();
         let output = |(i, n): (usize, &Node)| matches!(n.op, Op::Output(_)).then_some(NodeId(i));
         let outputs = nodes.iter().enumerate().filter_map(output);
-        let whole = links.iter().all(|(_, l): &(_, Link)| l.gate == Gate::Open)
+        let whole = links.iter().all(|l| l.arms.is_none())
             && outputs
                 .chain(terminals.iter().copied())
                 .all(|id| id == terminals[0]);
@@ -719,7 +705,7 @@ impl Compiler {
             result = self.slots.scope();
             let open = |&from: &NodeId| Edge {
                 from,
-                gate: Gate::Open,
+                links: vec![],
             };
             let edges: Vec<_> = terminals.iter().map(open).collect();
             let join = self.join(&nodes, &shapes, &edges, result, routed);
@@ -741,13 +727,14 @@ impl Compiler {
                 value: self.slots.field(result, key),
             })
             .collect();
-        links.sort_by_key(|(i, _)| *i);
-        let links = links.into_iter().map(|(_, link)| link).collect();
+        let entry = nodes.iter().position(|n| matches!(n.op, Op::Input(_)));
         Ok(Graph {
-            span: Span::default(),
-            visits: (0..nodes.len()).map(NodeId).collect(),
+            serial: None,
+            entry: entry.expect("a graph has one input"),
+            into,
+            out,
             links,
-            walk: None,
+            courses: Default::default(),
             nodes,
             result,
             value,
@@ -789,31 +776,9 @@ impl Compiler {
             removed += effects - n.effects;
         }
         g.history = g.nodes.iter().any(|n| n.needs_history);
-        g.walk = Walk::plan(std::mem::take(&mut g.links), &g.nodes);
-        if let Some(walk) = &g.walk {
-            let ends = |id: &NodeId| matches!(g.nodes[id.0].op, Op::Output(_));
-            let visits = std::mem::take(&mut g.visits).into_iter();
-            let (outputs, mut visits): (Vec<_>, Vec<_>) = visits.partition(ends);
-            let gated: Vec<_> = (visits.iter().copied())
-                .filter(|id| walk.gated[id.0])
-                .collect();
-            // Every round reaches at least one more switch of a row.
-            let routed = |id: &&NodeId| g.nodes[id.0].routes() || g.nodes[id.0].needs_history;
-            for _ in 0..=gated.iter().filter(routed).count() {
-                visits.extend(&gated)
-            }
-            visits.extend(outputs);
-            g.visits = visits
-        }
-        g.span = Span::plan(g.visits.iter().map(|id| {
-            let node = &g.nodes[id.0];
-            // A selector and a body are separate observable sites. Child
-            // graphs and assignments otherwise delimit their own intervals.
-            let atomic = matches!(node.op, Op::Switch(_)) && node.in_turn()
-                || node.effects > 1 && node.select.as_ref().is_some_and(|e| e.draws);
-            (node.effects, atomic)
-        }));
-
+        let mut sites = (0..g.nodes.len()).filter(|&i| g.nodes[i].effects > 0);
+        let first = sites.next();
+        g.serial = first.filter(|_| sites.next().is_some());
         removed
     }
 }

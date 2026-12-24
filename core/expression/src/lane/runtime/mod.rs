@@ -3,9 +3,9 @@ mod columns;
 mod loops;
 mod scalar;
 
-use super::compiler::{Block, Branch, Op, Reg};
+use super::compiler::{Block, Branch, Op, Read, Reg};
 use super::kernels::{Kernel, Result};
-use super::{Column, Output, Program, Slot, ValueRef as Cell, View};
+use super::{Column, Output, Program, ValueRef as Cell, View};
 use super::{EvaluationContext, RuntimeOptions, Selection};
 use crate::context::Timezone;
 use crate::lane::builtins::{Input, Scratch};
@@ -79,15 +79,10 @@ impl Faults {
 pub(super) struct Domain<'m> {
     pub len: usize,
     pub mask: Option<&'m [bool]>,
-    pub rows: Selection<'m>,
 }
 impl Domain<'_> {
     pub fn all(len: usize) -> Self {
-        Self {
-            len,
-            mask: None,
-            rows: Selection::All,
-        }
+        Self { len, mask: None }
     }
     #[inline]
     pub fn active(self, i: usize) -> bool {
@@ -102,7 +97,8 @@ pub struct RunStats {
 #[derive(Default)]
 struct Arm<'a> {
     first: Vector<'a>,
-    rows: Vec<usize>,
+    /// The rows which take the second side, and those which take the first.
+    rows: [Vec<usize>; 2],
     mask: Vec<bool>,
     sides: Vec<Option<bool>>,
 }

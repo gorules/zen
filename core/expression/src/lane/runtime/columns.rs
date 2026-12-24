@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 #[derive(Default, Copy, Clone)]
 pub(super) enum Location {
-    Input(Slot),
+    Input(Read),
     /// Some items of lists which stay where they are.
     Filtered,
     Constant,
@@ -20,16 +20,16 @@ pub(super) enum Location {
 }
 
 /// Whose items a filter picked. A register can outlive the binding, so items
-/// of the storage are found again by the slot of their list.
+/// of the storage are found again by where their list is read.
 #[derive(Clone)]
 pub(super) enum Kept<'a> {
     Input(&'a Column<'a>),
     Computed(Rc<Output<'a>>),
-    Stored(Slot),
+    Stored(Read),
 }
 impl Default for Kept<'_> {
     fn default() -> Self {
-        Self::Stored(Slot::ROOT)
+        Self::Stored(Read::default())
     }
 }
 
@@ -290,38 +290,38 @@ impl<'a> Runner<'a> {
         let mut arm = self.arms.pop().unwrap_or_default();
         arm.sides.clear();
         arm.sides.resize(domain.len, None);
-        domain.rows.refine(domain.len, &mut arm.rows, |i| {
+        arm.rows.iter_mut().for_each(Vec::clear);
+        for i in (0..domain.len).filter(|&i| domain.active(i)) {
             if self.faults.failed(i) {
-                return false;
+                continue;
             }
-            let take = match branch.kind {
+            let side = match branch.kind {
                 Some(L::NullishCoalescing) => Ok(predicate.cell(b, i).is_null()),
                 Some(L::Or) => flags.test(i, "JumpIfTrue").map(|v| !v),
                 _ => flags.test(i, "JumpIfFalse"),
             };
-            match take {
-                Ok(side) => arm.sides[i] = Some(side),
+            match side {
+                Ok(side) => {
+                    arm.sides[i] = Some(side);
+                    arm.rows[usize::from(side)].push(i)
+                }
                 Err(e) => self.faults.set(i, e),
             }
-            arm.sides[i] == Some(true)
-        });
-        let taken = arm.rows.len();
-        if taken > 0 {
-            self.arm(b, &branch.yes, domain.len, &mut arm);
+        }
+        let [rest, taken] = arm.rows.each_ref().map(|rows| !rows.is_empty());
+        if taken {
+            self.arm(b, &branch.yes, domain.len, &mut arm.mask, &arm.rows[1]);
             let result = &mut self.vectors[branch.yes.result.index()];
             std::mem::swap(&mut arm.first, result);
         }
-        let rows = &mut arm.rows;
-        (domain.rows).refine(domain.len, rows, |i| arm.sides[i] == Some(false));
-        let rest = arm.rows.len();
-        if rest > 0 && !branch.no.code.is_empty() {
-            self.arm(b, &branch.no, domain.len, &mut arm)
+        if rest && !branch.no.code.is_empty() {
+            self.arm(b, &branch.no, domain.len, &mut arm.mask, &arm.rows[0])
         }
         let second = branch.no.result.index();
         self.vectors[test.index()] = predicate;
-        if rest == 0 && taken > 0 {
+        if taken && !rest {
             std::mem::swap(&mut self.vectors[d], &mut arm.first)
-        } else if taken == 0 && rest > 0 && branch.kind.is_none() {
+        } else if rest && !taken && branch.kind.is_none() {
             self.vectors.swap(d, second)
         } else {
             let mut out = std::mem::take(&mut self.vectors[d]);
@@ -334,19 +334,22 @@ impl<'a> Runner<'a> {
         }
         self.arms.push(arm);
     }
-    fn arm(&mut self, b: &Bound<'_, 'a>, code: &Block, len: usize, arm: &mut Arm<'a>) {
-        if arm.rows.len() == len {
+    fn arm(
+        &mut self,
+        b: &Bound<'_, 'a>,
+        code: &Block,
+        len: usize,
+        mask: &mut Vec<bool>,
+        rows: &[usize],
+    ) {
+        if rows.len() == len {
             return self.execute_columns(b, code, Domain::all(len));
         }
-        arm.mask.resize(len, false);
-        for &r in &arm.rows {
-            arm.mask[r] = true
-        }
-        let (mask, rows) = (Some(arm.mask.as_slice()), Selection::Indices(&arm.rows));
-        self.execute_columns(b, code, Domain { len, mask, rows });
-        for &r in &arm.rows {
-            arm.mask[r] = false
-        }
+        mask.resize(len, false);
+        rows.iter().for_each(|&r| mask[r] = true);
+        let active = Some(mask.as_slice());
+        self.execute_columns(b, code, Domain { len, mask: active });
+        rows.iter().for_each(|&r| mask[r] = false)
     }
     fn equality(
         &mut self,

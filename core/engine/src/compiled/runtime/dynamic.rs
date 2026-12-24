@@ -56,11 +56,15 @@ impl Resolved {
                         Op::Input(None) | Op::Output(None) => true,
                         Op::Assign(list) => list.iter().all(|a| {
                             !a.source.uses_dollar
-                                && plan.code[a.source.id.0].as_ref().is_ok_and(|code| {
+                                && a.source.program.as_ref().is_ok_and(|code| {
                                     code.facts.literal.as_ref().is_some()
                                         || code.facts.projection.is_some_and(|s| {
-                                            code.slots()[s].parent == Slot::ROOT
-                                                && matches!(code.slots()[s].step, Step::Field(_))
+                                            let path = &plan.slots[s];
+                                            matches!(path.step, Step::Field(_))
+                                                && matches!(
+                                                    plan.slots[path.parent].step,
+                                                    Step::Scope
+                                                )
                                         })
                                 })
                         }),
@@ -191,8 +195,7 @@ impl Frame<'_> {
         };
         let mut out = self.data.buffer();
         let mut f = Frame::new(&plan.slots);
-        f.start_child(rows.len(), cx);
-        f.descend(self, rows.iter().copied());
+        f.start_child(self, rows, cx);
         let from = node.each.map_or(node.arg, |e| e.item);
         // Resolved plans borrow the caller's live view until this invocation
         // returns.
@@ -214,7 +217,6 @@ impl Frame<'_> {
         let mut inner = Context {
             evaluation: cx.evaluation,
             history: parent.as_ref().map(|h| h as &dyn history::History),
-            code: &plan.code,
             steps: cx.steps,
             host: plan.host.as_ref(),
             children: cx.children,

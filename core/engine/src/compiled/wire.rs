@@ -2,7 +2,6 @@ use super::{Cell, Kinds};
 use crate::decision_graph::cleaner::ZEN_RESERVED_PROPERTIES;
 use crate::Variable;
 use rust_decimal::Decimal;
-use smallvec::SmallVec;
 use std::fmt::Write;
 
 #[derive(Debug, Clone, Default)]
@@ -129,7 +128,7 @@ impl Json {
             Cell::Number(n) => self.number(*n),
             Cell::Text(text) => self.string(text),
             Cell::String(text) => self.string(text),
-            Cell::Object(_) | Cell::Array(_) | Cell::Dynamic(_) => self.variable(&v.materialize()),
+            Cell::Dynamic(d) => self.string(&d.to_string()),
             v => match v.list_len() {
                 Some(len) => self.list(0..len, |json, i| json.encoded(&v.element(i))),
                 None => {
@@ -138,21 +137,6 @@ impl Json {
                     self.record(fields, Self::encoded)
                 }
             },
-        }
-    }
-    fn variable(&mut self, v: &Variable) {
-        match v {
-            Variable::String(text) => self.string(text),
-            Variable::Dynamic(d) => self.string(&d.to_string()),
-            Variable::Array(items) => self.list(items.borrow().iter(), Self::variable),
-            Variable::Object(fields) => {
-                let fields = fields.borrow();
-                let mut sorted: SmallVec<[(&str, &Variable); 16]> =
-                    fields.iter().map(|(k, v)| (k.as_str(), v)).collect();
-                sorted.sort_unstable_by_key(|(k, _)| *k);
-                self.record(sorted.into_iter(), Self::variable)
-            }
-            scalar => self.encoded(&scalar.clone().into()),
         }
     }
     /// An object with any names, which must not read as markers. The history

@@ -1,13 +1,55 @@
 use super::*;
+use lane::Names;
+use std::collections::hash_map::Entry;
 
-struct Links {
-    mapping: Mapping,
+/// The slots which the names of one expression lead to.
+struct Linked<'s, 'g> {
+    scope: Scope<'g>,
+    slots: &'s mut Slots,
     dollar: bool,
     context: bool,
-    records: Option<Box<Bindings>>,
+    history: Vec<(Slot, Box<[Step]>)>,
 }
-
-type Aliases = smallvec::SmallVec<[(Slot, Slot); 4]>;
+impl Names for Linked<'_, '_> {
+    fn root(&self) -> Slot {
+        self.scope.input
+    }
+    fn record(&self) -> Option<Slot> {
+        self.scope.record
+    }
+    fn slot(&mut self, path: &[Step]) -> Slot {
+        let Scope {
+            input,
+            dollar,
+            nodes,
+            ..
+        } = self.scope;
+        let Some((head, rest)) = path.split_first() else {
+            return input;
+        };
+        let named = |name: &str| matches!(head, Step::Field(key) if key == name);
+        self.context |= named("$") || named("$nodes");
+        let (base, rest) = match (dollar, nodes) {
+            (Some(dollar), _) if named("$") => {
+                self.dollar = true;
+                (dollar, rest)
+            }
+            (_, Some(nodes)) if named("$nodes") => match nodes.locate(rest) {
+                Some(place) => place,
+                None => {
+                    let slot = self.slots.below(nodes.slot, rest);
+                    if self.history.iter().all(|(s, _)| *s != slot) {
+                        self.history.push((slot, rest.into()))
+                    }
+                    return slot;
+                }
+            },
+            (_, Some(nodes)) if nodes.fields && !named("$") => (nodes.version(input, head), path),
+            _ => (input, path),
+        };
+        self.slots.below(base, rest)
+    }
+}
 
 impl Published<'_> {
     /// The output a name stands for, if every row has it. A name that others
@@ -29,99 +71,58 @@ impl Published<'_> {
         let line = Edge::line(self.edges, self.nodes).take_while(kept);
         line.fold(input, |s, n| if n.output == s { n.input } else { s })
     }
-    fn bind(self, history: Slot, local: &Slots, slots: &mut Slots, aliases: &mut Aliases) {
-        aliases.push((history, self.slot));
-        if self.items {
-            return; // Item rows need the parent mapping.
-        }
-        for &name in local.children(history) {
-            let Step::Field(k) = &local[name].step else {
-                continue;
-            };
-            let Some(target) = self.output(k) else {
-                continue;
-            };
-            if self.nested_input != Some(target) {
-                aliases.push((name, target));
-                continue;
-            }
-            // The child input has a virtual field for its parent's history.
-            for &field in local.children(name) {
-                if let Step::Field(key) = &local[field].step {
-                    if key.as_str() != "$nodes" {
-                        aliases.push((field, slots.field(target, key)));
-                    }
-                }
-            }
-        }
-    }
-
-    fn path(self, slots: &Slots, mut target: Slot) -> Option<Box<[Step]>> {
-        if target != self.slot && !slots.ancestors(target).any(|s| s == self.slot) {
+    /// The slot of a node named in `$nodes`, and the rest of the path. What
+    /// depends on the row has none.
+    fn locate<'p>(&self, path: &'p [Step]) -> Option<(Slot, &'p [Step])> {
+        let (Step::Field(name), rest) = path.split_first()? else {
             return None;
-        }
-        let mut path = Vec::new();
-        while target != self.slot {
-            let step = &slots[target];
-            path.push(step.step.clone());
-            target = step.parent;
-        }
-        path.reverse();
-        Some(path.into_boxed_slice())
+        };
+        // Item rows need the parent mapping.
+        let output = self.output(name).filter(|_| !self.items)?;
+        // The child input has a virtual field for its parent's history.
+        let own = matches!(rest.first(), Some(Step::Field(key)) if key != "$nodes");
+        (own || self.nested_input != Some(output)).then_some((output, rest))
     }
 }
 
-impl Scope<'_> {
-    fn link(self, program: &lane::Program, slots: &mut Slots) -> Links {
-        let local = program.slots();
-        let mut aliases = Aliases::new();
-        let input = local.get(Slot::ROOT, Step::Field("$".into()));
-        let history_slot = local.get(Slot::ROOT, Step::Field("$nodes".into()));
-        let mut context = input.is_some() || history_slot.is_some();
-        let mut dollar = input.is_some() && self.dollar.is_some();
-        if let Some(pair) = input.zip(self.dollar) {
-            aliases.push(pair);
-        }
-        if let Some((slot, nodes)) = history_slot.zip(self.nodes) {
-            nodes.bind(slot, local, slots, &mut aliases);
-        }
-        for nodes in self.nodes.iter().filter(|n| n.fields) {
-            for &s in local.children(Slot::ROOT) {
-                let step = &local[s].step;
-                let version = nodes.version(self.input, step);
-                if version != self.input && Some(s) != input && Some(s) != history_slot {
-                    aliases.push((s, slots.add(version, step.clone())))
-                }
-            }
-        }
-        let mut mapping = slots.link_with(self.input, local, &aliases);
-        mapping.record = self.record;
-        let mut root = None;
-        let mut history = vec![];
-        if self.nodes.is_some() || self.dollar.is_some() {
-            for s in program.reads() {
-                if s == Slot::ROOT {
-                    root = Some(self.input);
-                    dollar |= self.dollar.is_some();
-                    context = true;
-                } else if let Some(nodes) = self.nodes.filter(|_| history_slot.is_some()) {
-                    if let Some(path) = nodes.path(slots, mapping[s]) {
-                        history.push((s, path));
-                    }
-                }
-            }
-        }
-        let records = (root.is_some() || !history.is_empty()).then(|| {
+impl Code {
+    fn new(
+        id: ExprId,
+        source: &Name,
+        kind: ExpressionKind,
+        steps: bool,
+        scope: Scope,
+        slots: &mut Slots,
+    ) -> Self {
+        let mut names = Linked {
+            scope,
+            slots,
+            dollar: false,
+            context: false,
+            history: vec![],
+        };
+        let program = lane::Program::linked(source, kind, steps, &mut names);
+        let whole = (scope.nodes.is_some() || scope.dollar.is_some())
+            && program.as_ref().is_ok_and(lane::Program::whole);
+        let Linked {
+            dollar,
+            context,
+            history,
+            ..
+        } = names;
+        let records = (whole || !history.is_empty()).then(|| {
             Box::new(Bindings {
-                root,
-                dollar: self.dollar,
+                root: whole.then_some(scope.input),
+                dollar: scope.dollar,
                 history,
             })
         });
-        Links {
-            mapping,
-            dollar,
-            context,
+        Self {
+            id,
+            source: source.clone(),
+            program,
+            uses_dollar: dollar || whole && scope.dollar.is_some(),
+            reads_context: context || whole,
             records,
         }
     }
@@ -150,62 +151,39 @@ impl Compiler {
         }
     }
     pub(super) fn widen(&mut self, list: Slot, item: Slot) {
-        for code in self.code.iter().flatten() {
-            let slots = code.slots();
-            let step = &self.slots[list].step;
-            if code.reads().any(|s| slots[s].step == *step) {
-                for (scope, path) in slots.iter().skip(1) {
-                    if matches!(path.step, Step::Scope) {
-                        self.slots.adopt(item, scope, &slots.fields(scope))
-                    }
+        let step = self.slots[list].step.clone();
+        let named = matches!(step, Step::Field(_));
+        for program in self.code.iter().flat_map(|code| &code.program) {
+            let mut reads = program.reads();
+            if reads.any(|s| s == list || named && self.slots[s].step == step) {
+                for path in program.items() {
+                    self.slots.below(item, path);
                 }
             }
         }
     }
     pub fn expression(&mut self, scope: Scope, source: &Name) -> Expr {
-        self.compile(scope, source, false)
+        self.compile(scope, source, ExpressionKind::Standard)
     }
-    fn compile(&mut self, scope: Scope, source: &Name, unary: bool) -> Expr {
-        let form = if unary { Form::Unary } else { Form::Standard };
-        let id = *self.ids.entry((source.clone(), form)).or_insert_with(|| {
-            let id = ExprId(self.code.len());
-            self.code.push(match form {
-                Form::Unary => lane::Program::unary(source),
-                Form::Standard if self.steps => lane::Program::standard_with_steps(source),
-                Form::Standard => lane::Program::standard(source),
-            });
-            id
-        });
-        self.sites += 1;
-        let mut uses_dollar = false;
-        let mut reads_context = false;
-        let mut records = None;
-        let mut projection = None;
-        let mut draws = false;
-        let linked = self.code[id.0].as_ref().map_err(Clone::clone).map(|p| {
-            draws = p.draws();
-            self.effects += usize::from(draws);
-            let links = scope.link(p, &mut self.slots);
-            uses_dollar = links.dollar;
-            reads_context = links.context;
-            records = links.records;
-            let mapping = links.mapping;
-            if records.is_none() {
-                projection = p.facts.projection.map(|s| mapping[s]);
+    /// Equal expressions of one place are compiled once.
+    fn compile(&mut self, mut scope: Scope, source: &Name, kind: ExpressionKind) -> Expr {
+        let local = kind == ExpressionKind::Unary || source.contains('$');
+        scope.dollar = scope.dollar.filter(|_| local);
+        let view = scope.nodes.map(|n| (n.slot, n.nodes.len()));
+        let place = (scope.input, scope.dollar, view);
+        let code = match self.ids.entry((source.clone(), kind.clone(), place)) {
+            Entry::Occupied(known) => self.code[known.get().0].clone(),
+            Entry::Vacant(entry) => {
+                let id = *entry.insert(ExprId(self.code.len()));
+                let steps = self.steps && kind == ExpressionKind::Standard;
+                let code = Arc::new(Code::new(id, source, kind, steps, scope, &mut self.slots));
+                self.code.push(code.clone());
+                code
             }
-            mapping
-        });
-        Expr {
-            id,
-            predicate: None,
-            projection,
-            draws,
-            uses_dollar,
-            reads_context,
-            records,
-            source: source.clone(),
-            linked,
-        }
+        };
+        self.sites += 1;
+        self.effects += usize::from(code.draws());
+        code
     }
 
     pub fn table(
@@ -233,7 +211,7 @@ impl Compiler {
                 }
             })
             .collect();
-        let mut cases: Vec<_> = rules
+        let cases: Vec<_> = rules
             .iter()
             .map(|rule| {
                 let tests = inputs
@@ -247,7 +225,10 @@ impl Compiler {
                                 ..scope
                             },
                             source,
-                            unary,
+                            match unary {
+                                true => ExpressionKind::Unary,
+                                false => ExpressionKind::Standard,
+                            },
                         ))
                     })
                     .collect();
@@ -279,34 +260,7 @@ impl Compiler {
                 })
         });
         let reference = reference.map(|dollar| (dollar, self.slots.field(scope.input, "$")));
-        // Equal tests in the same input column have one answer, unless they
-        // draw or read the changing local $.
-        let mut predicates = 0;
-        if reference.is_none() {
-            let mut seen: HashMap<(usize, ExprId), usize> = HashMap::default();
-            for case in &cases {
-                for (j, test) in case.tests.iter().enumerate() {
-                    if let Some(e) = test {
-                        *seen.entry((j, e.id)).or_default() += 1;
-                    }
-                }
-            }
-            let mut groups = HashMap::default();
-            for case in &mut cases {
-                for (j, test) in case.tests.iter_mut().enumerate() {
-                    if let Some(e) = test {
-                        if seen[&(j, e.id)] > 1 && e.linked.is_ok() && !e.draws {
-                            e.predicate = Some(*groups.entry((j, e.id)).or_insert_with(|| {
-                                predicates += 1;
-                                predicates - 1
-                            }));
-                        }
-                    }
-                }
-            }
-        }
         Switch {
-            predicates,
             reference,
             inputs,
             outputs,

@@ -22,6 +22,13 @@ impl Published<'_> {
         let nearest = named.next()?;
         (named.count() + 1 == self.occurrences[name]).then_some(nearest)
     }
+    /// The version of the input in which a field was written last.
+    pub(super) fn version(&self, input: Slot, field: &Step) -> Slot {
+        let kept =
+            |n: &&Node| n.carries() && n.changes.as_ref().is_some_and(|keys| !keys.contains(field));
+        let line = Edge::line(self.edges, self.nodes).take_while(kept);
+        line.fold(input, |s, n| if n.output == s { n.input } else { s })
+    }
     fn bind(self, history: Slot, local: &Slots, slots: &mut Slots, aliases: &mut Aliases) {
         aliases.push((history, self.slot));
         if self.items {
@@ -78,7 +85,17 @@ impl Scope<'_> {
         if let Some((slot, nodes)) = history_slot.zip(self.nodes) {
             nodes.bind(slot, local, slots, &mut aliases);
         }
-        let mapping = slots.link_with(self.input, local, &aliases);
+        for nodes in self.nodes.iter().filter(|n| n.fields) {
+            for &s in local.children(Slot::ROOT) {
+                let step = &local[s].step;
+                let version = nodes.version(self.input, step);
+                if version != self.input && Some(s) != input && Some(s) != history_slot {
+                    aliases.push((s, slots.add(version, step.clone())))
+                }
+            }
+        }
+        let mut mapping = slots.link_with(self.input, local, &aliases);
+        mapping.record = self.record;
         let mut root = None;
         let mut history = vec![];
         if self.nodes.is_some() || self.dollar.is_some() {

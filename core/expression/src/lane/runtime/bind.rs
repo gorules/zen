@@ -303,9 +303,10 @@ impl<'p, 'a> Bound<'p, 'a> {
     pub(super) fn in_input(&self, s: Slot) -> bool {
         match self.source {
             Backing::Linked(data, map, _) => {
-                let path = &data.layout()[map[s]];
-                path.parent == map[self.root] && !matches!(path.step, Step::Scope)
-                    || matches!(&self.program.slots()[s].step, Step::Field(k) if k == "$")
+                let path = &self.program.slots()[s];
+                let stored = !matches!(data.layout()[map[s]].step, Step::Scope);
+                path.parent == self.root && stored
+                    || matches!(&path.step, Step::Field(k) if k == "$")
             }
             _ => true,
         }
@@ -316,12 +317,12 @@ impl<'p, 'a> Bound<'p, 'a> {
         }
         let known = match self.source {
             _ if self.outer(s).is_some() => false,
-            Backing::Linked(_, _, selection) => {
+            Backing::Linked(data, map, selection) => map.record.is_none_or(|root| {
                 let rows = (0..domain.len).filter(|&i| domain.active(i));
                 let rows = || rows.filter_map(|i| selection.index(i)).collect::<Vec<_>>();
-                let root = self.reader(self.root);
+                let root = data.reader(root);
                 root.scoped() || !self.in_input(s) || !root.kinds(&rows()).has(Kinds::FIELDLESS)
-            }
+            }),
             Backing::Input(v) => matches!(v.column(), Column::Struct(_)),
             Backing::Items(_) => false,
         };

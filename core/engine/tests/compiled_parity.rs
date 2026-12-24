@@ -392,3 +392,41 @@ async fn a_policy_leaves_the_values_of_its_caller_alone() {
         assert_eq!(json!(rows[0]), row)
     }
 }
+
+#[tokio::test]
+async fn a_later_loop_knows_no_more_of_its_items_than_the_first() {
+    let each = json!({
+        "executionMode": "loop", "inputField": "items", "outputPath": "items",
+        "passThrough": true
+    });
+    let table = |id: &str| {
+        let table = Case::table(each.clone(), &[("", "[v]")]);
+        Case::node(
+            id,
+            "decisionTableNode",
+            table["nodes"][1]["content"].clone(),
+        )
+    };
+    let case = Case::new(Case::chain(vec![table("a"), table("b")]));
+    let rows = [json!({"items": [[{"v": 5}], {"v": 0}]})];
+    let expected = [json!({"items": [[{"v": 5}], {"v": 0, "k": [0]}]})];
+    case.as_v1(&rows, &expected).await;
+}
+
+#[tokio::test]
+async fn a_chain_over_an_input_without_fields_finds_what_its_nodes_add() {
+    let table = json!({"outputPath": null, "passThrough": true});
+    let table = Case::table(table, &[("a == 1", "7"), ("a == null", "8")]);
+    let fields = json!([{"id": "p", "key": "p", "value": "k ?? 0"}]);
+    let fields = json!({"expressions": fields, "passThrough": true});
+    let case = Case::new(Case::chain(vec![
+        table["nodes"][1].clone(),
+        Case::node("e", "expressionNode", fields.clone()),
+        Case::node("f", "expressionNode", fields),
+    ]));
+    let rows = [json!({"a": 1}), json!({"a": 2}), json!(null), json!(5)];
+    let found = json!({"k": 8, "p": 8});
+    let expected = [json!({"a": 1, "k": 7, "p": 7}), json!({"a": 2, "p": 0})];
+    let expected = [&expected[..], &[found.clone(), found]].concat();
+    case.as_v1(&rows, &expected).await;
+}

@@ -568,10 +568,13 @@ impl<'a> Frame<'a> {
         if select.projection().is_none() {
             let out = self.eval(select, live, Site::Node(node), cx);
             self.scatter(node.arg, live, out)
-        } else if !self.data.reader(node.input).records(live) {
+        } else if !self.records(node.given, live) {
             let out = self.eval(select, live, Site::Node(node), cx);
             self.data.recycle(out)
         }
+    }
+    fn records(&self, given: Option<Slot>, rows: &[usize]) -> bool {
+        given.is_none_or(|s| self.data.reader(s).records(rows))
     }
     fn forward(&mut self, node: &Node, rows: &[usize]) -> bool {
         match &node.publish {
@@ -579,10 +582,9 @@ impl<'a> Frame<'a> {
                 self.data.forward(*target, node.value)
             }
             Publish::Fields(patches) => {
-                let input = node.each.map_or(node.input, |e| e.item);
-                if !self.data.forwards(node.output, input, rows)
-                    || !self.data.reader(input).records(rows)
-                {
+                let whole = (node.input, node.given);
+                let (input, given) = node.each.map_or(whole, |e| (e.item, Some(e.item)));
+                if !self.data.forwards(node.output, input, rows) || !self.records(given, rows) {
                     return false;
                 }
                 self.data.forward(node.output, input);
@@ -756,7 +758,6 @@ impl<'a> Frame<'a> {
         self.raise(&mut frame, rows.iter().copied().zip(ranges));
         let attrs = &node.attrs;
         let result = node.item_result();
-        let record = || self.data.reader(node.input).kinds(rows) == Kinds::RECORD;
         let list = list.filter(|&target| {
             let ordered = || rows.windows(2).all(|r| r[0] < r[1]);
             let flat = || frame.data.flat(node.value, &domain, Some(item)).len() == len;
@@ -768,7 +769,7 @@ impl<'a> Frame<'a> {
             if !full && !(self.data.vacant(fresh) && ordered()) {
                 return false;
             }
-            !attrs.pass_through || record() && (node.patched() || flat())
+            !attrs.pass_through || self.records(node.given, rows) && (node.patched() || flat())
         });
         let list = list.filter(|_| !node.patched() || frame.forward(node, &domain));
         let mut lists = vec![];

@@ -175,6 +175,7 @@ impl Slots {
         Mapping {
             source: local.id,
             target: self.id,
+            record: Some(root),
             addresses,
         }
     }
@@ -192,6 +193,9 @@ pub struct Mapping {
     source: u64,
     target: u64,
     addresses: Vec<Slot>,
+    /// The root is a record on every row where this slot is one, or on all
+    /// rows without it.
+    pub record: Option<Slot>,
 }
 impl Mapping {
     /// Rebind one lexical item scope to a published list domain without
@@ -219,6 +223,7 @@ impl Mapping {
         Some(Self {
             source: self.source,
             target: enclosing.id,
+            record: Some(item),
             addresses,
         })
     }

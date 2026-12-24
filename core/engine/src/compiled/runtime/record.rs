@@ -341,7 +341,7 @@ impl<'a> Frame<'a> {
             list.dedup_by_key(|c| c.key);
             changes = Some(list)
         }
-        let record = data.record_scope(node.input);
+        let record = node.given.is_none_or(|s| data.record_scope(s));
         for &r in live {
             let trace = &mut traces[r];
             trace.time(perf);

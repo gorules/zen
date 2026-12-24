@@ -470,7 +470,13 @@ impl Compiler {
                 _ => None,
             };
             let input = incoming.map_or(input, |_| self.slots.scope());
+            let records = sources.iter().filter_map(|e| nodes[e.from.0].record());
+            let given = match incoming {
+                None if !entry => records.reduce(|a, b| if a == b { a } else { input }),
+                _ => Some(input),
+            };
             let mut scope = Scope {
+                record: given,
                 nodes: enabled.then_some(Published {
                     slot: history,
                     nodes: &nodes,
@@ -481,6 +487,7 @@ impl Compiler {
                         .find(|n| !stack.is_empty() && matches!(n.op, Op::Input(_)))
                         .map(|n| n.output),
                     items: false,
+                    fields: false,
                 }),
                 ..Scope::new(input)
             };
@@ -501,9 +508,13 @@ impl Compiler {
                 nodes.iter().find(source).map_or(item, Node::item_result)
             });
             if let Some(nodes) = scope.nodes.as_mut() {
-                nodes.items = item.is_some()
+                nodes.items = item.is_some();
+                nodes.fields = item.is_none()
             }
             scope.input = item.unwrap_or(arg);
+            if item.is_some() || arg != input {
+                scope.record = Some(scope.input)
+            }
             let mut value = self.slots.scope();
             let salt = salt ^ (history.index() as u64).rotate_left(32);
             let mut op = match &node.kind {
@@ -655,7 +666,9 @@ impl Compiler {
                 || outgoing.len() > 1;
             let rereads = |a: &Assignment| {
                 let keys = a.target.path.split('.').map(|k| Step::Field(k.into()));
-                let own = keys.fold(Some(input), |s, key| self.slots.get(s?, key));
+                let head = keys.clone().next();
+                let start = scope.nodes.zip(head).map(|(n, key)| n.version(input, &key));
+                let own = keys.fold(start.or(Some(input)), |s, key| self.slots.get(s?, key));
                 own.is_some_and(|slot| self.reads(&a.source, slot))
             };
             let merges = attrs.pass_through
@@ -672,6 +685,7 @@ impl Compiler {
                 edges,
                 incoming,
                 input,
+                given,
                 select,
                 arg,
                 each,

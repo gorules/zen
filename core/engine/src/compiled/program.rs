@@ -527,6 +527,19 @@ impl Node {
     pub fn carries(&self) -> bool {
         self.attrs.pass_through || matches!(&self.op, Op::Output(None)) || self.routes()
     }
+    /// The slot whose records make the output one, if it is not always one.
+    pub fn record(&self) -> Option<Slot> {
+        let path = self.attrs.output_path.as_deref();
+        match &self.op {
+            _ if path.is_some_and(|p| !p.is_empty()) => None,
+            _ if path.is_some() || self.each.is_some() => Some(self.output),
+            Op::Assign(_) => None,
+            Op::Call(Child::Linked(g)) if !g.exports.is_empty() => None,
+            Op::Switch(s) if s.mode == Mode::Collect => Some(self.output),
+            Op::Switch(_) | Op::Output(None) if self.carries() => self.given,
+            _ => Some(self.output),
+        }
+    }
     pub fn routes(&self) -> bool {
         matches!(&self.op, Op::Switch(s) if matches!(s.mode, Mode::Route | Mode::Routes))
     }
@@ -544,6 +557,7 @@ pub(super) struct Node {
     pub edges: Vec<Edge>,
     pub incoming: Option<Slot>,
     pub input: Slot,
+    pub given: Option<Slot>,
     pub select: Option<Expr>,
     pub arg: Slot,
     pub each: Option<Each>,

@@ -108,7 +108,11 @@ impl Dispatch {
 }
 #[derive(Clone, Copy, PartialEq)]
 pub(in crate::compiled) enum Subject {
-    Slot { slot: Slot, root: Slot },
+    /// A field, and the slot whose records make what it is read from one.
+    Slot {
+        slot: Slot,
+        root: Option<Slot>,
+    },
     Input(usize),
 }
 pub(in crate::compiled) struct Address {
@@ -386,14 +390,14 @@ impl Compiler {
                 Some(match e.projection.filter(|_| e.records.is_none()) {
                     Some(slot) => Subject::Slot {
                         slot,
-                        root: links[Slot::ROOT],
+                        root: links.record,
                     },
                     None => Subject::Input(column),
                 })
             }
             _ => Some(Subject::Slot {
                 slot: map[slot],
-                root: map[Slot::ROOT],
+                root: map.record,
             }),
         };
         (tests.iter())

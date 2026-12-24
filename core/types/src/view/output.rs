@@ -440,7 +440,9 @@ enum Binding<'a> {
     Calculated(Output<'a>),
     Shared(Rc<Output<'a>>),
     List(usize, Slot),
-    Forward(Slot),
+    /// The version below, and the first one of the chain when it holds for
+    /// all rows.
+    Forward(Slot, Option<Slot>),
     Unbound,
 }
 
@@ -649,9 +651,11 @@ impl<'a> Storage<'a> {
         let slot = self.origin(slot);
         self.touch(slot);
         self.retaining = true;
-        self.retained[slot.index()].get_or_insert_with(OnceCell::new);
-        if let Binding::Forward(source) = self.bindings[slot.index()] {
-            self.retain_patched(source)
+        if self.retained[slot.index()].is_none() {
+            self.retained[slot.index()] = Some(OnceCell::new());
+            if let Binding::Forward(source, _) = self.bindings[slot.index()] {
+                self.retain_patched(source)
+            }
         }
         for i in 0..self.children[slot.index()].len() {
             self.retain_patched(self.children[slot.index()][i])
@@ -817,8 +821,11 @@ impl<'a> Storage<'a> {
         self.reader(s).scoped()
     }
     pub(super) fn scoped(&self, s: Slot) -> bool {
-        let below = self.resolve(s, true);
-        below.is_some_and(|v| v.scoped() || self.patched[s.index()] && v.vacant())
+        self.base(s).is_some_and(|base| {
+            let patched = self.patched[s.index()] || self.patched[base.index()];
+            let below = self.resolve(base, true);
+            below.is_some_and(|v| v.scoped() || patched && v.vacant())
+        })
     }
     pub fn input(&self, s: Slot) -> Option<Column<'a>> {
         let view = self.input_view(s)?;
@@ -856,7 +863,7 @@ impl<'a> Storage<'a> {
                 break;
             }
             match &self.bindings[s.index()] {
-                Binding::Forward(source) => {
+                Binding::Forward(source, _) => {
                     s = *source;
                     while let Some(&step) = steps.last()
                         && let Some(field) = self.layout.get(s, step.clone())
@@ -898,7 +905,7 @@ impl<'a> Storage<'a> {
             Binding::Calculated(out) => Source::Output(out),
             Binding::Shared(out) => Source::Output(out),
             Binding::Unbound => Source::Missing,
-            Binding::List(..) | Binding::Forward(_) => return None,
+            Binding::List(..) | Binding::Forward(..) => return None,
         });
         for step in steps {
             reader = reader.project(step)
@@ -1167,16 +1174,13 @@ impl<'a> Storage<'a> {
     }
     /// None when the answer differs per row.
     pub(super) fn kinds(&self, s: Slot, rows: &[usize]) -> Option<Kinds> {
-        if self.layers(s).any(|s| !self.active[s.index()].is_empty()) {
-            return None;
-        }
-        let root = self.layers(s).last()?;
-        let base = match self.bindings[root.index()] {
+        let base = self.base(s)?;
+        let base = match self.bindings[base.index()] {
             Binding::List(id, _) => {
                 let dense = self.domains[id].exceptions.is_empty();
                 return dense.then_some(Kinds::LIST);
             }
-            _ => self.resolve(root, true)?.kinds(rows),
+            _ => self.resolve(base, true)?.kinds(rows),
         };
         if base != Kinds::MISSING {
             return (!base.has(Kinds::MISSING)).then_some(base);
@@ -1197,9 +1201,17 @@ impl<'a> Storage<'a> {
     }
     fn layers(&self, s: Slot) -> impl Iterator<Item = Slot> + '_ {
         std::iter::successors(Some(s), |s| match self.bindings[s.index()] {
-            Binding::Forward(source) => Some(source),
+            Binding::Forward(source, _) => Some(source),
             _ => None,
         })
+    }
+    /// The last layer of a version, unless one of them differs per row.
+    fn base(&self, s: Slot) -> Option<Slot> {
+        match self.bindings[s.index()] {
+            _ if !self.active[s.index()].is_empty() => None,
+            Binding::Forward(_, base) => base,
+            _ => Some(s),
+        }
     }
 
     pub fn layout(&self) -> &'a Slots {
@@ -1217,17 +1229,21 @@ impl<'a> Storage<'a> {
     /// Project an earlier, immutable scope through a new address. The
     /// caller keeps the source alive and unchanged until reset.
     pub fn forward(&mut self, target: Slot, source: Slot) {
-        if self.follows(target, source) {
-            return;
+        let origin = self.origin(source);
+        let base = self.base(origin);
+        // Other rows may have been written since the target was forwarded.
+        if self.follows(target, source)
+            && let Binding::Forward(_, known) = &mut self.bindings[target.index()]
+        {
+            return *known = base;
         }
         assert!(
             source.index() < target.index() && !self.layout.ancestors(target).any(|p| p == source)
         );
-        let source = self.origin(source);
-        self.replace(target, Binding::Forward(source));
+        self.replace(target, Binding::Forward(origin, base));
     }
     fn follows(&self, target: Slot, source: Slot) -> bool {
-        matches!(self.bindings[target.index()], Binding::Forward(s)
+        matches!(self.bindings[target.index()], Binding::Forward(s, _)
             if s == source || s == self.origin(source))
     }
     pub fn forwards(&self, target: Slot, source: Slot, rows: &[usize]) -> bool {
@@ -1413,11 +1429,14 @@ impl<'a> Storage<'a> {
     }
     fn forward_of(&self, s: Slot, row: usize) -> Option<Slot> {
         match self.bindings[s.index()] {
-            Binding::Forward(source) if self.active(s, row) => Some(source),
+            Binding::Forward(source, _) if self.active(s, row) => Some(source),
             _ => None,
         }
     }
     fn root(&self, mut s: Slot, row: usize) -> Slot {
+        if let Some(base) = self.base(s) {
+            return base;
+        }
         while let Some(source) = self.forward_of(s, row) {
             s = source
         }
@@ -1469,7 +1488,7 @@ impl<'a> Storage<'a> {
             Binding::Parent(column, parents) => column.at(parents[row]),
             Binding::Calculated(out) => out.at(row),
             Binding::Shared(out) => out.at(row),
-            Binding::Forward(source) => return self.find::<OWNED>(*source, row),
+            Binding::Forward(source, _) => return self.find::<OWNED>(*source, row),
             Binding::List(id, item) => match self.domains[*id].absence(row) {
                 Some(v) => v,
                 None if OWNED => self.domains[*id].owned(*item, row, None),
@@ -1676,7 +1695,7 @@ impl<'a> Storage<'a> {
         // single shallow copy. Stop at an already observed parent version.
         let mut prior = s;
         let mut layers = SmallVec::<[Slot; 8]>::new();
-        while let Binding::Forward(source) = self.bindings[prior.index()] {
+        while let Binding::Forward(source, _) = self.bindings[prior.index()] {
             if !self.active[prior.index()].is_empty() {
                 break;
             }

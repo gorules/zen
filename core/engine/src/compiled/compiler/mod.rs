@@ -36,6 +36,7 @@ struct Compiler {
 #[derive(Clone, Copy)]
 struct Scope<'g> {
     input: Slot,
+    record: Option<Slot>,
     dollar: Option<Slot>,
     nodes: Option<Published<'g>>,
 }
@@ -48,12 +49,15 @@ struct Published<'g> {
     occurrences: &'g HashMap<Name, usize>,
     nested_input: Option<Slot>,
     items: bool,
+    /// Read each field where it was written, not through later versions.
+    fields: bool,
 }
 
 impl Scope<'_> {
     fn new(input: Slot) -> Self {
         Self {
             input,
+            record: Some(input),
             dollar: None,
             nodes: None,
         }

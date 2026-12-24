@@ -92,6 +92,8 @@ impl<'a> Numbers<'a> {
         }
         self.decimal(i).and_then(Output::exact)
     }
+    // Only initialized integer buffers can ignore the masks during pure
+    // arithmetic. Repair exceptional cells before their result is consumed.
     fn physical(self) -> Option<Self> {
         match self {
             Self::Integer(_) | Self::Integers(_) => Some(self),
@@ -271,6 +273,8 @@ impl<'a> Numbers<'a> {
         }
     }
 
+    // Dispatch outside the slice loop. The checked operations are shared
+    // with scalar and guarded rows, including division by zero.
     fn dense_decimal(kind: A, a: Self, b: Self, n: usize, out: &mut Output, faults: &mut Faults) {
         macro_rules! fill {
             ($op:expr) => {
@@ -360,6 +364,8 @@ impl<'a> Numbers<'a> {
             _ => unreachable!(),
         }
     }
+    // Only the sign bit matters. OR reduction keeps the loop branch-free.
+    // Widen overflowing rows using the original operands after the pass.
     #[inline(always)]
     fn fill(kind: A, dst: &mut [i64], a: impl Fn(usize) -> i64, b: impl Fn(usize) -> i64) -> bool {
         let mut overflow = 0i64;

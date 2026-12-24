@@ -151,6 +151,8 @@ impl<'a> Frame<'a> {
         }
     }
     pub(super) fn policy(&mut self, p: &Policy, rows: &[usize], cx: &mut Context) {
+        // Imports are linked into the same block address space. Reuse
+        // per-block demand masks across runs, including partial selections.
         let mut visited = std::mem::take(&mut self.visited);
         visited.resize_with(p.blocks.len(), Vec::new);
         for mask in &mut visited {
@@ -261,6 +263,8 @@ impl<'a> Frame<'a> {
             }
         }
     }
+    // Coalesce the next requested writer of each parent. Different
+    // dependency orders must not reorder a parent's first failure.
     fn conditional(
         &mut self,
         p: &Policy,
@@ -342,6 +346,7 @@ impl<'a> Frame<'a> {
         if selected.is_empty() {
             return;
         }
+        // Items share the draws of their row, so each one finishes in turn.
         let step = match b.effects > 0 && b.op.in_turn() {
             true => 1,
             false => selected.len(),

@@ -129,6 +129,8 @@ impl Function {
         source: &str,
         code: Option<&Bytecode>,
     ) -> FunctionResult {
+        // The bytecode embeds its original module name. QuickJS may assign
+        // a different one for later registrations in the same request.
         let code = code.filter(|m| m.name() == name);
         let maybe_error: Option<FunctionError> = async_with!(&self.ctx => |ctx| {
             let module=match code {

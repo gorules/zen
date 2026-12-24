@@ -279,6 +279,8 @@ impl Program {
         let mut pools: Vec<_> = references.iter().map(|r| r.target.clone()).collect();
         pools.sort();
         pools.dedup();
+        // Guarded writers count even if only a subset of rows will need
+        // them. Keep the visited mask across phases so each runs once.
         let span = if compiler.effects == 0 {
             Span::default()
         } else {

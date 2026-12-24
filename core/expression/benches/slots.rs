@@ -210,6 +210,7 @@ fn main() {
                 runner.run(&bound, &mut out);
                 black_box(&out);
             }) / size;
+            // A compiled expression, one new binding, and no retained buffers.
             let fresh = median(|| {
                 let mut result = Output::new();
                 let mut fresh_runner = Runner::new();

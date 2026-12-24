@@ -37,6 +37,8 @@ pub struct Output<'a> {
     decimals: Vec<Decimal>,
     bools: Vec<bool>,
     values: Vec<ValueRef<'a>>,
+    // Empty for a dense buffer. A nonzero entry indexes an exceptional
+    // value (including null, missing or an integer widened to Decimal).
     exceptions: Vec<usize>,
 }
 impl<'a> Output<'a> {
@@ -566,6 +568,8 @@ pub struct Storage<'a> {
     bindings: Vec<Binding<'a>>,
     patched: Vec<bool>,
     pub(super) children: Vec<Vec<Slot>>,
+    // Opt-in identity for stable versions. Allocate cell storage on the
+    // first whole-value read, never on a projected field read.
     retained: Vec<Option<OnceCell<Vec<OnceCell<Variable>>>>>,
     published: Vec<bool>,
     dirty: Vec<bool>,
@@ -573,6 +577,8 @@ pub struct Storage<'a> {
     buffers: Vec<Output<'a>>,
     retaining: bool,
     shared: Option<Slot>,
+    // Empty masks mean all rows. Sparse parent stores can invalidate an
+    // older descendant for just one row without rewriting the others.
     active: Vec<Vec<bool>>,
     domains: Vec<Domain<'a>>,
     used: usize,
@@ -969,6 +975,8 @@ impl<'a> Storage<'a> {
         let index = slot.index();
         let mut initialized = 0;
         if !matches!(self.bindings[index], Binding::Calculated(_)) {
+            // Seed the typed buffer from the increasing prefix of the
+            // selection. Repeated/unsorted writes still commit in order.
             self.touch(slot);
             let mut initial = self.buffer();
             let below = self.resolve(slot, true);
@@ -1129,6 +1137,8 @@ impl<'a> Storage<'a> {
             self.replace(slot, Binding::List(id, Slot::ROOT));
             self.reflect(slot, None);
         } else {
+            // A partial replacement can coexist with an earlier list version.
+            // Freeze only the selected arrays before releasing the scratch domain.
             self.write(slot, active, |data, r| {
                 data.domains[id].owned(Slot::ROOT, r, None)
             });
@@ -1268,6 +1278,7 @@ impl<'a> Storage<'a> {
     pub fn forward(&mut self, target: Slot, source: Slot) {
         let origin = self.origin(source);
         let base = self.base(origin);
+        // Other rows may have been written since the target was forwarded.
         if self.follows(target, source)
             && let Binding::Forward(_, known) = &mut self.bindings[target.index()]
         {
@@ -1399,6 +1410,7 @@ impl<'a> Storage<'a> {
         self.touch(slot);
         self.patch(slot)
     }
+    // Retain insertion order independently of when the linker first read a key.
     fn patch(&mut self, mut child: Slot) {
         while !matches!(self.layout[child].step, Step::Scope) {
             let parent = self.layout[child].parent;
@@ -1730,6 +1742,8 @@ impl<'a> Storage<'a> {
         }
         self.owned(s, row, omit)
     }
+    // Compatibility boundary for consumers that keep a value beyond the
+    // current storage borrow (including mutable object identity).
     fn owned(&self, s: Slot, row: usize, omit: Omit) -> ValueRef<'a> {
         let omitted = |key: &str| omit.is_some_and(|keys| keys.contains(&key));
         if !self.patched[s.index()] {
@@ -1743,6 +1757,8 @@ impl<'a> Storage<'a> {
                 Found::Cell(v) => v.capture(omit),
             };
         }
+        // Apply a chain of immutable overlays in publication order to a
+        // single shallow copy. Stop at an already observed parent version.
         let mut prior = s;
         let mut layers = SmallVec::<[Slot; 8]>::new();
         while let Binding::Forward(source, _) = self.bindings[prior.index()] {
@@ -1765,6 +1781,9 @@ impl<'a> Storage<'a> {
             return value;
         }
         let absent = matches!(value, ValueRef::Missing);
+        // A dotted output often introduces one long chain of missing
+        // parents. Build it from the leaf without recursing or projecting
+        // the same unbound prefix for every segment.
         if absent && prior == s {
             let mut leaf = s;
             while let [child] = self.children[leaf.index()].as_slice() {

@@ -2,6 +2,7 @@ use super::*;
 use zen_expression::lane::rows::ByRow;
 
 impl<'a> Frame<'a> {
+    // All expression execution, including unary predicates, passes here.
     pub(super) fn eval(
         &mut self,
         e: &Expr,

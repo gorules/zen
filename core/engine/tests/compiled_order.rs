@@ -812,6 +812,7 @@ async fn joins_list_keys_in_the_order_they_were_written() {
 
 #[tokio::test]
 async fn random_writes_below_scalars_join_like_v1() {
+    // V1 writes and ends in place, so no value is a record and all join.
     const KEYS: [&str; 8] = ["a", "a.x", "a.y", "a.b", "a.b.x", "b.a", "x", "y"];
     const VALUES: [&str; 6] = ["x", "y", "a.y", "a.b.y", "null", "1"];
     for seed in Random::seeds(4000) {

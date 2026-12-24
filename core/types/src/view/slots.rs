@@ -210,6 +210,8 @@ impl Mapping {
         item: Slot,
     ) -> Option<Self> {
         assert_eq!(self.source, local.id);
+        // Only the item scope is accessible to an independent closure.
+        // The other outer addresses may belong to a different layout.
         let mut addresses = if self.target == enclosing.id {
             self.addresses.clone()
         } else {

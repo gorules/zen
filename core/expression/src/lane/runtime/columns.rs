@@ -55,6 +55,8 @@ impl<'a> Picked<'a> {
         };
         Lists::new(&self.offsets, items).picked(&self.rows)
     }
+    // A filter that escapes its source frame gathers the selected child
+    // column once. Consumers inside the frame keep the indices instead.
     pub(super) fn export<'s>(&'s self, b: &'s Bound<'_, 'a>, out: &mut Output<'a>) {
         let items = self.lists(b).items().reader();
         out.lists(&self.offsets).gather(&items, &self.rows)
@@ -256,6 +258,8 @@ impl<'a> Runner<'a> {
                 .extend(v.dates.drain(..).map(|date| date.cell())),
         }
     }
+    // The enclosing selection and the binding's physical selection are
+    // independent. Registers and faults always use the logical row number.
     #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
     fn conditional(
         &mut self,
@@ -521,6 +525,10 @@ impl<'a> Runner<'a> {
             }
             _ => {}
         }
+        // A mixed operand falls back at this instruction only. Prefix
+        // computations and successful siblings are never evaluated again.
+        // A known record can pass through ?? without losing its binding.
+        // A subsequent shape query need not read its contents.
         let mut type_query = false;
         let projection = if b.records.is_some() {
             match op {

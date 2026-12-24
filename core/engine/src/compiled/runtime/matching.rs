@@ -274,6 +274,7 @@ impl<'a> Frame<'a> {
             if !any && !extras {
                 break;
             }
+            // A failed cell only counts if no other cell rules the case out.
             let mut faults = std::collections::BTreeMap::new();
             for (j, test) in case.tests.iter().enumerate() {
                 let Some(test) = test else { continue };
@@ -379,6 +380,7 @@ impl<'a> Frame<'a> {
                 }
             }
             if extras && s.mode == Mode::Match {
+                // Random conditions after the match are not drawn.
                 let drawn = case.tests.iter().flatten().any(|e| e.draws);
                 for &r in rows {
                     let failed = picks[r].failed.iter().any(|&(a, _)| a == i);
@@ -387,6 +389,8 @@ impl<'a> Frame<'a> {
                 }
             }
             if graph_table {
+                // A bad output rejects the whole case, so nothing is published
+                // before every table row has its hits.
                 for (j, cell) in case.values.iter().enumerate() {
                     let Some(cell) = cell.as_ref().filter(|e| e.literal(cx.code).is_none()) else {
                         continue;

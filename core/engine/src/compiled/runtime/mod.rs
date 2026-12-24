@@ -148,6 +148,8 @@ impl Context<'_> {
             .expect("graph extensions")
             .extensions(Default::default(), self.evaluation)
     }
+    // An enclosing ordered phase already owns the extension state in
+    // nested calls. Otherwise open it for exactly one logical request.
     fn enter(&mut self, serial: bool) -> bool {
         if !serial || self.request.is_some() {
             return false;

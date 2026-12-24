@@ -154,6 +154,7 @@ impl Walk {
                     for &(from, to) in &upward {
                         follows[to] |= follows[from]
                     }
+                    // Past a dropped branch the switch itself comes later.
                     let sure =
                         |j: usize| leads[j] && arms[j].as_ref().is_none_or(|v| v[i].is_some());
                     (0..nodes.len()).any(|j| j != i && !sure(j) && !follows[j] && !apart(i, j))
@@ -615,6 +616,7 @@ impl<'a> Frame<'a> {
     ) {
         let site = Site::Node(node);
         match &node.op {
+            // Dates reach a called decision as text and stay dates outside.
             Op::Input(None) if node.value != node.input => {
                 self.hand(node.value, node.input, rows);
                 let dated = self.data.dynamic(node.input, rows);
@@ -688,6 +690,7 @@ impl<'a> Frame<'a> {
     ) -> Vec<Items> {
         let mut frame = self.take_child();
         let full = rows.len() == self.data.len();
+        // The body may read the list again as a result of the node before.
         let lent = |v: &(_, _, Slot)| full && v.2 == item && !node.needs_history;
         let previous = self.data.list(node.arg).filter(lent);
         let chained = previous.is_some();
@@ -747,6 +750,7 @@ impl<'a> Frame<'a> {
                 Box::pin(frame.execute(node, &domain, depth, &mut picks, cx)).await
             }
         }
+        // The item domain may be swapped into another loop or recycled.
         let mut items = vec![];
         if cx.options.trace {
             items = self.record_items(node, rows, &offsets, &mut frame, &picks)

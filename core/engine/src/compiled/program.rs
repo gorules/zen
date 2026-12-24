@@ -174,7 +174,6 @@ pub(super) enum Op {
     Assert(Target, Vec<Condition>),
     Call(Child),
     Function(Script),
-    Legacy,
     Custom,
 }
 #[derive(Default)]
@@ -218,6 +217,14 @@ pub(super) struct Script {
     pub fields: Option<Vec<(Name, Slot)>>,
     pub console: bool,
     pub draws: bool,
+    /// Written in the old format, where each call has a realm of its own.
+    pub old: bool,
+}
+impl Script {
+    /// Whether what it leaves in its realm is there for the rest of a request.
+    pub fn lingers(&self) -> bool {
+        self.sharing == Sharing::Nothing && !self.old
+    }
 }
 impl Op {
     /// The items of a request share its draws and its host. Whether each one
@@ -229,8 +236,8 @@ impl Op {
                 self.expressions().filter(|e| e.draws()).nth(1).is_some()
             }
             Self::Call(Child::Linked(g)) => g.nodes.iter().any(Node::in_turn),
-            Self::Call(Child::Dynamic(_)) | Self::Custom | Self::Legacy => true,
-            Self::Function(script) => script.sharing == Sharing::Nothing || script.draws,
+            Self::Call(Child::Dynamic(_)) | Self::Custom => true,
+            Self::Function(script) => script.lingers() || script.draws,
             _ => false,
         }
     }
@@ -431,13 +438,28 @@ pub(super) struct Join {
     pub aligned: [bool; 2],
 }
 impl Join {
-    pub fn aligned(&self, many: usize) -> bool {
-        let prior = |s| self.fields.iter().any(|f| f.prior == Some(s));
-        let kind = |s| [Kinds::SCALAR, Kinds::MISSING][usize::from(prior(s))];
-        let edges = 0..self.orders.len();
-        let mut pairs =
-            (edges.clone()).flat_map(|a| edges.clone().skip(a).take(many).map(move |b| [a, b]));
-        pairs.all(|pair| self.ordered(pair.into_iter(), kind))
+    /// Fields which an edge writes in order, up to its last one, stay in order
+    /// behind an earlier edge that wrote them too or ended before them.
+    pub fn align(&mut self) {
+        let mut ends = vec![];
+        let mut edges = vec![vec![]; self.fields.len()];
+        let mut alone = true;
+        for (edge, own) in self.orders.iter().enumerate() {
+            let mut end = None;
+            for &i in own {
+                if edges[i].last() != Some(&edge) {
+                    alone &= end < Some(i);
+                    edges[i].push(edge);
+                    end = Some(i)
+                }
+            }
+            ends.push(end)
+        }
+        let apart = |(i, edges): (usize, &Vec<usize>)| {
+            let before = &ends[..edges.last().map_or(0, |last| last + 1)];
+            before.iter().filter(|&&end| end >= Some(i)).count() == edges.len()
+        };
+        self.aligned = [alone, alone && edges.iter().enumerate().all(apart)]
     }
     /// Whether a row lists its keys in the order of the fields. A key keeps
     /// its place until a null drops it, and other keys go last.

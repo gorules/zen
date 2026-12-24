@@ -17,7 +17,7 @@ mod script;
 #[derive(Debug, Clone)]
 pub struct FunctionV1NodeHandler;
 
-const MAX_DURATION: Duration = Duration::from_millis(500);
+pub(crate) const MAX_DURATION: Duration = Duration::from_millis(500);
 
 impl NodeHandler for FunctionV1NodeHandler {
     type NodeData = Arc<str>;

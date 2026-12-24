@@ -77,7 +77,7 @@ impl Case {
         let legacy = json!("const handler = (input) => { if (input.k === 1) { const o = {}; o.o = o; throw o; } return { ok: true }; }");
         let call = "import zen from 'zen'; export const handler = async (input) => (await zen.evaluate('sub', input)).result;";
         let others = [
-            (legacy, [OK, "QuickJS", OK]),
+            (legacy, [OK, "quickjs: Object", OK]),
             (json!({ "source": call }), [OK, "never", OK]),
         ];
         let cases = rows.chain(modules).chain(others);

@@ -352,7 +352,7 @@ impl Compiler {
                     .collect(),
             })
         }
-        join.aligned = [1, edges.len()].map(|many| join.aligned(many));
+        join.align();
         join
     }
     async fn graph(
@@ -597,16 +597,15 @@ impl Compiler {
                 }
                 FunctionNode { content } => {
                     self.effects += 1;
-                    match content {
-                        FunctionNodeContent::Version1(_) => Op::Legacy,
-                        FunctionNodeContent::Version2(content) => {
-                            let script = self.script(&node.id, &content.source);
-                            let again = looped || !stack.is_empty();
-                            self.shared_state |= script.sharing == Sharing::Nothing
-                                || script.sharing == Sharing::Realm && again;
-                            Op::Function(script)
-                        }
-                    }
+                    let (source, old) = match content {
+                        FunctionNodeContent::Version1(source) => (source, true),
+                        FunctionNodeContent::Version2(content) => (&content.source, false),
+                    };
+                    let script = self.script(&node.id, source, old);
+                    let again = !old && (looped || !stack.is_empty());
+                    self.shared_state |=
+                        script.lingers() || script.sharing == Sharing::Realm && again;
+                    Op::Function(script)
                 }
                 CustomNode { .. } => {
                     self.effects += 1;
@@ -732,13 +731,13 @@ impl Compiler {
                 self.widen(list, n.item_result())
             }
             if let Op::Function(script) = &mut n.op {
-                if self.shared_state {
+                if self.shared_state && !script.old {
                     script.sharing = Sharing::Nothing
                 }
                 for (name, slot) in script.fields.iter_mut().flatten() {
                     *slot = self.slots.field(n.arg, name)
                 }
-                if script.sharing != Sharing::Nothing && !script.draws {
+                if !script.lingers() && !script.draws {
                     n.effects -= 1
                 }
             } else if let Op::Call(Child::Linked(child)) = &mut n.op {
@@ -750,7 +749,7 @@ impl Compiler {
                     Op::Call(Child::Linked(child)) => child.history,
                     Op::Call(Child::Dynamic(_)) => true,
                     Op::Function(script) => script.fields.is_none(),
-                    Op::Custom | Op::Legacy => true,
+                    Op::Custom => true,
                     op => op.expressions().any(scoped),
                 };
             removed += effects - n.effects;

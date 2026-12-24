@@ -2,8 +2,8 @@ use super::*;
 use crate::decision_graph::cleaner::ZEN_RESERVED_PROPERTIES;
 use crate::decision_graph::graph::handle_node;
 use crate::nodes::{
-    custom::CustomNodeHandler, function::FunctionNodeHandler, input::InputNodeHandler,
-    output::OutputNodeHandler, NodeContextBase, NodeContextConfig,
+    custom::CustomNodeHandler, input::InputNodeHandler, output::OutputNodeHandler, NodeContextBase,
+    NodeContextConfig,
 };
 use compiler::Validation;
 use std::cell::RefCell;
@@ -90,9 +90,6 @@ impl<'a> Frame<'a> {
             let error = schema.and_then(|s| s.error.clone());
             let response = match &node.model.kind {
                 _ if error.is_some() => ctx.error(error.unwrap_or_default()),
-                Kind::FunctionNode { content } => {
-                    handle_node(ctx, content.clone(), FunctionNodeHandler).await
-                }
                 Kind::CustomNode { content } => {
                     handle_node(ctx, content.clone(), CustomNodeHandler).await
                 }

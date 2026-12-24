@@ -1,5 +1,4 @@
 use super::*;
-use crate::nodes::function::replay::Replay;
 use crate::nodes::function::v2::{
     error::{FunctionError, FunctionResult},
     function::{Function, FunctionConfig, Handler, Kept},
@@ -12,6 +11,7 @@ use crate::nodes::function::v2::{
     serde::{JsValue, JsValueWithNodes, Names, NodesProxy, NODES_PROXY},
     FunctionV2Trace,
 };
+use crate::nodes::function::{replay::Replay, v1};
 use rquickjs::prelude::{Func, List};
 use rquickjs::promise::PromiseState;
 use rquickjs::{
@@ -30,7 +30,9 @@ thread_local! {
     static SHARED: Shelf<Option<Shared>> = const { Shelf::new(None) };
 }
 
-type Reply = (FunctionResult<Variable>, Vec<Log>);
+type Answer = (FunctionResult<Variable>, Vec<Log>);
+/// A result, and what a trace says about it.
+type Reply = (FunctionResult<Variable>, Option<Variable>);
 
 /// The rows of a script node, read column by column.
 struct Batch<'b, 'a> {
@@ -90,14 +92,23 @@ impl<'b, 'a> Batch<'b, 'a> {
             .collect()
     }
 
-    fn reply(&self, (result, mut log): Reply, start: Option<Instant>) -> Reply {
+    fn reply(&self, (result, mut log): Answer, start: Option<Instant>) -> Reply {
+        if self.script.old {
+            let details = result.as_ref().ok().filter(|_| self.trace);
+            let details = details.and_then(|answer| answer.dot("trace"));
+            let missing = || FunctionError::Caught("the script gave no result".into());
+            let output = result.and_then(|answer| answer.dot("output").ok_or_else(missing));
+            return (output, details);
+        }
         if let (Err(e), Some(start)) = (&result, start) {
             log.push(Log {
                 lines: vec![serde_json::json!(e.to_string()).to_string()],
                 ms_since_run: start.elapsed().as_millis() as usize,
             })
         }
-        (result, log)
+        let logged = self.trace && !log.is_empty();
+        let details = logged.then(|| FunctionV2Trace { log }.to_variable());
+        (result, details)
     }
 
     fn call(&self, row: usize, cx: &mut Context) -> Call<'_, 'b, 'a> {
@@ -144,6 +155,7 @@ impl<'b, 'a> Batch<'b, 'a> {
             cx.evaluation.enter(self.frame.origin(row));
             let call = self.call(row, cx);
             let known = cx.request.clone().or(apart.take());
+            let known = known.filter(|_| !self.script.old);
             let extensions = known.unwrap_or_else(|| cx.fresh());
             let created = !extensions.function_runtime.initialized();
             cx.observe(|d| d.runtimes += usize::from(created));
@@ -156,7 +168,7 @@ impl<'b, 'a> Batch<'b, 'a> {
                 }
                 Err(e) => (Err(FunctionError::Caught(e.to_string())), vec![]),
             };
-            apart = Some(extensions);
+            apart = Some(extensions).filter(|_| !self.script.old);
             replies.push(self.reply(reply, start))
         }
         replies
@@ -171,27 +183,43 @@ impl Call<'_, '_, '_> {
         config.prop("trace", self.batch.trace)?;
         ctx.globals().set("config", config)?;
         let nodes = self.nodes.clone().unwrap_or_default();
-        let nodes = Func::from(move || Copied(nodes.clone().into()));
+        let exact = self.batch.script.old;
+        let nodes = Func::from(move || Copied(nodes.clone().into(), exact));
         ctx.globals().set("__getNodesData", nodes)?;
         Console::init(ctx)
     }
 
     fn input<'js>(&self, ctx: &Ctx<'js>, names: &[Atom<'js>]) -> rquickjs::Result<Value<'js>> {
+        let exact = self.batch.script.old;
         if self.nodes.is_some() {
-            return JsValueWithNodes(Copied(self.batch.whole.cell(self.row))).into_js(ctx);
+            return JsValueWithNodes(Copied(self.batch.whole.cell(self.row), exact)).into_js(ctx);
         }
         let input = Object::new(ctx.clone())?;
         for (name, (_, feed)) in names.iter().zip(self.batch.fields.iter().flatten()) {
             match feed.cell(self.row) {
                 Cell::Missing => {}
-                cell => input.set(name.clone(), Copied(cell))?,
+                cell => input.set(name.clone(), Copied(cell, exact))?,
             }
         }
         Ok(input.into_value())
     }
 
+    /// What a handler returned. One in the old format gives it as text with
+    /// its log, and says whether the nodes it was given are still in there.
+    fn answer(&self, value: Variable) -> FunctionResult<Variable> {
+        let Some(text) = value.as_str().filter(|_| self.batch.script.old) else {
+            return Ok(value);
+        };
+        let caught = |e: serde_json::Error| FunctionError::Caught(e.to_string());
+        let answer: Variable = serde_json::from_str(text).map_err(caught)?;
+        if answer.dot("kept") == Some(Variable::Bool(true)) {
+            answer.dot_insert("output.$nodes", self.nodes.clone().unwrap_or_default());
+        }
+        Ok(answer)
+    }
+
     /// Run in the realm of a request, where a script may do as it likes.
-    async fn alone(&self, function: &Function, cx: &Context<'_>) -> Reply {
+    async fn alone(&self, function: &Function, cx: &Context<'_>) -> Answer {
         let limits = function.limits().expect("limited realm");
         limits.allow(0);
         limits.start(self.batch.time);
@@ -206,10 +234,11 @@ impl Call<'_, '_, '_> {
             let name = function.suggest_module_name(&self.batch.node.model.id, source);
             function.register_module(&name, source, code).await?;
             let handler = function.import(limits, &name).await?;
-            function.invoke(limits, &handler, self).await
+            self.answer(function.invoke(limits, &handler, self).await?)
         };
         let result = run.await;
         match function.logs().await {
+            _ if self.batch.script.old => (result, vec![]),
             Ok(logs) => (result, logs),
             Err(e) => (result.and(Err(e)), vec![]),
         }
@@ -222,8 +251,9 @@ impl<'js> IntoJs<'js> for &Call<'_, '_, '_> {
 }
 
 /// A value of which a script gets an object of its own under each name,
-/// however the rows are stored.
-struct Copied<'v>(Cell<'v>);
+/// however the rows are stored. Its numbers can be the nearest to what their
+/// digits say, as in a program text.
+struct Copied<'v>(Cell<'v>, bool);
 impl<'js> IntoJs<'js> for Copied<'_> {
     fn into_js(self, ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
         match self.0 {
@@ -231,7 +261,7 @@ impl<'js> IntoJs<'js> for Copied<'_> {
             cell if cell.is_record() => {
                 let object = Object::new(ctx.clone())?;
                 for (key, field) in cell.fields() {
-                    object.set(key.as_str(), Self(field))?
+                    object.set(key.as_str(), Self(field, self.1))?
                 }
                 Ok(object.into_value())
             }
@@ -239,11 +269,18 @@ impl<'js> IntoJs<'js> for Copied<'_> {
                 Some(len) => {
                     let array = Array::new(ctx.clone())?;
                     for i in 0..len {
-                        array.set(i, Self(cell.element(i)))?
+                        array.set(i, Self(cell.element(i), self.1))?
                     }
                     Ok(array.into_value())
                 }
-                None => JsValue(cell.materialize()).into_js(ctx),
+                None => {
+                    let value = cell.materialize();
+                    let nearest = |v| serde_json::to_string(v).ok()?.parse::<f64>().ok();
+                    match &value {
+                        Variable::Number(_) if self.1 => nearest(&value).into_js(ctx),
+                        _ => JsValue(value).into_js(ctx),
+                    }
+                }
             },
         }
     }
@@ -359,7 +396,7 @@ impl Shared {
                             limits.start(batch.time);
                             self.watch.refused.set(false);
                             match self.call(&ctx, &call, &limits, &mut reuse) {
-                                Ok(Ok(value)) => Ok(value),
+                                Ok(Ok(value)) => call.answer(value),
                                 Ok(Err(promise)) => return Ok(Step::Waits(promise)),
                                 Err(e) => Err(e),
                             }
@@ -445,7 +482,7 @@ impl Shared {
         let seal = self.seal.clone().restore(ctx)?;
         for name in &script.libraries {
             let library: Object = Module::import(ctx, *name)?.finish()?;
-            let library: JsFunction = library.get("default")?;
+            let library: Object = library.get("default")?;
             seal.call::<_, ()>((library.clone(), library))?
         }
         self.watch.running.set(true);
@@ -510,6 +547,7 @@ impl Frame<'_> {
         cx: &mut Context<'_>,
     ) {
         let time = &crate::ZEN_CONFIG.function_timeout_millis;
+        let time = Duration::from_millis(time.load(Ordering::Relaxed));
         let feed = |slot: Slot| Feed::new(&self.data, slot);
         let fields = script.fields.as_ref();
         let batch = Batch {
@@ -521,12 +559,12 @@ impl Frame<'_> {
             depth,
             max_depth: cx.options.max_depth,
             trace: cx.options.trace,
-            time: Duration::from_millis(time.load(Ordering::Relaxed)),
+            time: if script.old { v1::MAX_DURATION } else { time },
         };
         let replies = batch.run(rows, cx).await;
         let mut out = self.data.buffer();
         let values = out.values();
-        for (&row, (result, log)) in rows.iter().zip(replies) {
+        for (&row, (result, details)) in rows.iter().zip(replies) {
             values.push(match result {
                 Ok(value) => value.into(),
                 Err(e) => {
@@ -534,10 +572,7 @@ impl Frame<'_> {
                     Cell::Missing
                 }
             });
-            if cx.options.trace && !log.is_empty() {
-                let details = FunctionV2Trace { log }.to_variable();
-                self.notes.push(row, Note::Details(details))
-            }
+            self.notes.extend(row, details.map(Note::Details))
         }
         self.scatter(node.value, rows, out)
     }

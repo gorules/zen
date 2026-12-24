@@ -2,7 +2,7 @@
   const { defineProperty, freeze, getOwnPropertyDescriptor, getPrototypeOf } = Object;
   const { ownKeys } = Reflect;
   const { parse } = JSON;
-  const trap = { get: refuse, set: refuse };
+  const trap = (value) => ({ get: () => refuse() || value, set: refuse });
   const kinds = [() => {}, function* () {}, async () => {}, async function* () {}];
   const live = new Set(['config', 'console', '__getNodesData']);
   const inherited = new Set(['constructor', 'message', 'name', 'toString', 'valueOf']);
@@ -49,12 +49,12 @@
     }
   };
   Error.prepareStackTrace = guard;
-  defineProperty(Error, 'prepareStackTrace', trap);
+  defineProperty(Error, 'prepareStackTrace', trap());
   JSON.parse = { parse: (text, reviver) => parse(text, reviver && refuse()) }.parse;
   for (const key of Object.keys(globalThis)) {
     let value = globalThis[key];
     const set = (next) => refuse() || (value = next);
-    defineProperty(globalThis, key, live.has(key) ? { get: () => value, set } : trap);
+    defineProperty(globalThis, key, live.has(key) ? { get: () => value, set } : trap(value));
   }
   const inherit = (object, key, value) => {
     const set = function (value) {
@@ -75,7 +75,7 @@
       for (const key of ownKeys(object)) {
         const { value, get, set } = getOwnPropertyDescriptor(object, key);
         if (hidden.has(value)) {
-          defineProperty(object, key, trap);
+          defineProperty(object, key, trap(value));
           continue;
         }
         visit(value);

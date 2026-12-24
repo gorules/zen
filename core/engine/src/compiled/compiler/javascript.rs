@@ -9,18 +9,25 @@ use swc_ecma_transforms_base::resolver;
 use swc_ecma_visit::{Visit, VisitMutWith, VisitWith};
 
 const LIBRARIES: [&str; 2] = ["dayjs", "big.js"];
+const OLD_LIBRARIES: [&str; 3] = ["v1/dayjs", "big.js", "v1/script"];
 
 impl Compiler {
-    pub(super) fn script(&mut self, id: &Name, source: &Name) -> Script {
-        let key = (id.clone(), source.clone());
+    pub(super) fn script(&mut self, id: &Name, source: &Name, old: bool) -> Script {
+        let key = (id.clone(), source.clone(), old);
         if let Some(script) = self.scripts.get(&key) {
             return script.clone();
         }
-        let source = TypeStripper::strip(source);
+        let comment = ["#!", "<!--"]
+            .iter()
+            .find(|mark| source.starts_with(**mark));
+        let mut source = match old {
+            true => comment.map_or(source.clone(), |mark| source.replacen(mark, "//", 1).into()),
+            false => TypeStripper::strip(source),
+        };
         let mut code = source.to_string();
         let mut script = Script::default();
         if let Some(module) = TypeStripper::parse(&source) {
-            let facts = Facts::read(module);
+            let facts = Facts::read(module, old);
             if let Some(at) = facts
                 .idle()
                 .filter(|at| code.get(at.clone()) == Some("async"))
@@ -29,8 +36,15 @@ impl Compiler {
             }
             script = facts.script
         }
-        if script.sharing == Sharing::Module {
-            let parts = script.parts.join(", ");
+        let parts = script.parts.join(", ");
+        if old {
+            script.old = true;
+            script.libraries = OLD_LIBRARIES.to_vec();
+            // Names mean what the script says before what it is given. What
+            // follows is on its last line, which may be a comment.
+            source = format!("import dayjs from 'v1/dayjs'; import Big from 'big.js'; import {{ console, realm as $realm, run as $run }} from 'v1/script'; const [main, $parts] = (function () {{ {source};return [(input) => $run(input, (input) => handler(input, {{ moment: dayjs, dayjs: dayjs, Big: Big, env: {{}} }})), () => [{parts}]];\n}}).call($realm({{ dayjs, Big }})); export {{ main as handler, $parts }};").into();
+            code = source.to_string()
+        } else if script.sharing == Sharing::Module {
             code += &format!("\nexport const $parts = () => [{parts}];")
         }
         script.code = self.bytecode(id, &code);
@@ -58,6 +72,7 @@ impl Compiler {
 /// A doubt costs only speed, as the seal of a realm has the last word.
 #[derive(Default)]
 struct Facts {
+    old: bool,
     script: Script,
     /// The context of names which the module does not declare.
     globals: SyntaxContext,
@@ -80,13 +95,19 @@ struct Facts {
     waits: bool,
 }
 impl Facts {
-    fn read(mut module: ast::Module) -> Self {
+    fn read(mut module: ast::Module, old: bool) -> Self {
         GLOBALS.set(&Default::default(), || {
             let unresolved = Mark::new();
             module.visit_mut_with(&mut resolver(unresolved, Mark::new(), false));
-            let handler = module.body.iter().find_map(Self::handler);
+            let mut declared = module.body.iter().filter_map(|item| match item {
+                ast::ModuleItem::Stmt(ast::Stmt::Decl(decl)) if old => Some(decl),
+                item => Some(&item.as_module_decl()?.as_export_decl()?.decl),
+            });
+            let handler = declared.find_map(Self::handler);
             let (input, handler) = handler.unwrap_or_default();
             let mut facts = Self {
+                old,
+                waits: old,
                 globals: SyntaxContext::empty().apply_mark(unresolved),
                 input: input.and_then(|p| p.as_ident()).map(|name| name.to_id()),
                 handler,
@@ -100,6 +121,8 @@ impl Facts {
                 _ => Sharing::Module,
             };
             let read = facts.input.is_some() && !facts.whole;
+            // A record can get fields from this one.
+            facts.fields.push(("__proto__".into(), Slot::ROOT));
             facts.script.fields = read.then(|| std::mem::take(&mut facts.fields));
             facts
         })
@@ -112,9 +135,9 @@ impl Facts {
     }
 
     /// The first parameter of the handler, and its place if it is async.
-    fn handler(item: &ast::ModuleItem) -> Option<(Option<&ast::Pat>, Option<Range<usize>>)> {
+    fn handler(decl: &ast::Decl) -> Option<(Option<&ast::Pat>, Option<Range<usize>>)> {
         let plain = |f: &ast::Function| (f.is_async && !f.is_generator, f.span);
-        let (input, (is_async, span)) = match &item.as_module_decl()?.as_export_decl()?.decl {
+        let (input, (is_async, span)) = match decl {
             ast::Decl::Fn(f) if f.ident.sym == "handler" => {
                 let f = &f.function;
                 (f.params.first().map(|p| &p.pat), plain(f))
@@ -198,10 +221,11 @@ impl Visit for Facts {
         );
         let own = matches!(&*name.sym, "config" | "console");
         let (id, global) = (name.to_id(), self.is_global(name));
-        self.script.console |= global && own;
+        self.script.console |= global && own && !self.old;
         self.waits |= matches!(&*name.sym, "handler" | "then");
         self.whole |= self.input.as_ref() == Some(&id) || global && name.sym == "arguments";
-        self.open |= global && hidden;
+        self.open |=
+            global && (hidden || self.old && matches!(&*name.sym, "config" | "log" | "now"));
         if self.writing {
             self.open |= global && !own || self.imported.contains(&id);
             self.written.insert(id);

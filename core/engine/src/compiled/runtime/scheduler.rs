@@ -383,9 +383,7 @@ impl<'a> Frame<'a> {
                 }
             }
             Op::Function(script) => self.javascript(node, script, rows, depth, cx).await,
-            Op::Input(_) | Op::Output(_) | Op::Legacy | Op::Custom => {
-                self.host(node, rows, depth, cx).await
-            }
+            Op::Input(_) | Op::Output(_) | Op::Custom => self.host(node, rows, depth, cx).await,
             Op::Assert(..) => unreachable!(),
         }
     }

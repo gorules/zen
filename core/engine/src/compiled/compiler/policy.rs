@@ -1,3 +1,4 @@
+use super::aliases::Aliases;
 use super::*;
 use crate::policy::{
     blocks::{assertion::ConditionOperator, BlockKind, ConditionalReads},
@@ -55,7 +56,20 @@ impl Program {
         } else {
             goals.to_vec()
         };
-        let mut compiler = Compiler::default();
+        let program = Self::linked(schema.clone(), key, goals.clone(), false);
+        let by_reference = || Self::linked(schema, key, goals, true);
+        Ok(program
+            .or_else(by_reference)
+            .expect("records held by reference"))
+    }
+    fn linked(
+        schema: Arc<EvalArtifact>,
+        key: &str,
+        goals: Vec<Name>,
+        references: bool,
+    ) -> Option<Self> {
+        let graph = &schema.eval_graph;
+        let mut compiler = Compiler::new(references);
         let mut sources: Vec<_> = schema.entity_sources.iter().collect();
         sources.sort_by_key(|(name, _)| *name);
         let items: Vec<_> = sources.iter().map(|_| compiler.slots.scope()).collect();
@@ -66,12 +80,13 @@ impl Program {
                 path: s.path.clone(),
                 source: compiler.slots.intern(&s.path),
                 entity: compiler.slots.intern(name),
+                entity_name: (*name).clone(),
                 item,
                 owner: s.owner.clone(),
             })
             .collect();
         schema.input_schema.place(&mut compiler.slots, &lists);
-        let references: Vec<_> = schema
+        let hydrated: Vec<_> = schema
             .reference_fields
             .iter()
             .map(|field| Reference {
@@ -189,15 +204,17 @@ impl Program {
                     let cases = m
                         .arms
                         .iter()
-                        .zip(arms.iter())
-                        .map(|(arm, plan)| {
+                        .map(|arm| {
+                            let mut values = m.arms.iter().zip(arms.iter());
+                            let named = values.find(|(a, _)| a.id == arm.id);
+                            let (first, plan) = named.expect("the arm itself");
                             let reads = plan.value_reads.iter();
                             let reads = reads.map(|path| demand.read(path)).collect();
                             Case {
                                 tests: vec![(!arm.condition.is_empty())
                                     .then(|| compiler.expression(scope, &arm.condition))],
-                                values: vec![(!arm.value.is_empty())
-                                    .then(|| compiler.expression(scope, &arm.value))],
+                                values: vec![(!first.value.is_empty())
+                                    .then(|| compiler.expression(scope, &first.value))],
                                 needs: vec![reads],
                                 ..Default::default()
                             }
@@ -225,8 +242,14 @@ impl Program {
                             collect: c.collect,
                         })
                         .collect();
-                    let mut switch =
-                        compiler.table(scope, Mode::Fields, &table.inputs, outputs, &table.rules);
+                    let mut switch = compiler.table(
+                        scope,
+                        Mode::Fields,
+                        &table.inputs,
+                        outputs,
+                        &table.rules,
+                        || Some(Lookup::new(table.table_index()?, table.rules.len())),
+                    );
                     for (row, case) in switch.cases.iter_mut().enumerate() {
                         case.needs = switch
                             .outputs
@@ -257,6 +280,10 @@ impl Program {
                 operands,
             });
         }
+        let aliased = || Aliases::new(&blocks, &lists, &schema.reference_fields).written();
+        if !references && (compiler.aliased() || aliased()) {
+            return None;
+        }
         let written: Vec<_> = (0..lists.len())
             .filter(|&i| {
                 let mut members = blocks.iter().filter_map(|b| b.member.as_ref());
@@ -271,7 +298,7 @@ impl Program {
             compiler.slots.adopt(list.item, list.entity, &fields);
             compiler.widen(list.source, list.item);
         }
-        let mut pools: Vec<_> = references.iter().map(|r| r.target.clone()).collect();
+        let mut pools: Vec<_> = hydrated.iter().map(|r| r.target.clone()).collect();
         pools.sort();
         pools.dedup();
         let mut policy = Policy {
@@ -287,10 +314,10 @@ impl Program {
             lists,
             written,
             pools,
-            references,
+            references: hydrated,
         };
         policy.arrange();
-        Ok(Self {
+        Some(Self {
             body: Body::Policy(policy),
             expressions: compiler.code.len(),
             sites: compiler.sites,
@@ -381,6 +408,14 @@ impl Compiler {
         }
     }
     fn member(&mut self, id: usize, list: &EntityList, op: &mut Op) -> Member {
+        if self.slots.references {
+            return Member {
+                list: id,
+                parents: vec![],
+                owners: vec![],
+                lifts: vec![],
+            };
+        }
         let owner = list.owner.as_ref().map(|name| {
             let parent = self.slots[list.source].parent;
             (self.slots.field(list.entity, name), parent)

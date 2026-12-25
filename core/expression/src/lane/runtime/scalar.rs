@@ -115,6 +115,17 @@ impl<'a> Runner<'a> {
                 Cell::Missing => Cell::Null,
                 v => v,
             },
+            Op::Insert(record, path, value) => {
+                let record = Some(get(*record)).filter(Cell::is_record);
+                let record = record.unwrap_or(Cell::EmptyRecord).materialize();
+                let record = record.dot_insert_detached(path, get(*value).materialize());
+                record.map_or(Cell::Null, Cell::from)
+            }
+            Op::Store(record, path, value) => {
+                let record = get(*record).materialize();
+                record.dot_insert(path, get(*value).materialize());
+                Cell::Null
+            }
             Op::Join(parts) => {
                 let mut s = String::new();
                 for r in parts {

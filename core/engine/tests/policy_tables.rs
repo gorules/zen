@@ -7,6 +7,10 @@ use zen_engine::{
     DecisionEngine, EvaluationOptions, Variable,
 };
 
+#[path = "../../types/tests/support/shown.rs"]
+mod shown;
+use shown::shown;
+
 struct Policy {
     engine: DecisionEngine,
     program: Program,
@@ -64,7 +68,11 @@ impl Policy {
         let mut expected = vec![];
         for row in rows {
             let response = engine.evaluate("main", Variable::from(row)).await;
-            expected.push(response.map(|r| json!(r.result)).map_err(|e| e.to_string()))
+            expected.push(
+                response
+                    .map(|r| shown(&r.result))
+                    .map_err(|e| e.to_string()),
+            )
         }
         for results in self.results(rows).await {
             for (i, (result, expected)) in results.iter().zip(&expected).enumerate() {
@@ -100,7 +108,7 @@ impl Policy {
                 let result = |i| {
                     session
                         .result(i)
-                        .map(|v| json!(v))
+                        .map(|v| shown(&v))
                         .map_err(|e| e.to_string())
                 };
                 results.push((0..rows.len()).map(result).collect());
@@ -245,7 +253,7 @@ async fn references_reach_the_same_object_through_every_field() {
 }
 
 #[tokio::test]
-async fn writes_through_local_names_stay_local() {
+async fn writes_through_local_names_reach_the_records() {
     let policy = Policy::new(&[
         (
             "customer.kept",
@@ -255,7 +263,6 @@ async fn writes_through_local_names_stay_local() {
             "customer.seen",
             "local = customer; local.base = 8; local.base",
         ),
-        ("customer.whole", "local = customer; local.base = 8"),
         (
             "customer.first",
             "local = customer.companies[0]; local.revenue = 7; local.revenue",
@@ -275,22 +282,25 @@ async fn writes_through_local_names_stay_local() {
     ])
     .await;
     let row = json!({"customer":{"base":2,"main":"a","companies":[{"revenue":2},{"revenue":3}]},"product":[{"id":"a","price":1}]});
-    for result in policy.results(&[row.clone(), row]).await.concat() {
+    for result in policy.run(&[row.clone(), row]).await {
         let result = result.unwrap();
-        let customer = &result["customer"];
-        assert_eq!(customer["base"], 2);
-        assert_eq!(result["product"], json!([{"id":"a","price":1}]));
-        assert_eq!(customer["main"], result["product"][0]);
-        assert_eq!(customer["kept"]["product"], result["product"][0]);
-        assert_eq!(
-            customer["companies"],
-            json!([{"revenue":2,"mark":5,"owner":6},{"revenue":3,"mark":5,"owner":6}])
-        );
-        assert_eq!(customer["kept"]["list"], customer["companies"]);
-        assert_eq!(customer["whole"]["local"]["base"], 8);
-        assert_eq!(
-            [&customer["seen"], &customer["first"], &customer["raise"]],
-            [8, 7, 9]
-        );
+        assert_eq!(result["customer"]["base"], 8);
+        assert_eq!(result["product"], json!([{"id":"a","price":9}]));
+        assert_eq!(result["customer"]["companies"][0]["revenue"], 7);
+        assert_eq!(result["customer"]["companies"][1]["revenue"], 5);
     }
+}
+
+#[tokio::test]
+async fn a_reference_shows_what_is_written_to_its_record() {
+    let policy = Policy::new(&[("product.tier", "product.price + 1")]).await;
+    let product = json!([{"id": "a", "price": 1}, {"id": "b", "price": 2}]);
+    let rows = [
+        json!({"customer": {"base": 1, "main": "a", "picks": ["b", "a", "b"]}, "product": product}),
+        json!({"customer": {"base": 1, "spare": "b", "picks": []}, "product": product}),
+    ];
+    let results = policy.run(&rows).await;
+    let customer = &results[0].as_ref().unwrap()["customer"];
+    assert_eq!(customer["main"], json!({"id": "a", "price": 1, "tier": 2}));
+    assert_eq!(customer["picks"][2]["tier"], 3);
 }

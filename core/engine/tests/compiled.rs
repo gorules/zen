@@ -10,6 +10,9 @@ use zen_expression::lane::rows::ByRow;
 
 #[path = "support/envelope.rs"]
 mod envelope;
+#[path = "../../types/tests/support/shown.rs"]
+mod shown;
+use shown::shown;
 
 fn graph(kind: &str, content: Value) -> GraphContent {
     serde_json::from_value(json!({"nodes":[{"id":"input","name":"input","type":"inputNode"},{"id":"calc","name":"calc","type":kind,"content":content},{"id":"output","name":"output","type":"outputNode"}],"edges":[{"id":"a","sourceId":"input","targetId":"calc"},{"id":"b","sourceId":"calc","targetId":"output"}]})).unwrap()
@@ -899,13 +902,13 @@ async fn policy_dispatch_observes_failed_cells_after_first_hit() {
 }
 
 #[tokio::test]
-async fn writes_stay_within_their_key_and_selected_request() {
+async fn writes_show_under_both_names_and_stay_within_their_selected_request() {
     let plan=Decision::from(graph("expressionNode",json!({"passThrough":true,"expressions":[{"id":"a","key":"copy","value":"inp"},{"id":"b","key":"copy.extra","value":"1"}]}))).prepare().await.unwrap();
     let rows = vec![json!({"inp":{"x":2}})];
     let mut run = plan.session();
     run.run(View::from(&rows).select(&[0, 0]), traced()).await;
     let v = run.result(0).unwrap();
-    let expected = json!({"inp":{"x":2},"copy":{"x":2,"extra":1}});
+    let expected = json!({"inp":{"x":2,"extra":1},"copy":{"x":2,"extra":1}});
     assert_eq!(json!(v), expected);
     v.dot_insert("copy.extra", Variable::from(json!(42)));
     assert_eq!(json!(run.result(1).unwrap()), expected);
@@ -2823,10 +2826,46 @@ async fn nested_forks_pass_columns_through_every_level() {
 }
 
 #[tokio::test]
-async fn a_field_written_under_a_copy_leaves_its_source_alone() {
+async fn a_merged_record_shares_the_records_inside() {
+    let own = |key: &str, value: &str| {
+        let content = json!({"passThrough":true,"expressions":[
+            {"id":"copy","key":"r","value":"merge([b, {}])"},
+            {"id":"field","key":key,"value":value}
+        ]});
+        Decision::from(graph("expressionNode", content))
+    };
+    let inside = "(r = merge([b, {}]); r.p.q = 5; merge([r, {o: b}]))";
+    let b = |q: i64| json!({"p":{"q":q}});
+    let rows = [json!({"b":b(1)}), json!({"b":b(1)})];
+    for (key, value, expected, references) in [
+        ("r.p.q", "5", json!({"b":b(5),"r":b(5)}), true),
+        ("r.k", "5", json!({"b":b(1),"r":{"p":{"q":1},"k":5}}), false),
+        (
+            "s",
+            inside,
+            json!({"b":b(5),"r":b(5),"s":{"p":{"q":5},"o":b(5)}}),
+            true,
+        ),
+    ] {
+        let decision = own(key, value);
+        let v1 = decision.evaluate((&rows[0]).into()).await.unwrap();
+        assert_eq!(shown(&v1.result), expected, "{value}");
+        let plan = decision.prepare().await.unwrap();
+        let mut run = plan.session();
+        run.enable_diagnostics(true);
+        run.run(&rows[..], Default::default()).await;
+        for i in 0..2 {
+            assert_eq!(shown(&run.result(i).unwrap()), expected, "{value}")
+        }
+        assert_eq!(run.diagnostics().unwrap().references, references, "{value}")
+    }
+}
+
+#[tokio::test]
+async fn a_field_written_under_a_second_name_shows_in_its_source() {
     let content = json!({"passThrough":true,"expressions":[
         {"id":"copy","key":"r","value":"b"},
-        {"id":"field","key":"r.a","value":"b"},
+        {"id":"field","key":"r.a","value":"b.a + 1"},
         {"id":"other","key":"r.x","value":"1"}
     ]});
     let decision = Decision::from(graph("expressionNode", content));
@@ -2839,10 +2878,10 @@ async fn a_field_written_under_a_copy_leaves_its_source_alone() {
             ..Default::default()
         };
         run.run(&rows[..], options).await;
-        for (i, row) in rows.iter().enumerate() {
-            let b = &row["b"];
-            let expected = json!({"b":b,"r":{"a":b,"x":1}});
-            assert_eq!(run.result(i).unwrap().to_value(), expected);
+        for i in 0..rows.len() {
+            let b = json!({"a":i + 2,"x":1});
+            let expected = json!({"b":b,"r":b});
+            assert_eq!(shown(&run.result(i).unwrap()), expected);
         }
     }
 }

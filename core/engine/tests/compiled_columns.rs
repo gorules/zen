@@ -433,7 +433,7 @@ async fn a_policy_checks_columns_like_single_requests() {
     let (mut failed, mut passed) = (0, 0);
     for round in 0..300 {
         let odd = [0, 0, 30, 6][round % 4];
-        let mut date = |random: &mut dyn FnMut(usize) -> usize| match random(12) {
+        let date = |random: &mut dyn FnMut(usize) -> usize| match random(12) {
             0 => json!(null),
             _ if odd > 0 && random(odd) == 0 => {
                 [json!(""), json!("soon"), json!(7)][random(3)].clone()

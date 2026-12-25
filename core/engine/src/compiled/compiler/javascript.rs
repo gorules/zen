@@ -259,6 +259,11 @@ impl Visit for Facts {
                 | "splice" | "unshift"
         );
         self.open |= writing && name == "prototype";
+        self.script.edits |= writing
+            || matches!(
+                name,
+                "assign" | "copyWithin" | "defineProperties" | "defineProperty"
+            );
         let input = (e.obj.as_ident()).is_some_and(|o| self.input == Some(o.to_id()));
         #[rustfmt::skip]
         let own = !name.starts_with("__") && !matches!(

@@ -1,6 +1,6 @@
 //! Borrowed records and columns. Missing is distinct from a present null until
 //! the consuming language requests a materialized value.
-mod cycles;
+mod endless;
 mod lists;
 mod native;
 mod output;
@@ -61,14 +61,18 @@ impl std::fmt::Debug for dyn DynamicVariable {
 /// The kinds of value held by a set of rows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Kinds(u8);
+pub type Address = (usize, usize, usize);
 impl Kinds {
     pub const MISSING: Self = Self(1);
     pub const NULL: Self = Self(2);
     pub const SCALAR: Self = Self(4);
     pub const RECORD: Self = Self(8);
     pub const LIST: Self = Self(16);
+    pub const NUMBER: Self = Self(32);
     pub const ABSENT: Self = Self(3);
-    pub const FIELDLESS: Self = Self(20);
+    pub const FIELDLESS: Self = Self(52);
+    /// A merge keeps parts or the form of an older value of these.
+    const WEIGHED: Self = Self(56);
     pub const NESTED: Self = Self(24);
 
     pub fn has(self, any: Self) -> bool {
@@ -121,6 +125,7 @@ impl<'a> From<&'a Value> for ValueRef<'a> {
 }
 
 impl<'a> ValueRef<'a> {
+    const DEPTH: usize = 10_000;
     #[inline]
     pub fn kind(&self) -> Kinds {
         match self {
@@ -137,6 +142,7 @@ impl<'a> ValueRef<'a> {
             | Self::Items(..)
             | Self::Json(Value::Array(_))
             | Self::Array(_) => Kinds::LIST,
+            Self::Number(_) | Self::Json(Value::Number(_)) => Kinds::NUMBER,
             _ => Kinds::SCALAR,
         }
     }
@@ -217,6 +223,10 @@ impl<'a> ValueRef<'a> {
         out
     }
     pub fn equals(&self, other: &Self) -> bool {
+        self.equal_within(other, Self::DEPTH)
+    }
+    /// Records which contain themselves are never found to be equal.
+    fn equal_within(&self, other: &Self, depth: usize) -> bool {
         match (self, other) {
             (Self::Number(a), Self::Number(b)) => a == b,
             (Self::Bool(a), Self::Bool(b)) => a == b,
@@ -226,18 +236,33 @@ impl<'a> ValueRef<'a> {
             (a, b) if a.is_null() || b.is_null() => a.is_null() && b.is_null(),
             (a, b) if a.text().is_some() || b.text().is_some() => a.text() == b.text(),
             (a, b) if a.same_source(b) => true,
-            (a, b) => match (a.list_len(), b.list_len()) {
-                (Some(x), Some(y)) => x == y && (0..x).all(|i| a.element(i).equals(&b.element(i))),
-                (None, None) if a.is_record() && b.is_record() => {
-                    let own = a.fields();
-                    let same = |(k, v): &(Text, Self)| match b.field(k) {
-                        Self::Missing => false,
-                        w => v.equals(&w),
-                    };
-                    own.iter().all(same) && own.len() == b.fields().len()
-                }
-                _ => false,
-            },
+            (a, b) => depth > 0 && a.equal_parts(b, depth - 1),
+        }
+    }
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
+    fn equal_parts(&self, other: &Self, depth: usize) -> bool {
+        match (self.list_len(), other.list_len()) {
+            (Some(x), Some(y)) => {
+                let same = |i| self.element(i).equal_within(&other.element(i), depth);
+                x == y && (0..x).all(same)
+            }
+            (None, None) if self.is_record() && other.is_record() => {
+                let own = self.fields();
+                let same = |(k, v): &(Text, Self)| match other.field(k) {
+                    Self::Missing => false,
+                    w => v.equal_within(&w, depth),
+                };
+                own.iter().all(same) && own.len() == other.fields().len()
+            }
+            _ => false,
+        }
+    }
+    /// Equal, but it may read differently: `2.50` and `2.5`. A merge keeps the
+    /// older of the two.
+    pub(super) fn restates(&self, older: &Self) -> bool {
+        match (self, older) {
+            (Self::Number(a), Self::Number(b)) => a == b && a.unpack() != b.unpack(),
+            (a, b) => a.list_len().is_some() && !a.same_source(b) && a.equals(b),
         }
     }
     /// The fields of two records in order of their keys. Fields known
@@ -331,6 +356,23 @@ impl<'a> ValueRef<'a> {
             Step::Scope => Self::Missing,
         }
     }
+    /// Where a record or list is, which is the same for all its names. An
+    /// empty list of a column has no place of its own.
+    pub fn address(&self) -> Option<Address> {
+        let of = |place: *const (), from, to| Some((place as usize, from, to));
+        match self {
+            Self::Object(fields) => of(Rc::as_ptr(fields).cast(), 0, 0),
+            Self::Array(items) => of(Rc::as_ptr(items).cast(), 0, 0),
+            Self::Json(Value::Object(fields)) => of(std::ptr::from_ref(fields).cast(), 0, 0),
+            Self::Json(Value::Array(items)) => of(std::ptr::from_ref(items).cast(), 0, 0),
+            Self::Record(columns, row) => of(std::ptr::from_ref(*columns).cast(), *row, 0),
+            Self::Patched(patched, row) => of(std::ptr::from_ref(*patched).cast(), *row, 0),
+            Self::List(column, r) if !r.is_empty() => {
+                of(std::ptr::from_ref(*column).cast(), r.start, r.end)
+            }
+            _ => None,
+        }
+    }
     /// Compare backing storage, not structural equality. Only borrowed
     /// containers need identity tracking when converting into Rc-backed values.
     pub fn same_source(&self, other: &Self) -> bool {
@@ -343,6 +385,7 @@ impl<'a> ValueRef<'a> {
             (Self::Patched(a, i), Self::Patched(b, j)) => i == j && std::ptr::eq(*a, *b),
             (Self::Missing, Self::Missing) => true,
             (Self::Object(a), Self::Object(b)) => Rc::ptr_eq(a, b),
+            (Self::Array(a), Self::Array(b)) => Rc::ptr_eq(a, b),
             (Self::Items(a, r), Self::Items(b, t)) => r == t && Rc::ptr_eq(a, b),
             (Self::List(a, r), Self::List(b, t)) => r == t && std::ptr::eq(*a, *b),
             _ => false,
@@ -397,6 +440,43 @@ impl<'a> ValueRef<'a> {
             }
         }
         Variable::from_object(fields).into()
+    }
+    /// A copy of its own, in which a record with two names is still one record.
+    pub fn copied(&self) -> Variable {
+        #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
+        fn copy(v: &Variable, known: &mut ahash::HashMap<usize, Variable>) -> Variable {
+            let (at, own) = match v {
+                Variable::Object(o) => (
+                    Rc::as_ptr(o) as *const () as usize,
+                    Variable::empty_object(),
+                ),
+                Variable::Array(a) => {
+                    (Rc::as_ptr(a) as *const () as usize, Variable::empty_array())
+                }
+                v => return v.clone(),
+            };
+            if let Some(own) = known.get(&at) {
+                return own.clone();
+            }
+            known.insert(at, own.clone());
+            match (v, &own) {
+                (Variable::Object(from), Variable::Object(to)) => {
+                    for (key, v) in from.borrow().iter() {
+                        let v = copy(v, known);
+                        to.borrow_mut().insert(key.clone(), v);
+                    }
+                }
+                (Variable::Array(from), Variable::Array(to)) => {
+                    for v in from.borrow().iter() {
+                        let v = copy(v, known);
+                        to.borrow_mut().push(v)
+                    }
+                }
+                _ => unreachable!("both are of one kind"),
+            }
+            own
+        }
+        copy(&self.materialize(), &mut Default::default())
     }
     pub fn materialize(&self) -> Variable {
         self.build(None)
@@ -535,14 +615,15 @@ impl<'a> Column<'a> {
         match self {
             _ if rows.iter().any(|&r| r >= len) => None,
             Self::Struct(_) => Some(Kinds::RECORD),
-            Self::Utf8(..) => Some(Kinds::SCALAR),
+            Self::Bool(_) | Self::Text(_) | Self::Utf8(..) => Some(Kinds::SCALAR),
+            Self::I64(_) | Self::Decimal(_) => Some(Kinds::NUMBER),
             Self::Refs(v) => Some(rows.iter().map(|&r| v[r].kind()).collect()),
             Self::List(offsets, items) if Self::contiguous(offsets, items.len()) => {
                 Some(Kinds::LIST)
             }
             Self::Nullable(v, valid) => gaps(*v, valid, Kinds::NULL),
             Self::Present(v, given) => gaps(*v, given, Kinds::MISSING),
-            _ => self.primitive().then_some(Kinds::SCALAR),
+            _ => None,
         }
     }
     pub fn plain(self) -> bool {
@@ -563,9 +644,14 @@ impl<'a> Column<'a> {
         }
     }
     fn settled(v: &Variable) -> bool {
+        Self::settled_within(v, ValueRef::DEPTH)
+    }
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
+    fn settled_within(v: &Variable, depth: usize) -> bool {
+        let settled = |v: &Variable| depth > 0 && Self::settled_within(v, depth - 1);
         match v {
-            Variable::Array(a) => a.borrow().iter().all(Self::settled),
-            Variable::Object(o) => o.borrow().values().all(Self::settled),
+            Variable::Array(a) => a.borrow().iter().all(settled),
+            Variable::Object(o) => o.borrow().values().all(settled),
             Variable::Dynamic(_) => false,
             _ => true,
         }

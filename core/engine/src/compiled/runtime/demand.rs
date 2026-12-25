@@ -6,6 +6,7 @@ use crate::policy::refs::Pools;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use zen_expression::lane::rows::{BySlot, Observe};
+use zen_types::symbol::Symbol;
 
 impl<'a> Frame<'a> {
     pub(super) fn admit(&mut self, p: &Policy, cx: &mut Context) {
@@ -173,9 +174,6 @@ impl<'a> Frame<'a> {
                 _ => paths.pass(),
             }
         }
-        for members in &self.members {
-            self.data.items(members.id).unshare()
-        }
     }
     /// The blocks which must run for a row before the block can finish.
     fn asked(&self, b: &Block, picks: &Picks, at: &Demand, row: usize) -> Choice {
@@ -233,16 +231,30 @@ impl<'a> Frame<'a> {
         if items.is_empty() {
             return;
         }
+        let references = self.data.layout().references;
+        let mut roots = vec![];
         if let (Some(k), Some(m)) = (list, &b.member) {
-            self.bind(k, &p.lists[m.list], b, m, cx)
+            match references {
+                true => {
+                    let root = |&r: &usize| self.data.observe(Slot::ROOT, r).materialize();
+                    roots.extend(self.members[k].parents.iter().map(root))
+                }
+                false => self.bind(k, &p.lists[m.list], b, m, cx),
+            }
         }
+        let entity = b.member.as_ref().map(|m| &p.lists[m.list]);
+        let enter = |frame: &mut Self, items: &[usize]| {
+            let list = entity.filter(|_| references)?;
+            Some(frame.enter(list, items[0], &roots[items[0]]))
+        };
         let site = Site::Policy(b);
         // Items share the draws of their row, so each one finishes in turn.
-        let single = list.is_some() && b.effects > 0 && b.op.in_turn();
+        let single = list.is_some() && (references || b.effects > 0 && b.op.in_turn());
         let step = |items: &[usize]| if single { 1 } else { items.len().max(1) };
         if let (Op::Switch(s), Part::Whole | Part::Choose) = (&b.op, part) {
             self.lend(list, rows, |frame, _| {
                 for items in items.chunks(step(&items)) {
+                    enter(frame, items);
                     frame.select(s, items, site, picks, cx)
                 }
             })
@@ -259,11 +271,15 @@ impl<'a> Frame<'a> {
         let mut traces = std::mem::take(&mut self.traces);
         self.lend(list, rows, |frame, spans| {
             for items in items.chunks(step(&items)) {
+                let lent = enter(frame, items).flatten();
                 match &b.op {
                     Op::Assign(a) => frame.assign(a, items, site, cx),
                     Op::Assert(t, c) => frame.assertion(b, t, c, items, picks, cx),
                     Op::Switch(s) => frame.commit(s, items, site, picks, cx),
                     _ => unreachable!(),
+                }
+                if let Some(lent) = lent {
+                    lent.give_back()
                 }
             }
             if cx.options.trace {
@@ -286,9 +302,8 @@ impl<'a> Frame<'a> {
         self.traces = traces;
         if let (Some(k), Some(m)) = (list, &b.member) {
             self.lift(k, &p.lists[m.list], m, rows);
-            let escaped = self.data.items(self.members[k].id).escaped();
             let source = p.lists[m.list].source;
-            self.changed(if escaped { Slot::ROOT } else { source })
+            self.changed(if references { Slot::ROOT } else { source })
         }
     }
     fn items<'r>(&self, list: Option<usize>, rows: &'r [usize]) -> Cow<'r, [usize]> {
@@ -300,6 +315,9 @@ impl<'a> Frame<'a> {
     }
     /// Nothing is stored below a null or any other value without fields.
     fn withhold(&mut self, writes: &[Slot], rows: &[usize]) {
+        if self.data.layout().references {
+            return;
+        }
         let without = Kinds::from_iter([Kinds::NULL, Kinds::FIELDLESS]);
         for &slot in writes {
             for parent in self.data.layout().ancestors(slot) {
@@ -361,17 +379,22 @@ impl<'a> Frame<'a> {
         }
         let list = &p.lists[index];
         let rows: Vec<_> = (0..self.data.len()).collect();
-        let (mut frame, offsets, parents, mut absent) =
+        let (mut frame, offsets, parents, absent) =
             self.open(list.source, list.item, &rows, true, cx);
-        frame.data.share(list.item);
         let mut spans: Vec<_> = offsets.windows(2).map(|w| (w[0]..w[1], false)).collect();
-        let singles = absent.iter_mut().filter(|(_, v)| v.is_record());
-        for (i, (r, v)) in (offsets[rows.len()]..).zip(singles) {
-            *v = frame.data.at(list.item, i);
-            spans[*r] = (i..i + 1, true)
+        let singles = absent.iter().filter(|(_, v)| v.is_record());
+        let singles: Vec<_> = (offsets[rows.len()]..)
+            .zip(singles)
+            .map(|(i, (r, _))| (*r, list.item, i))
+            .collect();
+        for &(r, _, i) in &singles {
+            spans[r] = (i..i + 1, true)
         }
         let id = (self.data).publish_list(list.source, offsets, &mut frame.data, list.item);
-        self.data.list_exceptions(list.source, absent);
+        if !self.data.layout().references {
+            self.data.list_exceptions(list.source, absent);
+            self.data.list_singles(list.source, singles)
+        }
         self.members.push(Members {
             list: index,
             id,
@@ -381,6 +404,43 @@ impl<'a> Frame<'a> {
             frame,
         });
         self.members.len() - 1
+    }
+    /// Put an item under the name of its entity, next to the records of its
+    /// parent. One which does not name its owner gets it for the time.
+    fn enter(&mut self, list: &EntityList, i: usize, root: &Variable) -> Option<Lent> {
+        let item = self.data.observe(list.item, i).materialize();
+        let owner = list
+            .owner
+            .as_ref()
+            .filter(|_| !list.keeps(&item.shallow_clone().into()));
+        let owner = owner.and_then(|name| {
+            let (path, _) = list.path.rsplit_once('.')?;
+            Some((Symbol::from(&**name), root.dot(path)?))
+        });
+        let lent = owner.map(|(name, owner)| {
+            let shown = item.depth_clone(1);
+            let fields = shown.as_object().expect("a record");
+            fields
+                .borrow_mut()
+                .insert(name.clone(), owner.shallow_clone());
+            let item = item.shallow_clone();
+            Lent {
+                item,
+                shown,
+                name,
+                owner,
+            }
+        });
+        let shown = lent
+            .as_ref()
+            .map_or(item, |lent| lent.shown.shallow_clone());
+        let root = root.depth_clone(1);
+        if let Some(fields) = root.as_object() {
+            let name = Symbol::from(&*list.entity_name);
+            fields.borrow_mut().insert(name, shown);
+        }
+        self.write(Slot::ROOT, &[i], |_, _| root.shallow_clone().into());
+        lent
     }
     fn bind(&mut self, k: usize, list: &EntityList, b: &Block, m: &Member, cx: &Context) {
         let layout = self.data.layout();
@@ -406,6 +466,26 @@ impl<'a> Frame<'a> {
                 .filter(|&i| list.keeps(&items.observe(list.item, i)))
                 .collect();
             items.copy(view, item, &own)
+        }
+    }
+}
+
+/// An item whose record is a copy while it shows its owner.
+struct Lent {
+    item: Variable,
+    shown: Variable,
+    name: Symbol,
+    owner: Variable,
+}
+impl Lent {
+    fn give_back(self) {
+        let own = |(name, v): &(&Symbol, &Variable)| {
+            **name != self.name || !Cell::from((*v).clone()).same_source(&self.owner.clone().into())
+        };
+        if let (Some(shown), Some(item)) = (self.shown.as_object(), self.item.as_object()) {
+            let shown = shown.borrow();
+            let fields = shown.iter().filter(own);
+            (item.borrow_mut()).extend(fields.map(|(name, v)| (name.clone(), v.shallow_clone())))
         }
     }
 }

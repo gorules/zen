@@ -5,6 +5,6 @@ mod kernels;
 mod runtime;
 
 pub use crate::context::{EvaluationContext, RuntimeOptions};
-pub use compiler::{DecimalRange, ExpressionStep, Facts, Literal, Names, Program, Test};
+pub use compiler::{DecimalRange, ExpressionStep, Facts, Leak, Literal, Names, Program, Test};
 pub use runtime::{Bound, Projection, Records, RunStats, Runner};
 pub use zen_types::view::*;

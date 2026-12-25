@@ -249,7 +249,7 @@ impl Frame<'_> {
             if f.errors[i].is_some() {
                 dst.push(Cell::Missing)
             } else {
-                dst.push(g.output(&f.data, i, None).into())
+                dst.push(f.data.observe(g.result, i).materialize().into())
             }
         }
         let errors = std::mem::take(&mut f.errors);

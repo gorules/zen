@@ -1,4 +1,3 @@
-use super::cycles::Cycles;
 use super::reader::{Reader, Source};
 use super::{
     Column, Entries, Kinds, Lent, Lists, Omit, Selection, Slot, Slots, Step, ValueRef, View,
@@ -8,7 +7,7 @@ use crate::variable::{Variable, VariableMap};
 use rust_decimal::Decimal;
 use smallvec::SmallVec;
 use std::borrow::Cow;
-use std::cell::{LazyCell, OnceCell};
+use std::cell::LazyCell;
 use std::ops::{Index, IndexMut};
 use std::rc::Rc;
 
@@ -92,6 +91,17 @@ impl<'a> Output<'a> {
         let absent = |row| Some((row, self.exception(row)?.clone()));
         let absent = self.exception_rows().filter_map(absent).collect();
         Some(Lists::new(offsets, Lent::Computed(items)).without(Cow::Owned(absent)))
+    }
+    /// Hold records and lists by reference.
+    fn refer(&mut self) {
+        let nested = |v: &ValueRef| v.kind().has(Kinds::NESTED);
+        if matches!(self.kind, Kind::Lists) {
+            let mut cells: Vec<_> = (0..self.len()).map(|r| self.at(r)).collect();
+            self.values().append(&mut cells)
+        }
+        for v in self.values.iter_mut().filter(|v| nested(v)) {
+            *v = v.materialize().into()
+        }
     }
     /// The integer a number stands for, unless that would change how it prints.
     #[inline]
@@ -517,6 +527,8 @@ pub struct Spread<'a> {
 
 struct Domain<'a> {
     exceptions: Vec<(usize, ValueRef<'a>)>,
+    /// Rows with one record in place of a list, and where that is an item.
+    singles: Vec<(usize, Slot, usize)>,
     offsets: Vec<usize>,
     data: Box<Storage<'a>>,
     /// A loop has the rows, `data` is not the list until they are back.
@@ -544,7 +556,11 @@ impl<'v> Domain<'v> {
     }
     fn absence(&self, row: usize) -> Option<ValueRef<'v>> {
         let k = self.exceptions.binary_search_by_key(&row, |v| v.0).ok()?;
-        Some(self.exceptions[k].1.clone())
+        let single = self.singles.iter().find(|single| single.0 == row);
+        Some(single.map_or_else(
+            || self.exceptions[k].1.clone(),
+            |&(_, item, i)| self.data().at(item, i),
+        ))
     }
 }
 
@@ -600,9 +616,6 @@ pub struct Storage<'a> {
     written: Vec<Slot>,
     #[allow(clippy::vec_box)]
     buffers: Vec<Box<Output<'a>>>,
-    /// A record whose readers all get one object, which shows later writes.
-    /// The cells are there once somebody has read it whole.
-    shared: Option<(Slot, OnceCell<Vec<OnceCell<Variable>>>)>,
     domains: Vec<Domain<'a>>,
     used: usize,
 }
@@ -633,7 +646,6 @@ impl<'a> Storage<'a> {
             slots: layout.iter().map(|_| Entry::default()).collect(),
             written: Vec::new(),
             buffers: Vec::new(),
-            shared: None,
             domains: Vec::new(),
             used: 0,
         }
@@ -648,7 +660,6 @@ impl<'a> Storage<'a> {
                 self.buffers.push(old)
             }
         }
-        self.shared = None;
         for domain in &mut self.domains[..self.used] {
             debug_assert!(!domain.lent);
             domain.data.clear(0)
@@ -701,102 +712,69 @@ impl<'a> Storage<'a> {
             out.replace(r, ValueRef::Missing);
             out.replace(r, change(i, old))
         }
-        self.reflect(slot, Some(rows))
     }
-    pub fn commit(&mut self, slot: Slot, rows: &[usize], out: Box<Output<'a>>) {
-        if rows.len() == self.rows && rows.iter().copied().eq(0..self.rows) {
-            self.set(slot, out)
-        } else {
+    pub fn commit(&mut self, slot: Slot, rows: &[usize], mut out: Box<Output<'a>>) {
+        let whole = rows.len() == self.rows && rows.iter().copied().eq(0..self.rows);
+        if self.layout.references {
+            if self.inside(slot) {
+                self.store(slot, rows, &out);
+                return self.recycle(out);
+            }
+            out.refer()
+        }
+        if !whole {
             self.publish_selected(slot, rows, &out);
             self.recycle(out)
+        } else {
+            self.hold(slot, out)
+        }
+    }
+    fn hold(&mut self, slot: Slot, out: Box<Output<'a>>) {
+        if let Binding::Calculated(old) = self.replace(slot, Binding::Calculated(out)) {
+            self.recycle(old)
+        }
+    }
+    fn inside(&self, slot: Slot) -> bool {
+        !matches!(self.layout[slot].step, Step::Scope)
+    }
+    /// Write into the records themselves. A value which is no record on the
+    /// way keeps the field out.
+    fn store(&mut self, slot: Slot, rows: &[usize], out: &Output<'a>) {
+        let ancestors = self.layout.ancestors(slot);
+        let mut keys: Vec<_> = (std::iter::once(slot).chain(ancestors))
+            .filter_map(|s| match &self.layout[s].step {
+                Step::Field(key) => Some(key.as_str()),
+                _ => None,
+            })
+            .collect();
+        keys.reverse();
+        let path = keys.join(".");
+        let scope = self.layout.ancestors(slot).last().expect("a scope");
+        let bare = |r: &usize| matches!(self.at(scope, *r), ValueRef::Missing);
+        let bare: Vec<_> = rows.iter().copied().filter(bare).collect();
+        self.write(scope, &bare, |_, _| ValueRef::EmptyRecord);
+        for (i, &r) in rows.iter().enumerate() {
+            match out.at(i) {
+                ValueRef::Missing => {}
+                v => drop(self.at(scope, r).materialize().dot_insert(&path, v.into())),
+            }
         }
     }
     /// Publish atomically after execution, even when the destination is an operand.
     pub fn set(&mut self, slot: Slot, out: impl Into<Box<Output<'a>>>) {
         let out = out.into();
         assert_eq!(self.rows, out.len());
-        if let Binding::Calculated(old) = self.replace(slot, Binding::Calculated(out)) {
-            self.recycle(old)
+        match self.layout.references {
+            true => self.commit(slot, &(0..self.rows).collect::<Vec<_>>(), out),
+            false => self.hold(slot, out),
         }
-        self.reflect(slot, None)
-    }
-    pub fn share(&mut self, record: Slot) {
-        self.shared = Some((record, OnceCell::new()))
-    }
-    pub fn unshare(&mut self) {
-        self.shared.take_if(|(_, cells)| cells.get().is_none());
-    }
-    pub fn escaped(&self) -> bool {
-        self.shared.as_ref().is_some_and(|s| s.1.get().is_some())
-    }
-    fn shares(&self, slot: Slot) -> bool {
-        self.shared.as_ref().is_some_and(|s| s.0 == slot)
-    }
-    fn reflect(&mut self, slot: Slot, rows: Option<&[usize]>) {
-        let shared = self.shared.as_ref();
-        let Some((&record, cells)) = shared.and_then(|(s, cells)| Some((s, cells.get()?))) else {
-            return;
-        };
-        let Some(field) = std::iter::once(slot)
-            .chain(self.layout.ancestors(slot))
-            .find(|&s| self.layout[s].parent == record)
-        else {
-            return;
-        };
-        let Step::Field(key) = &self.layout[field].step else {
-            return;
-        };
-        let mut links = vec![];
-        let mut update = |r: usize| {
-            if let Some(record @ Variable::Object(object)) = cells[r].get() {
-                match self.read(field, r, None) {
-                    ValueRef::Missing => {
-                        object.borrow_mut().remove_str(key);
-                    }
-                    v if v.kind().has(Kinds::NESTED) => {
-                        let v = v.materialize();
-                        let old = object.borrow_mut().insert_str(key, v.clone());
-                        links.push((r, record.clone(), v, old))
-                    }
-                    v => {
-                        object.borrow_mut().insert_str(key, v.materialize());
-                    }
-                }
-            }
-        };
-        match rows {
-            Some(rows) => rows.iter().copied().for_each(&mut update),
-            None => (0..self.rows).for_each(&mut update),
-        }
-        let mut cycles = Cycles::default();
-        links.retain(|(_, record, v, _)| cycles.close(record, v));
-        if links.is_empty() {
-            return;
-        }
-        let set = |record: &Variable, v: Option<Variable>| {
-            let object = record.as_object().expect("record");
-            match v {
-                Some(v) => object.borrow_mut().insert_str(key, v),
-                None => object.borrow_mut().remove_str(key),
-            };
-        };
-        for (_, record, _, old) in &mut links {
-            set(record, old.take())
-        }
-        for (_, _, v, _) in &mut links {
-            *v = cycles.copy(v)
-        }
-        let (mut plain, mut rows) = (Output::new(), vec![]);
-        let values = plain.values();
-        for (r, record, v, _) in links {
-            set(&record, Some(v.clone()));
-            values.push(v.into());
-            rows.push(r)
-        }
-        self.publish_selected(field, &rows, &plain)
     }
     pub fn bind_view(&mut self, slot: Slot, view: View<'a, 'a>) {
         assert_eq!(view.len(), self.rows);
+        if self.layout.references {
+            let rows: Vec<_> = (0..self.rows).collect();
+            return self.write(slot, &rows, |_, r| view.at(r));
+        }
         self.replace(slot, Binding::Input(view));
     }
 
@@ -852,7 +830,7 @@ impl<'a> Storage<'a> {
         self.assembled(s) || !matches!(self[s].binding, Binding::Unbound)
     }
     fn assembled(&self, s: Slot) -> bool {
-        self[s].patched || self.shares(s)
+        self[s].patched
     }
     fn place(&self, start: Slot, below: bool) -> Option<(Slot, SmallVec<[&'a Step; 4]>)> {
         let mut s = start;
@@ -979,7 +957,6 @@ impl<'a> Storage<'a> {
                 }
             }
         }
-        self.reflect(slot, Some(rows))
     }
 
     /// Store a nested domain once. More than one version may project its
@@ -999,7 +976,11 @@ impl<'a> Storage<'a> {
         };
         let domain = &self.domains[id];
         let items = Lent::Stored(domain.data(), item);
-        let absent = Cow::Borrowed(&domain.exceptions[..]);
+        let current = |v: &(usize, _)| Some((v.0, domain.absence(v.0)?));
+        let absent = match domain.singles.as_slice() {
+            [] => Cow::Borrowed(&domain.exceptions[..]),
+            _ => domain.exceptions.iter().filter_map(current).collect(),
+        };
         Some(Lists::new(&domain.offsets, items).without(absent))
     }
     /// A list which every row has.
@@ -1029,6 +1010,11 @@ impl<'a> Storage<'a> {
         );
         domain.exceptions = absent;
     }
+    /// Show an item in the rows which have one record and no list.
+    pub fn list_singles(&mut self, s: Slot, singles: Vec<(usize, Slot, usize)>) {
+        let (id, _) = self.list_binding(s).expect("expected list");
+        self.domains[id].singles = singles
+    }
     fn domain(&mut self, layout: &'a Slots) -> usize {
         let id = self.used;
         self.used += 1;
@@ -1036,12 +1022,14 @@ impl<'a> Storage<'a> {
             self.domains.push(Domain {
                 offsets: vec![],
                 exceptions: vec![],
+                singles: vec![],
                 data: Box::new(Self::new(layout, 0)),
                 lent: false,
             })
         } else if !std::ptr::eq(layout, self.domains[id].data.layout) {
             *self.domains[id].data = Self::new(layout, 0);
         }
+        self.domains[id].singles.clear();
         id
     }
     /// Stable grouping from arrival order to item order. The callback fills
@@ -1074,10 +1062,9 @@ impl<'a> Storage<'a> {
         d.data.clear(parents.len());
         build(&mut d.data, &order, fields);
         d.exceptions.clear();
-        if active.len() == self.rows {
+        if active.len() == self.rows && !self.layout.references {
             self.replace(slot, Binding::List(id, Slot::ROOT));
-            self.reflect(slot, None);
-        } else if vacant {
+        } else if vacant && !self.layout.references {
             cursor.fill(0);
             for &r in active {
                 cursor[r] = 1
@@ -1088,7 +1075,6 @@ impl<'a> Storage<'a> {
                     .map(|r| (r, ValueRef::Missing)),
             );
             self.replace(slot, Binding::List(id, Slot::ROOT));
-            self.reflect(slot, None);
         } else {
             // A partial replacement can coexist with an earlier list version.
             // Freeze only the selected arrays before releasing the scratch domain.
@@ -1149,7 +1135,9 @@ impl<'a> Storage<'a> {
         domain.offsets = offsets;
         domain.exceptions.clear();
         std::mem::swap(&mut *domain.data, child);
-        self.replace(slot, Binding::List(id, item));
+        if !self.layout.references {
+            self.replace(slot, Binding::List(id, item));
+        }
         id
     }
     /// Lend the rows of a list to a loop, or take them back.
@@ -1233,6 +1221,10 @@ impl<'a> Storage<'a> {
     /// Project an earlier, immutable scope through a new address. The
     /// caller keeps the source alive and unchanged until reset.
     pub fn forward(&mut self, target: Slot, source: Slot) {
+        if self.layout.references && (self.inside(source) || self.inside(target)) {
+            let rows: Vec<_> = (0..self.rows).collect();
+            return self.copy(target, source, &rows);
+        }
         let origin = self.origin(source);
         let base = self.base(origin);
         // Other rows may have been written since the target was forwarded.
@@ -1276,14 +1268,20 @@ impl<'a> Storage<'a> {
             let prior = LazyCell::new(|| prior.map(|p| self.reader(p)).unwrap_or_default());
             let clash = |&r: &usize| {
                 let v = next.observe(r);
-                let same = |origin: ValueRef| origin.same_source(&v);
-                let over = v.is_record() && prior.observe(r).is_record();
-                v.is_null() || over && !handed(self, r).is_some_and(same)
+                if !v.kind().has(Kinds::WEIGHED) {
+                    return v.is_null();
+                }
+                let (old, same) = (prior.observe(r), |origin: ValueRef| origin.same_source(&v));
+                match v.is_record() && old.is_record() {
+                    true => !handed(self, r).is_some_and(same),
+                    false => v.restates(&old),
+                }
             };
             let settled = || {
                 let kinds = next.kinds(rows);
-                let nested = || kinds.has(Kinds::RECORD) && prior.kinds(rows).has(Kinds::RECORD);
-                !kinds.has(Kinds::ABSENT) && !nested() || !rows.iter().any(clash)
+                let weighed = Kinds(kinds.0 & Kinds::WEIGHED.0);
+                let free = || !kinds.has(Kinds::WEIGHED) || !prior.kinds(rows).has(weighed);
+                !kinds.has(Kinds::ABSENT) && free() || !rows.iter().any(clash)
             };
             if !rows.first().is_some_and(clash) && (rows.len() == 1 || settled()) {
                 drop((prior, next));
@@ -1293,12 +1291,10 @@ impl<'a> Storage<'a> {
         let mut out = self.buffer();
         let next = self.reader(value);
         let prior = prior.map(|p| self.reader(p)).unwrap_or_default();
-        out.collect_typed(rows.len(), |i| match next.at(rows[i]) {
-            v if !v.is_null() && !v.is_record() => v,
-            v => {
-                let origin = handed(self, rows[i]);
-                prior.at(rows[i]).merge(v, origin.as_slice())
-            }
+        out.collect_typed(rows.len(), |i| {
+            let (v, r) = (next.at(rows[i]), rows[i]);
+            let origin = v.is_record().then(|| handed(self, r)).flatten();
+            prior.at(r).merge(v, origin.as_slice())
         });
         drop((next, prior));
         self.commit(target, rows, out)
@@ -1320,7 +1316,6 @@ impl<'a> Storage<'a> {
                 let kinds = next.kinds(&flat);
                 let base = ancestor.filter(|&a| a != layer);
                 let prior = base
-                    .filter(|_| kinds.has(Kinds::RECORD) || kinds.has(Kinds::MISSING))
                     .map(|base| self.project_reader(base, &self.layout[child].step))
                     .unwrap_or_default();
                 let clash = |next: Kinds, prior: Kinds| {
@@ -1328,10 +1323,12 @@ impl<'a> Storage<'a> {
                         || next.has(Kinds::MISSING) && prior != Kinds::MISSING
                         || next.has(Kinds::RECORD) && prior.has(Kinds::RECORD)
                 };
-                if clash(kinds, prior.kinds(&flat)) {
+                let known = prior.kinds(&flat);
+                if clash(kinds, known) || kinds.has(known) && known.has(Kinds::WEIGHED) {
                     let kind = |r: &Reader, row| r.observe(row).kind();
+                    let clash = |r| clash(kind(&next, r), kind(&prior, r));
                     flat.to_mut()
-                        .retain(|&r| !clash(kind(&next, r), kind(&prior, r)))
+                        .retain(|&r| !clash(r) && !next.observe(r).restates(&prior.observe(r)))
                 }
             }
             if Some(layer) == ancestor {
@@ -1373,8 +1370,10 @@ impl<'a> Storage<'a> {
     }
     /// Give a field its place among the keys of its record before a write.
     pub fn declare(&mut self, slot: Slot) {
-        self.touch(slot);
-        self.patch(slot)
+        if !self.layout.references {
+            self.touch(slot);
+            self.patch(slot)
+        }
     }
     // Retain insertion order independently of when the linker first read a key.
     fn patch(&mut self, mut child: Slot) {
@@ -1436,7 +1435,6 @@ impl<'a> Storage<'a> {
             && let data = source.domains[id].data()
             && from == item
             && own.is_empty()
-            && data.shared.is_none()
             && std::ptr::eq(data.layout, self.layout)
         {
             return self.select(data, &picks.unwrap_or_else(|| all(data.rows)));
@@ -1667,20 +1665,23 @@ impl<'a> Storage<'a> {
         }
         let mut out = self.beneath::<false>(root, row).borrow().fields();
         let mut index = ahash::HashMap::<Text, usize>::default();
+        let mut indexed = 0;
         for layer in layers.into_iter().rev() {
             for &field in &self[layer].children {
                 if let Step::Field(key) = &self.layout[field].step {
                     let v = self.find::<false>(field, row).borrow();
                     let key = Text::borrowed(key.as_str());
                     let known = if out.len() < 32 {
-                        out.iter().position(|(k, _)| *k == key)
+                        out.iter().rposition(|(k, _)| *k == key)
                     } else {
-                        for (i, (k, _)) in out.iter().enumerate().skip(index.len()) {
+                        for (i, (k, _)) in out.iter().enumerate().skip(indexed) {
                             index.insert(k.clone(), i);
                         }
+                        indexed = out.len();
                         index.get(&key).copied()
                     };
-                    match known {
+                    let gone = |i: &usize| matches!(out[*i].1, ValueRef::Missing);
+                    match known.filter(|i| !gone(i) || matches!(v, ValueRef::Missing)) {
                         Some(i) => out[i].1 = v,
                         None => out.push((key, v)),
                     }
@@ -1740,22 +1741,6 @@ impl<'a> Storage<'a> {
         if row >= self.rows {
             return ValueRef::Missing;
         }
-        if omit.is_none()
-            && let Some((_, cells)) = self.shared.as_ref().filter(|shared| shared.0 == s)
-        {
-            let cells = cells.get_or_init(|| (0..self.rows).map(|_| OnceCell::new()).collect());
-            if let Some(v) = cells[row].get() {
-                return v.clone().into();
-            }
-            let mut v: Variable = match self.owned(s, row, None) {
-                ValueRef::Missing => return ValueRef::Missing,
-                v => v.into(),
-            };
-            if let Variable::Object(record) = &mut v {
-                Rc::make_mut(record);
-            }
-            return cells[row].get_or_init(|| v).clone().into();
-        }
         self.owned(s, row, omit)
     }
     // Compatibility boundary for consumers that keep a value beyond the
@@ -1782,10 +1767,7 @@ impl<'a> Storage<'a> {
                 break;
             }
             layers.push(prior);
-            prior = source;
-            if omit.is_none() && self.shares(prior) {
-                break;
-            }
+            prior = source
         }
         let value = if layers.is_empty() {
             layers.push(s);
@@ -1809,7 +1791,7 @@ impl<'a> Storage<'a> {
                     break;
                 }
                 leaf = *child;
-                if !matches!(self[leaf].binding, Binding::Unbound) || self.shares(leaf) {
+                if !matches!(self[leaf].binding, Binding::Unbound) {
                     break;
                 }
             }

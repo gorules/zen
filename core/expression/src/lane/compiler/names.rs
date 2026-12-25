@@ -56,7 +56,7 @@ impl Name {
     }
 }
 
-/// An assignment binds a name to a register. No value is ever changed.
+/// An assignment binds a name to a register.
 impl<'a> Compiler<'a> {
     /// The names assigned in a node. The order of all names is part of a
     /// value when the program reads `$root`, so that then counts as one name.
@@ -224,6 +224,9 @@ impl<'a> Compiler<'a> {
         code: &mut Vec<Instruction>,
     ) -> Result<Op, Error> {
         self.emit(Op::Writable, code);
+        if self.stores {
+            return self.store(list, output, code);
+        }
         let mut result = output.is_none().then(|| {
             let empty = self.emit(Op::Object(Box::default()), code);
             Name::new(Place::Reg(empty, self.lifts.len()), false)
@@ -258,6 +261,38 @@ impl<'a> Compiler<'a> {
             (Some(output), _) => Op::Project(self.node(output, code)?, Box::default()),
             (None, result) => self.record(&result.expect("no output"), true, Lookup::Env, code),
         })
+    }
+
+    /// As above where records have other names: a path is written into the
+    /// record that was assigned, while all names go on in a copy.
+    fn store(
+        &mut self,
+        list: &[(&'a Node<'a>, &'a Node<'a>)],
+        output: Option<&'a Node<'a>>,
+        code: &mut Vec<Instruction>,
+    ) -> Result<Op, Error> {
+        let record = self.emit(Op::Object(Box::default()), code);
+        for (key, v) in list {
+            let Node::String(key) = key else {
+                return Err(Error::UnexpectedAssignedObject);
+            };
+            let value = self.node(v, code)?;
+            let value = self.emit(Op::Given(value), code);
+            if key.contains('.') {
+                let all = self.read(0, vec![], Lookup::Env, code);
+                let all = self.put(all, code);
+                let all = self.emit(Op::Insert(all, (*key).into(), value), code);
+                self.names = Name::new(Place::Reg(all, self.lifts.len()), false)
+            } else {
+                let place = Place::Reg(value, self.lifts.len());
+                let name = Step::Field((*key).into());
+                self.names.set(&name, Name::new(place, false))
+            }
+            self.emit(Op::Store(record, (*key).into(), value), code);
+            self.stored += 1
+        }
+        let result = output.map_or(Ok(record), |output| self.node(output, code))?;
+        Ok(Op::Project(result, Box::default()))
     }
 
     /// The value of a name where two ways meet. Missing means never written.
@@ -356,7 +391,7 @@ impl<'a> Compiler<'a> {
             Node::Closure { body, alias } => (*body, *alias),
             n => (n, None),
         };
-        let (before, draws) = (self.names.clone(), self.draws);
+        let (before, draws, stored) = (self.names.clone(), self.draws, self.stored);
         self.scopes.push(alias);
         self.lifts.push(vec![]);
         let written = self.written(inner);
@@ -377,7 +412,7 @@ impl<'a> Compiler<'a> {
         let mut lifts = self.lifts.pop().unwrap_or_default();
         self.names = before;
         let draws = self.draws - draws;
-        let mut in_turn = draws > 1 || draws > 0 && kind.stop().is_some();
+        let mut in_turn = self.stored > stored || draws > 1 || draws > 0 && kind.stop().is_some();
         let mut carries = vec![];
         for (key, start, (end, _)) in ends {
             let (before, maybe) = self.settle(&key, code);

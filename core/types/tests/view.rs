@@ -813,22 +813,26 @@ fn merged_columns_hold_no_values_where_the_record_is_absent() {
 }
 
 #[test]
-fn a_shared_record_is_never_the_object_of_its_source() {
+fn a_record_held_by_reference_shows_a_write_under_all_its_names() {
     let mut slots = Slots::new();
-    let item = slots.scope();
-    let (x, y) = (slots.field(item, "x"), slots.field(item, "y"));
+    slots.references = true;
+    let (item, copy) = (slots.scope(), slots.scope());
+    let (x, y) = (slots.field(item, "x"), slots.field(copy, "y"));
     let input = [json!({"n": 1}), json!({"n": 2})].map(Variable::from);
     for rows in [&[0, 1][..], &[1]] {
         let mut data = Storage::new(&slots, 2);
-        data.bind(item, Column::Any(&input));
-        data.share(item);
+        data.write(item, &[0, 1], |_, r| input[r].deep_clone().into());
+        data.copy(copy, item, &[0, 1]);
         data.write(x, rows, |_, r| match r {
             0 => ValueRef::Missing,
             _ => ValueRef::Bool(true),
         });
-        let shared = data.at(item, 0);
         data.write(y, &[0, 1], |_, _| ValueRef::Bool(true));
-        assert_eq!(shared.materialize().to_value(), json!({"n": 1, "y": true}));
+        for slot in [item, copy] {
+            let at = |r| data.at(slot, r).materialize().to_value();
+            assert_eq!(at(0), json!({"n": 1, "y": true}));
+            assert_eq!(at(1), json!({"n": 2, "x": true, "y": true}));
+        }
         assert_eq!(input[0].to_value(), json!({"n": 1}));
     }
 }

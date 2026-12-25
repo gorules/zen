@@ -1,6 +1,9 @@
+#[path = "../../types/tests/support/shown.rs"]
+mod shown;
 mod support;
 
 use serde_json::{json, Value};
+use shown::shown;
 use std::fmt::{Display, Formatter};
 use support::Place;
 use zen_expression::lane::rows::ByRow;
@@ -170,159 +173,6 @@ impl Display for Script {
     }
 }
 
-/// Every value is copied when it is read, so nothing is ever shared.
-struct Model {
-    input: Variable,
-    now: Variable,
-    result: Variable,
-    copies: bool,
-}
-impl Model {
-    fn step(v: &Variable, step: Step) -> Variable {
-        let found = match (v, step) {
-            (Variable::Object(o), Step::Field(k)) => o.borrow().get_str(k).cloned(),
-            (Variable::Array(a), Step::Index(i)) => a.borrow().get(i).cloned(),
-            (Variable::String(s), Step::Index(i)) => {
-                s.get(i..i + 1).map(|s| Variable::String(s.into()))
-            }
-            _ => None,
-        };
-        found.unwrap_or(Variable::Null)
-    }
-    fn write(target: &Variable, path: &[&'static str], value: Variable, fixed: bool) {
-        let (last, parents) = path.split_last().unwrap();
-        let mut head = target.clone();
-        for &k in parents {
-            let map = head.as_object().unwrap();
-            let known = map.borrow().get_str(k).cloned();
-            head = match known {
-                Some(v) if v.is_object() => v,
-                Some(_) if fixed => return,
-                _ => Variable::empty_object(),
-            };
-            map.borrow_mut().insert(k.into(), head.clone());
-        }
-        let map = head.as_object().unwrap();
-        map.borrow_mut().insert((*last).into(), value);
-    }
-    fn eval(&mut self, e: &Expr) -> Option<Variable> {
-        Some(match e {
-            Expr::Literal(v) => Variable::from(serde_json::from_str::<Value>(v).unwrap()),
-            Expr::Root => self.now.deep_clone(),
-            Expr::Read(input, steps) => {
-                let from = if *input { &self.input } else { &self.now };
-                let read = |v, step: &Step| Self::step(&v, *step);
-                steps.iter().fold(from.clone(), read).deep_clone()
-            }
-            Expr::Fetch(v, key) => {
-                let step = match *key {
-                    "0" => Step::Index(0),
-                    "1" => Step::Index(1),
-                    key => Step::Field(key.trim_matches('"')),
-                };
-                Self::step(&self.eval(v)?, step)
-            }
-            Expr::Array(items) => {
-                let items: Option<_> = items.iter().map(|v| self.eval(v)).collect();
-                Variable::from_array(items?)
-            }
-            Expr::Record(fields) => {
-                let record = Variable::empty_object();
-                let values: Option<Vec<_>> = fields.iter().map(|(_, v)| self.eval(v)).collect();
-                for ((k, _), v) in fields.iter().zip(values?).rev() {
-                    record.as_object()?.borrow_mut().insert((*k).into(), v);
-                }
-                record
-            }
-            Expr::Keys(v) => match self.eval(v)? {
-                Variable::Array(a) => {
-                    let indices = 0..a.borrow().len();
-                    Variable::from_array(indices.map(|i| Variable::Number(i.into())).collect())
-                }
-                Variable::Object(o) => {
-                    let keys = o.borrow();
-                    let keys = keys.keys().map(|k| Variable::String(k.clone()));
-                    Variable::from_array(keys.collect())
-                }
-                _ => return None,
-            },
-            Expr::Values(v) => {
-                let record = self.eval(v)?.as_object()?;
-                let values = record.borrow().values().cloned().collect();
-                Variable::from_array(values)
-            }
-            Expr::Or(a, b) => match self.eval(a)? {
-                Variable::Null => self.eval(b)?,
-                v => v,
-            },
-            Expr::If(test, a, b) => match self.eval(test)? {
-                Variable::Null => self.eval(a)?,
-                _ => self.eval(b)?,
-            },
-            Expr::Add(v) => {
-                Variable::Number(self.eval(v)?.as_number()? + rust_decimal::Decimal::ONE)
-            }
-            Expr::Nested(script) => self.run(script)?,
-            Expr::Some(list, script) => {
-                let list = self.eval(list)?.as_array()?;
-                let mut found = false;
-                for _ in 0..list.borrow().len() {
-                    found = matches!(self.run(script)?, Variable::Null);
-                    if found {
-                        break;
-                    }
-                }
-                Variable::Bool(found)
-            }
-            Expr::Map(list, body) => {
-                let list = self.eval(list)?.as_array()?;
-                let items = list.borrow();
-                let pair =
-                    |v: &Variable| Some(Variable::from_array(vec![v.clone(), self.eval(body)?]));
-                let items: Option<_> = items.iter().map(pair).collect();
-                Variable::from_array(items?)
-            }
-        })
-    }
-    fn run(&mut self, script: &Script) -> Option<Variable> {
-        let outer = std::mem::replace(&mut self.result, Variable::empty_object());
-        for (path, e) in &script.writes {
-            let value = self.eval(e)?;
-            self.copies |= (value.is_object() || value.is_array()) && e.names();
-            Self::write(&self.now, path, value.deep_clone(), false);
-            Self::write(&self.result, path, value, true);
-        }
-        let result = std::mem::replace(&mut self.result, outer);
-        match &script.result {
-            Some(e) => self.eval(e),
-            None => Some(result),
-        }
-    }
-}
-impl From<&Value> for Model {
-    fn from(row: &Value) -> Self {
-        Self {
-            input: row.into(),
-            now: row.into(),
-            result: Variable::empty_object(),
-            copies: false,
-        }
-    }
-}
-impl Expr {
-    /// Can the value hold an object or an array that already has a name?
-    fn names(&self) -> bool {
-        match self {
-            Self::Root | Self::Read(..) | Self::Nested(_) => true,
-            Self::Literal(_) | Self::Keys(_) | Self::Add(_) | Self::Some(..) => false,
-            Self::Fetch(v, _) | Self::Values(v) => v.names(),
-            Self::Array(items) => items.iter().any(Self::names),
-            Self::Record(fields) => fields.iter().any(|(_, v)| v.names()),
-            Self::Or(a, b) | Self::If(_, a, b) | Self::Map(a, b) => a.names() || b.names(),
-        }
-    }
-}
-
 fn rows() -> [Value; 5] {
     [
         json!({"a": [42, {"x": 1}], "b": 7}),
@@ -334,9 +184,22 @@ fn rows() -> [Value; 5] {
 }
 
 #[test]
-fn random_programs_have_plain_value_semantics() {
+fn a_name_for_a_part_writes_into_the_whole() {
+    let source = "x = {k: {j: 1}}; y = x.k; y.j = 2; x";
+    let row = Variable::from(json!({}));
+    let first = evaluate_expression(source, row.clone()).unwrap();
+    let second = Program::standard(source)
+        .unwrap()
+        .evaluate(View::from(&row));
+    for value in [first, second.unwrap()] {
+        assert_eq!(shown(&value), json!({"k": {"j": 2}}))
+    }
+}
+
+/// A program which writes into its input needs an input that can be written.
+#[test]
+fn random_programs_agree_with_v1() {
     let rows = rows();
-    let variables = rows.each_ref().map(Variable::from);
     let absent = Value::Null;
     let cells = ["a", "b", "c"].map(|k| rows.each_ref().map(|r| r.get(k).unwrap_or(&absent)));
     let cells = cells.map(|column| column.map(|v| v.into()));
@@ -347,47 +210,48 @@ fn random_programs_have_plain_value_semantics() {
         columns = columns.with(k, Column::Present(base, present))
     }
     let mut random = Random(0x9E37_79B9_7F4A_7C15);
-    let (mut answers, mut compared) = (0, 0);
+    let mut answers = 0;
     let programs = 30_000;
     for _ in 0..programs {
         let ends = random.below(6) > 0;
         let script = random.script(5, 2, ends);
         let source = script.to_string();
         let expected = rows.each_ref().map(|row| {
-            let mut model = Model::from(row);
-            let value = model.run(&script).map(|v| v.to_string());
-            if !model.copies {
-                let v1 = evaluate_expression(&source, row.into());
-                assert_eq!(v1.ok().map(|v| v.to_string()), value, "V1: {source} {row}");
-                compared += 1
-            }
+            let value = evaluate_expression(&source, row.into()).ok();
             answers += usize::from(value.is_some());
-            value
+            value.map(|v| shown(&v).to_string())
         });
         let plain = Program::standard(&source).unwrap();
         let stepped = Program::standard_with_steps(&source).unwrap();
-        for (row, (variable, expected)) in rows.iter().zip(variables.iter().zip(&expected)) {
-            for view in [View::from(row), View::from(variable)] {
-                let value = plain.evaluate(view).ok().map(|v| v.to_string());
+        for (row, expected) in rows.iter().zip(&expected) {
+            let variable = Variable::from(row);
+            let views = [View::from(&variable), View::from(row)];
+            for view in &views[..if plain.stores() { 1 } else { 2 }] {
+                let value = plain.evaluate(*view).ok().map(|v| shown(&v).to_string());
                 assert_eq!(&value, expected, "{source} {row}")
             }
         }
-        let views = [&variables[..].into(), &rows[..].into(), &(&columns).into()] as [&View; 3];
-        for view in views {
+        for kind in 0..if plain.stores() { 1 } else { 3 } {
             for (program, steps) in [(&plain, false), (&stepped, true)] {
                 let mut slots = Slots::new();
                 let mut place = Place(&mut slots, Slot::ROOT);
                 let linked = place.compile(&source, ExpressionKind::Standard, steps);
                 let mut storage = Storage::new(&slots, rows.len());
-                storage.bind_view(Slot::ROOT, *view);
-                for bound in [program.bind(*view), linked.link(&storage)] {
+                let variables = [(); 2].map(|_| rows.each_ref().map(Variable::from));
+                let [own, stored] = variables.each_ref().map(|variables| match kind {
+                    0 => View::from(&variables[..]),
+                    1 => View::from(&rows[..]),
+                    _ => View::from(&columns),
+                });
+                storage.bind_view(Slot::ROOT, stored);
+                for bound in [program.bind(own), linked.link(&storage)] {
                     let (mut runner, mut out) = (Runner::new(), Output::new());
                     match steps {
                         true => runner.run_with_steps(&bound, &mut out),
                         false => runner.run(&bound, &mut out),
                     }
                     for (i, expected) in expected.iter().enumerate() {
-                        let value = out.at(i).materialize().to_string();
+                        let value = shown(&out.at(i).materialize()).to_string();
                         let value = runner.error(i).is_none().then_some(value);
                         assert_eq!(&value, expected, "{source} {} in a batch", rows[i])
                     }
@@ -395,11 +259,7 @@ fn random_programs_have_plain_value_semantics() {
             }
         }
     }
-    for (row, variable) in rows.iter().zip(&variables) {
-        assert_eq!(&json!(variable), row)
-    }
     assert!(answers > programs * 2, "{answers}");
-    assert!(compared > programs, "{compared}");
 }
 
 #[test]

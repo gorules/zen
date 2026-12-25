@@ -1,4 +1,4 @@
-use super::{Compiler, DecimalRange, Literal};
+use super::{Compiler, DecimalRange, Key, Leak, Leaks, Literal};
 use crate::lexer::{
     ArithmeticOperator as A, Bracket, ComparisonOperator as C, LogicalOperator as L, Operator,
 };
@@ -14,6 +14,9 @@ pub struct Facts {
     pub literal: Option<Literal>,
     pub projection: Option<Slot>,
     pub tests: Option<Vec<(Slot, Test)>>,
+    pub leaks: Vec<Leak>,
+    /// Places which it looks at as a whole, with every field there is.
+    pub looked: Vec<Vec<Key>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -64,10 +67,13 @@ impl<'a> Compiler<'a> {
     pub(super) fn facts(&mut self, root: &'a Node<'a>, unary: bool) -> Facts {
         let root = Self::inner(root);
         let literal = Self::literal(root).filter(|_| !unary);
+        let (leaks, looked) = Leaks::of(root);
         Facts {
             literal,
             projection: self.field(root).filter(|_| !unary),
             tests: self.tests(root, unary),
+            leaks: if unary { vec![] } else { leaks },
+            looked,
         }
     }
     pub(super) fn inner(mut n: &'a Node<'a>) -> &'a Node<'a> {

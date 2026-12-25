@@ -1,7 +1,9 @@
 use super::*;
 use crate::compiled::wire::Json;
+use crate::nodes::decision_table::index::TableIndex;
 use crate::nodes::{custom::DynamicCustomNode, http_handler::DynamicHttpHandler};
 use crate::{decision_graph::schema_dict, Decision};
+use std::borrow::Cow;
 
 impl Program {
     pub(crate) async fn graph(
@@ -23,14 +25,21 @@ impl Program {
         parent: Option<Name>,
     ) -> Result<Self, Failure> {
         let mut stack: Vec<_> = parent.into_iter().collect();
-        let mut linker = Compiler {
-            shared_state: !stack.is_empty(),
-            steps,
-            ..Default::default()
-        };
         let recorder = Arc::new(cache::Recorder::new(loader.clone()));
         let source: DynamicLoader = recorder.clone();
-        let mut graph = linker.graph(model, &source, Slot::ROOT, &mut stack).await?;
+        let nested = !stack.is_empty();
+        let linker = |references| Compiler {
+            shared_state: nested,
+            steps,
+            ..Compiler::new(references)
+        };
+        let mut compiler = linker(nested);
+        let mut graph = (compiler.graph(model.clone(), &source, Slot::ROOT, &mut stack)).await?;
+        if !nested && compiler.aliased() {
+            compiler = linker(true);
+            graph = (compiler.graph(model, &source, Slot::ROOT, &mut stack)).await?
+        }
+        let mut linker = compiler;
         // A stateful module in the same request could have changed a
         // prototype, even in an earlier invocation of a linked function.
         linker.specialize(&mut graph);
@@ -163,6 +172,7 @@ impl Compiler {
         let Some(Ok(child)) = child else {
             self.effects += 1;
             self.shared_state = true;
+            self.lent = true;
             return Child::Dynamic(key.clone());
         };
         let DecisionContent::Graph(child) = child.as_ref() else {
@@ -179,13 +189,23 @@ impl Compiler {
     /// What a node writes back to the very place it reads it from. Functions,
     /// tables and custom nodes make all they return.
     fn handed(&mut self, place: &str, op: &Op, arg: Slot) -> Handed {
-        let same = |a: &&Assignment| a.target.path == a.source.source;
+        let same = |a: &Assignment| {
+            let path: Vec<_> = a.target.path.split('.').map(lane::Key::from).collect();
+            let same = |leak: &&lane::Leak| {
+                !leak.listed && !leak.merged && leak.from.iter().eq(path.iter().chain(&leak.at))
+            };
+            let leaks: Vec<_> = a.leaks().iter().filter(same).cloned().collect();
+            leaks
+        };
         Handed(match op {
+            Op::Call(Child::Linked(g)) if !g.hands_on() => vec![],
             Op::Call(_) => vec![(place.into(), arg)],
-            Op::Assign(list) => (list.iter().filter(same).map(|a| &a.target.path))
-                .map(|field| {
-                    let path = [place, field].join(".");
-                    (path.trim_start_matches('.').into(), self.path(arg, field))
+            Op::Assign(list) => (list.iter().flat_map(same))
+                .map(|leak| {
+                    let keys: Vec<_> = leak.from.iter().map(lane::Key::as_str).collect();
+                    let field = keys.join(".");
+                    let path = [place, &field].join(".");
+                    (path.trim_start_matches('.').into(), self.path(arg, &field))
                 })
                 .collect(),
             _ => vec![],
@@ -545,7 +565,7 @@ impl Compiler {
             });
             if let Some(nodes) = scope.nodes.as_mut() {
                 nodes.items = item.is_some();
-                nodes.fields = item.is_none()
+                nodes.fields = item.is_none() && !self.slots.references
             }
             scope.input = item.unwrap_or(arg);
             if item.is_some() || arg != input {
@@ -594,11 +614,13 @@ impl Compiler {
                         list.push(self.assignment(scope, value, &e.key, &e.value));
                         scope.dollar = Some(value);
                     }
-                    Op::Assign(Assign {
+                    let list = Assign {
                         clash: Target::clash(list.iter().map(|a| &a.target)),
                         reopens: Target::reopen(list.iter().map(|a| &a.target)),
                         list,
-                    })
+                    };
+                    self.aliased |= list.reopens && list.aliased();
+                    Op::Assign(list)
                 }
                 DecisionTableNode { content } => {
                     let mode = if content.hit_policy == DecisionTableHitPolicy::Collect {
@@ -618,8 +640,16 @@ impl Compiler {
                             })
                         })
                         .collect();
-                    let mut table =
-                        self.table(scope, mode, &content.inputs, outputs, &content.rules);
+                    let (inputs, rules) = (&content.inputs, &content.rules);
+                    let lookup = || {
+                        let index = match &model.dt_indexes {
+                            Some(known) => Cow::Borrowed(known.get(&node.id)?),
+                            None if stack.is_empty() => return None,
+                            None => Cow::Owned(TableIndex::build(inputs, rules)?),
+                        };
+                        Some(Lookup::new(&index, rules.len()))
+                    };
+                    let mut table = self.table(scope, mode, inputs, outputs, rules, lookup);
                     table.clash =
                         Target::clash(table.outputs.iter().map(|o| &o.target)) || table.scattered();
                     Op::Switch(table)
@@ -645,6 +675,7 @@ impl Compiler {
                 }
                 CustomNode { .. } => {
                     self.effects += 1;
+                    self.lent = true;
                     Op::Custom
                 }
             };
@@ -668,7 +699,10 @@ impl Compiler {
                 let whole = path.is_none_or(|p| !p.is_empty() && !p.contains('.'));
                 let list = (!attrs.pass_through || whole)
                     .then(|| path.map_or(output, |p| self.path(output, p)));
-                Each { item, list }
+                let other =
+                    path.filter(|_| attrs.pass_through && attrs.input_field != attrs.output_path);
+                let older = other.map(|p| self.path(input, p));
+                Each { item, list, older }
             });
             let place = path.filter(|_| item.is_none());
             let back = item.is_some() || attrs.input_field == attrs.output_path;
@@ -717,7 +751,8 @@ impl Compiler {
         let terminals: Vec<_> = terminals.into_iter().map(|(_, id)| id).collect();
         let output = |(i, n): (usize, &Node)| matches!(n.op, Op::Output(_)).then_some(NodeId(i));
         let outputs = nodes.iter().enumerate().filter_map(output);
-        let whole = links.iter().all(|l| l.arms.is_none())
+        let whole = !self.slots.references
+            && links.iter().all(|l| l.arms.is_none())
             && outputs
                 .chain(terminals.iter().copied())
                 .all(|id| id == terminals[0]);
@@ -731,11 +766,14 @@ impl Compiler {
             };
             let edges: Vec<_> = terminals.iter().map(open).collect();
             let join = self.join(&nodes, &shapes, &edges, result, routed);
-            let fresh = edges.len() > 1;
+            self.ends |= edges.len() > 1;
+            let fresh = edges.len() > 1 || self.slots.references;
             end = Some((edges, Join { fresh, ..join }))
         }
         let fields = match terminals.as_slice() {
-            [id] if !stack.is_empty() => shapes.swap_remove(id.0).unwrap_or_default(),
+            [id] if !stack.is_empty() && !self.slots.references => {
+                shapes.swap_remove(id.0).unwrap_or_default()
+            }
             _ => vec![],
         };
         let value = match fields.as_slice() {

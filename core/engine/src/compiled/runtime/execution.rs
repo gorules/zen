@@ -78,7 +78,15 @@ impl<'a> Frame<'a> {
     }
     pub(super) fn assign(&mut self, op: &Assign, rows: &[usize], site: Site, cx: &mut Context) {
         let traced = cx.options.trace;
+        let mut results = vec![];
         let record = match site {
+            Site::Node(n) if self.data.layout().references => {
+                if op.iter().any(|a| a.source.stores()) {
+                    results.resize_with(rows.len(), || Variable::from_object(Default::default()))
+                }
+                self.write(n.value, rows, |_, _| Cell::EmptyRecord);
+                None
+            }
             Site::Node(n) if op.reopens => Some(n.value),
             _ => None,
         };
@@ -93,6 +101,20 @@ impl<'a> Frame<'a> {
             let before = self.failed;
             let mut out = self.eval(&a.source, &active, site, cx);
             out.resolve_missing();
+            if matches!(site, Site::Node(_)) && self.data.layout().references {
+                if a.source.source.contains('$') {
+                    self.detach(&active, &mut out)
+                }
+                for (i, _) in active.iter().enumerate().filter(|(_, &r)| !self.live(r)) {
+                    out.replace(i, Cell::Missing)
+                }
+            }
+            if !results.is_empty() {
+                for (i, r) in active.iter().enumerate().filter(|(_, &r)| self.live(r)) {
+                    let at = rows.binary_search(r).expect("a row of the node");
+                    results[at].dot_insert(&a.target.path, out.at(i).into());
+                }
+            }
             let stepped = |p: &&lane::Program| traced && p.has_steps();
             let stepped = a.source.program.as_ref().ok().filter(stepped);
             let position = || op.iter().position(|other| std::ptr::eq(other, a));
@@ -137,6 +159,24 @@ impl<'a> Frame<'a> {
                 }
                 active.to_mut().retain(|&i| self.live(i))
             }
+        }
+        if let (Site::Node(n), false) = (site, results.is_empty()) {
+            let mut results = results.into_iter().map(Cell::from);
+            self.write(n.value, rows, |_, _| results.next().unwrap_or_default())
+        }
+    }
+    /// Copy the records, as a node does with what an expression with a `$`
+    /// gives and a table with its cells.
+    pub(super) fn detach(&mut self, rows: &[usize], out: &mut Output<'a>) {
+        for (i, &r) in rows.iter().enumerate() {
+            if !out.at(i).kind().has(Kinds::NESTED) {
+                continue;
+            }
+            let own = out.at(i).materialize().separate();
+            if own.is_none() {
+                self.fail(r, EvaluationError::DepthLimitExceeded)
+            }
+            out.replace(i, own.map_or(Cell::Missing, Cell::from))
         }
     }
     pub(super) fn assertion(

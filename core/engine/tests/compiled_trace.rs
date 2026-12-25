@@ -1,3 +1,6 @@
+#[path = "../../types/tests/support/shown.rs"]
+mod shown;
+use shown::shown;
 #[path = "support/envelope.rs"]
 mod envelope;
 #[path = "support/replay.rs"]
@@ -84,31 +87,35 @@ impl Documents {
         let edges = [json!({"id": "e", "sourceId": "i", "targetId": "n"})];
         Self([("main", json!({ "nodes": nodes, "edges": edges }))].into())
     }
-    async fn prepare(&self, main: Value) -> Program {
+    fn engine(&self, main: &Value) -> DecisionEngine {
         let loader = Loader::default();
         let add = |key: &str, v: &Value| {
             let document: DecisionContent = serde_json::from_value(v.clone()).unwrap();
             loader.0.add(key, document)
         };
         self.0.iter().for_each(|(key, v)| add(key, v));
-        add("start", &main);
+        add("start", main);
         let engine = DecisionEngine::default().with_loader(Arc::new(loader));
-        let engine = engine.with_adapter(Arc::new(Custom));
-        engine.prepare("start", &[]).await.unwrap()
+        engine.with_adapter(Arc::new(Custom))
+    }
+    async fn prepare(&self, main: Value) -> Program {
+        self.engine(&main).prepare("start", &[]).await.unwrap()
     }
     /// What every request returns, untraced.
     async fn results(&self, main: Value, rows: &[Value]) -> Vec<Option<Value>> {
         let program = self.prepare(main).await;
         let mut session = program.session();
         session.run(rows, Default::default()).await;
-        let result = |i| session.result(i).ok().map(|v| json!(v));
+        let result = |i| session.result(i).ok().map(|v| shown(&v));
         (0..rows.len()).map(result).collect()
     }
     /// The graph up to a node, which then returns what that node returns,
-    /// or what reaches it.
-    fn upto(graph: &Value, id: &str, input: bool) -> Value {
+    /// or what reaches it. What ran before it stays, as it can have written
+    /// into records which the node holds as well, and returns nothing.
+    fn upto(graph: &Value, id: &str, input: bool, before: &[String]) -> Value {
         let edges = graph["edges"].as_array().unwrap();
         let mut keep = vec![json!(id)];
+        keep.extend(before.iter().map(|id| json!(id)));
         let mut at = 0;
         while at < keep.len() {
             let into = edges.iter().filter(|e| e["targetId"] == keep[at]);
@@ -124,7 +131,27 @@ impl Documents {
         for node in nodes.iter_mut().filter(|n| input && n["id"] == id) {
             *node = json!({"id": id, "name": id, "type": "outputNode", "content": {}})
         }
-        json!({"nodes": nodes, "edges": within("edges", "targetId")})
+        let mut edges = within("edges", "targetId");
+        if !input {
+            nodes.push(json!({"id": "end", "name": "end", "type": "outputNode", "content": {}}));
+            let node = nodes.iter().find(|n| n["id"] == id).unwrap();
+            let arms = node["content"]["statements"].as_array();
+            let arms = arms.map_or(vec![Value::Null], |list| {
+                list.iter().map(|arm| arm["id"].clone()).collect()
+            });
+            edges.extend(arms.into_iter().map(|arm| {
+                json!({"id": format!("end{arm}"), "sourceId": id, "targetId": "end", "sourceHandle": arm})
+            }))
+        }
+        let last = if input { id } else { "end" };
+        let ends = |n: &Value| n["id"] != last && edges.iter().all(|e| e["sourceId"] != n["id"]);
+        let loose: Vec<_> = nodes.iter().filter(|n| ends(n)).cloned().collect();
+        for node in loose {
+            let sink = format!("sink {}", node["id"]);
+            edges.push(json!({"id": sink, "sourceId": node["id"], "targetId": sink}));
+            nodes.push(json!({"id": sink, "name": sink, "type": "customNode", "content": {"kind": "c", "config": {"answer": "null"}}}))
+        }
+        json!({"nodes": nodes, "edges": edges})
     }
     /// Every node received what the graph cut before it returns, and returned
     /// what the graph cut after it returns, where a scalar is an empty record.
@@ -146,11 +173,21 @@ impl Documents {
                 if found.iter().all(Option::is_none) {
                     continue;
                 }
-                let outputs = self.results(Self::upto(graph, id, false), &rows).await;
+                let before = read.iter().filter(|nodes| find(nodes).is_some());
+                let before = before.flat_map(|nodes| nodes.iter().take_while(|n| n.id != id));
+                let mut before: Vec<_> = before.map(|n| n.id.clone()).collect();
+                before.sort();
+                before.dedup();
+                let outputs = self
+                    .results(Self::upto(graph, id, false, &before), &rows)
+                    .await;
                 let first = node["type"] == "inputNode";
                 let inputs = match first {
                     true => rows.iter().cloned().map(Some).collect(),
-                    false => self.results(Self::upto(graph, id, true), &rows).await,
+                    false => {
+                        self.results(Self::upto(graph, id, true, &before), &rows)
+                            .await
+                    }
                 };
                 let mut calls = vec![];
                 for (i, node) in found.into_iter().enumerate() {
@@ -179,13 +216,13 @@ impl Documents {
         let program = self.prepare(graph.clone()).await;
         let mut session = program.session();
         session.run(rows, traced()).await;
-        let results = (0..rows.len()).map(|i| session.result(i).ok().map(|v| json!(v)));
+        let results = (0..rows.len()).map(|i| session.result(i).ok().map(|v| shown(&v)));
         let untraced = self.results(graph.clone(), rows).await;
         assert_eq!(results.collect::<Vec<_>>(), untraced, "{graph}");
         let mut alone = program.session();
         for (row, expected) in rows.iter().zip(untraced) {
             alone.run(row, Default::default()).await;
-            let result = alone.result(0).ok().map(|v| json!(v));
+            let result = alone.result(0).ok().map(|v| shown(&v));
             assert_eq!(result, expected, "{row} alone {graph}")
         }
         let read = |(i, row): (usize, &Value)| {
@@ -876,4 +913,43 @@ async fn traces_do_not_repeat_the_history() {
     let mut session = program.session();
     session.run(&rows[..], traced()).await;
     assert!(session.trace(0).unwrap().as_str().len() < 5_000);
+}
+
+/// V1 keeps the records themselves, so its trace shows how they ended. What
+/// comes after the last write is the same in both.
+#[tokio::test]
+async fn a_trace_shows_a_write_under_every_name() {
+    let fields = |id: &str, key: &str, value: &str| {
+        let list = [json!({"id": "f", "key": key, "value": value})];
+        json!({"id": id, "name": id, "type": "expressionNode", "content": {"passThrough": true, "expressions": list}})
+    };
+    let nodes = [
+        json!({"id": "i", "name": "i", "type": "inputNode"}),
+        fields("a", "p", "x = o; x.k = 2; 0"),
+        fields("b", "q", "$nodes.i.o.k + o.k"),
+        fields("c", "l", "[o, $nodes.a.o]"),
+    ];
+    let edges = nodes
+        .windows(2)
+        .map(|n| json!({"id": n[1]["id"], "sourceId": n[0]["id"], "targetId": n[1]["id"]}));
+    let graph = json!({"nodes": nodes, "edges": edges.collect::<Vec<_>>()});
+    let documents = Documents([("main", graph.clone())].into());
+    let row = json!({"o": {"k": 1}});
+    let engine = documents.engine(&graph);
+    let v1 = engine.evaluate_with_opts("start", (&row).into(), traced());
+    let v1 = v1.await.unwrap().trace.unwrap().into_graph().unwrap();
+    let program = documents.prepare(graph).await;
+    let mut session = program.session();
+    session.run(&row, traced()).await;
+    let trace = serde_json::from_str(session.trace(0).unwrap().as_str()).unwrap();
+    let nodes = Node::read(&trace, &row);
+    assert_eq!(nodes[1].input, row);
+    for node in &nodes[1..] {
+        let old = &v1[node.id.as_str()];
+        assert_eq!(node.output, Some(shown(&old.output)), "{}", node.id);
+        if node.id != "a" {
+            assert_eq!(node.input, shown(&old.input), "{}", node.id)
+        }
+    }
+    assert_eq!(nodes[2].output.as_ref().unwrap()["q"], 4);
 }

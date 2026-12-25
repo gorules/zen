@@ -223,6 +223,7 @@ impl Convert {
 
 pub(in crate::lane) struct Items;
 impl Items {
+    const DEPTH: usize = 10_000;
     pub fn len(value: &Arg) -> Result<i64, Fail> {
         let len = value.len().or_else(|| value.text().map(str::len));
         len.map(|n| n as i64)
@@ -294,15 +295,19 @@ impl Items {
         let mut result = Variable::empty_object();
         for item in items.variables() {
             match item {
-                Variable::Object(_) => result = Self::combine(&result, &item),
+                Variable::Object(_) => result = Self::combine(&result, &item, Self::DEPTH)?,
                 Variable::Null => {}
                 _ => return Err("Expected array of objects".into()),
             }
         }
         Ok(result)
     }
-    fn combine(base: &Variable, patch: &Variable) -> Variable {
-        match (base, patch) {
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
+    fn combine(base: &Variable, patch: &Variable, depth: usize) -> Result<Variable, Fail> {
+        Ok(match (base, patch) {
+            _ if depth == 0 => {
+                return Err("Objects are nested too deeply or contain themselves".into())
+            }
             (Variable::Object(base), Variable::Object(patch)) => {
                 let (base, patch) = (base.borrow(), patch.borrow());
                 let mut merged = VariableMap::with_capacity(base.len() + patch.len());
@@ -310,9 +315,10 @@ impl Items {
                     merged.insert(key.clone(), value.clone());
                 }
                 for (key, value) in patch.iter() {
-                    let combined = merged
-                        .get(key)
-                        .map_or_else(|| value.clone(), |prior| Self::combine(prior, value));
+                    let combined = match merged.get(key) {
+                        Some(prior) => Self::combine(prior, value, depth - 1)?,
+                        None => value.clone(),
+                    };
                     merged.insert(key.clone(), combined);
                 }
                 Variable::from_object(merged)
@@ -321,7 +327,7 @@ impl Items {
                 Variable::from_array([&base.borrow()[..], &patch.borrow()[..]].concat())
             }
             _ => patch.clone(),
-        }
+        })
     }
     pub(super) fn keys(value: &Arg) -> Result<Variable, Fail> {
         if let Some(len) = value.len() {

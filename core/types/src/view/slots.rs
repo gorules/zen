@@ -32,6 +32,9 @@ pub struct Slots {
     index: ahash::HashMap<(Slot, Step), Slot>,
     children: Vec<Vec<Slot>>,
     groups: ahash::HashMap<Slot, (Slots, Vec<Slot>)>,
+    /// Scopes hold their records by reference. A copy is another name for the
+    /// same record, and what is written below one shows below all of them.
+    pub references: bool,
 }
 
 impl Default for Slots {
@@ -40,6 +43,7 @@ impl Default for Slots {
             index: Default::default(),
             children: vec![vec![]],
             groups: Default::default(),
+            references: false,
             paths: vec![Path {
                 parent: Slot::ROOT,
                 step: Step::Scope,

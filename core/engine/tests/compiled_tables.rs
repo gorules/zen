@@ -286,39 +286,37 @@ impl Case {
             .map(|i| result(i).map(|v| serde_json::to_string(&v).unwrap()))
             .collect()
     }
-    /// One request, a batch and a traced batch answer alike, key order
-    /// included. What V1 answers, they answer too.
+    /// One request and a batch answer alike, key order included, traced or
+    /// not. What V1 answers, they answer too.
     async fn agrees(document: Value, rows: &[Value], ordered: bool) {
         let engine = Self::engine(document.clone());
         let Ok(program) = engine.prepare("main", &[]).await else {
             return;
         };
-        let traced = EvaluationOptions {
-            trace: true,
-            ..Default::default()
-        };
-        let many = Self::answers(&program, rows, Default::default()).await;
-        assert_eq!(
-            Self::answers(&program, rows, traced).await,
-            many,
-            "{document}"
-        );
-        for (row, many) in rows.iter().zip(many) {
-            let one = Self::answers(&program, std::slice::from_ref(row), Default::default()).await;
-            assert_eq!(one[0], many, "{row} {document}");
-            let Ok(expected) = engine.evaluate("main", row.into()).await else {
-                // Another cell can rule out a case whose own cell fails.
-                let hidden = many.is_ok() && document.to_string().contains("\"10 / ");
-                assert!(many.is_err() || hidden, "{many:?} {row} {document}");
-                continue;
+        for trace in [false, true] {
+            let options = || EvaluationOptions {
+                trace,
+                ..Default::default()
             };
-            let expected = serde_json::to_string(&expected.result).unwrap();
-            let many = many.unwrap_or_else(|e| panic!("{e} {expected} {row} {document}"));
-            if ordered {
-                assert_eq!(many, expected, "{row} {document}")
-            } else {
-                let parse = |v: &str| serde_json::from_str::<Value>(v).unwrap();
-                assert_eq!(parse(&many), parse(&expected), "{row} {document}")
+            let many = Self::answers(&program, rows, options()).await;
+            for (row, many) in rows.iter().zip(many) {
+                let one = Self::answers(&program, std::slice::from_ref(row), options()).await;
+                assert_eq!(one[0], many, "{row} {document}");
+                let expected = engine.evaluate_with_opts("main", row.into(), options());
+                let Ok(expected) = expected.await else {
+                    // Another cell can rule out a case whose own cell fails.
+                    let hidden = many.is_ok() && document.to_string().contains("\"10 / ");
+                    assert!(many.is_err() || hidden, "{many:?} {row} {document}");
+                    continue;
+                };
+                let expected = serde_json::to_string(&expected.result).unwrap();
+                let many = many.unwrap_or_else(|e| panic!("{e} {expected} {row} {document}"));
+                if ordered {
+                    assert_eq!(many, expected, "{row} {trace} {document}")
+                } else {
+                    let parse = |v: &str| serde_json::from_str::<Value>(v).unwrap();
+                    assert_eq!(parse(&many), parse(&expected), "{row} {trace} {document}")
+                }
             }
         }
     }
@@ -364,7 +362,7 @@ async fn loops_run_as_one_batch() {
     let nodes = [
         Case::expression("e", &[("v", "t = x > 1 ? 2 : 3; t + 1")], mode.clone()),
         Case::expression("e", &[("v", "rand(100) >= 0")], mode.clone()),
-        Case::expression("e", &[("v", "x"), ("v.w", "x + 1")], mode.clone()),
+        Case::expression("e", &[("v", "{n: x}"), ("v.w", "x + 1")], mode.clone()),
         Case::table(
             &["a", "b"],
             &[("1", &["t = x; t + 1", "x"]), ("", &["rand(1)", ""])],

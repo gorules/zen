@@ -5,17 +5,22 @@ use rust_decimal::Decimal;
 use std::fmt::Write;
 
 #[derive(Debug, Clone, Default)]
-pub(super) struct Json(String);
+pub(super) struct Json {
+    text: String,
+    /// The records and lists which are being written. One of them inside
+    /// itself has no end.
+    open: Vec<zen_types::view::Address>,
+}
 
 impl std::ops::Deref for Json {
     type Target = String;
     fn deref(&self) -> &String {
-        &self.0
+        &self.text
     }
 }
 impl std::ops::DerefMut for Json {
     fn deref_mut(&mut self) -> &mut String {
-        &mut self.0
+        &mut self.text
     }
 }
 
@@ -29,21 +34,21 @@ impl Json {
     pub fn quoted(text: &str) -> Box<str> {
         let mut json = Self::default();
         json.string(text);
-        json.0.into()
+        json.text.into()
     }
     pub fn item(&mut self) -> &mut Self {
-        if !matches!(self.0.as_bytes().last(), None | Some(b'[' | b'{')) {
-            self.0.push(',')
+        if !matches!(self.text.as_bytes().last(), None | Some(b'[' | b'{')) {
+            self.text.push(',')
         }
         self
     }
     pub fn key(&mut self, key: &str) -> &mut Self {
         self.item().string(key);
-        self.0.push(':');
+        self.text.push(':');
         self
     }
     pub fn string(&mut self, text: &str) {
-        self.0.push('"');
+        self.text.push('"');
         let escaped = |b: u8| (b < 0x20) | (b == b'"') | (b == b'\\');
         let any = text.bytes().fold(false, |any, b| any | escaped(b));
         let mut from = 0;
@@ -51,21 +56,21 @@ impl Json {
             if !escaped(b) {
                 continue;
             }
-            self.0.push_str(&text[from..i]);
+            self.text.push_str(&text[from..i]);
             from = i + 1;
             match b {
-                b'"' => self.0.push_str("\\\""),
-                b'\\' => self.0.push_str("\\\\"),
-                0x08 => self.0.push_str("\\b"),
-                b'\t' => self.0.push_str("\\t"),
-                b'\n' => self.0.push_str("\\n"),
-                0x0c => self.0.push_str("\\f"),
-                b'\r' => self.0.push_str("\\r"),
-                _ => write!(self.0, "\\u{b:04x}").expect("text"),
+                b'"' => self.text.push_str("\\\""),
+                b'\\' => self.text.push_str("\\\\"),
+                0x08 => self.text.push_str("\\b"),
+                b'\t' => self.text.push_str("\\t"),
+                b'\n' => self.text.push_str("\\n"),
+                0x0c => self.text.push_str("\\f"),
+                b'\r' => self.text.push_str("\\r"),
+                _ => write!(self.text, "\\u{b:04x}").expect("text"),
             }
         }
-        self.0.push_str(&text[from..]);
-        self.0.push('"');
+        self.text.push_str(&text[from..]);
+        self.text.push('"');
     }
     pub fn integer(&mut self, n: u64) {
         self.digits(n, 0)
@@ -87,25 +92,26 @@ impl Json {
             n /= 10;
             count += 1
         }
-        self.0.extend(buffer[at..].iter().map(|&b| char::from(b)))
+        self.text
+            .extend(buffer[at..].iter().map(|&b| char::from(b)))
     }
     fn number(&mut self, n: Decimal) {
         let mut scale = n.scale() as usize;
         match u64::try_from(n.mantissa().unsigned_abs()) {
-            Ok(0) => self.0.push('0'),
+            Ok(0) => self.text.push('0'),
             Ok(mut digits) if cfg!(feature = "arbitrary_precision") || scale == 0 => {
                 while scale > 0 && digits % 10 == 0 {
                     digits /= 10;
                     scale -= 1
                 }
                 if n.is_sign_negative() {
-                    self.0.push('-')
+                    self.text.push('-')
                 }
                 self.digits(digits, scale)
             }
             _ => match serde_json::to_string(&Variable::Number(n)) {
-                Ok(text) => self.0.push_str(&text),
-                Err(_) => self.0.push_str("null"),
+                Ok(text) => self.text.push_str(&text),
+                Err(_) => self.text.push_str("null"),
             },
         }
     }
@@ -115,16 +121,16 @@ impl Json {
         items: impl IntoIterator<Item = T>,
         mut write: impl FnMut(&mut Self, T),
     ) {
-        self.0.push('[');
+        self.text.push('[');
         for item in items {
             write(self.item(), item)
         }
-        self.0.push(']')
+        self.text.push(']')
     }
     pub fn encoded(&mut self, v: &Cell) {
         match v {
-            Cell::Missing | Cell::Null => self.0.push_str("null"),
-            Cell::Bool(b) => self.0.push_str(if *b { "true" } else { "false" }),
+            Cell::Missing | Cell::Null => self.text.push_str("null"),
+            Cell::Bool(b) => self.text.push_str(if *b { "true" } else { "false" }),
             Cell::Number(n) => self.number(*n),
             Cell::Text(text) => self.string(text),
             Cell::String(text) => self.string(text),
@@ -134,12 +140,20 @@ impl Json {
     }
     #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
     fn nested(&mut self, v: &Cell) {
-        if let Some(len) = v.list_len() {
-            return self.list(0..len, |json, i| json.encoded(&v.element(i)));
+        let place = v.address();
+        if place.is_some_and(|place| self.open.contains(&place)) {
+            return self.push_str("null");
         }
-        let fields = v.entries();
-        let fields = fields.iter().map(|(k, v)| (k.as_str(), v));
-        self.record(fields, Self::encoded)
+        self.open.extend(place);
+        if let Some(len) = v.list_len() {
+            self.list(0..len, |json, i| json.encoded(&v.element(i)))
+        } else {
+            let fields = v.entries();
+            let fields = fields.iter().map(|(k, v)| (k.as_str(), v));
+            self.record(fields, Self::encoded)
+        }
+        self.open
+            .truncate(self.open.len() - usize::from(place.is_some()))
     }
     /// An object with any names, which must not read as markers. The history
     /// is left out, as no result keeps it.
@@ -151,13 +165,13 @@ impl Json {
         let fields = fields.filter(|(k, _)| !ZEN_RESERVED_PROPERTIES.contains(k));
         let literal = fields.clone().any(|(k, _)| k.starts_with('$'));
         if literal {
-            self.0.push_str("{\"$literal\":")
+            self.text.push_str("{\"$literal\":")
         }
-        self.0.push('{');
+        self.text.push('{');
         for (k, v) in fields {
             write(self.key(k), v)
         }
-        self.0.push_str(if literal { "}}" } else { "}" })
+        self.text.push_str(if literal { "}}" } else { "}" })
     }
     pub fn change(&mut self, from: &Cell, to: &Cell) -> bool {
         if !from.is_record() || !to.is_record() {

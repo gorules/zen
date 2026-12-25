@@ -267,6 +267,27 @@ async fn one_nested_null_leaves_the_other_rows_alone() {
 }
 
 #[tokio::test]
+async fn a_called_decision_shares_records_with_its_caller() {
+    let write = |name: &str| sets("w", pass(), &[("x", &format!("v = {name}; v.k = 9; 0"))]);
+    let copy = || sets("c", pass(), &[("copy", "r")]);
+    let row = json!({"r": {"k": 1}});
+    let expected = json!({"r": {"k": 9}, "copy": {"k": 9}, "x": 0});
+    let called = || call("d", "child", pass());
+    for (edges, step, child) in [
+        ("i>c c>d", copy(), write("copy")),
+        ("i>d d>w", write("copy"), copy()),
+    ] {
+        let within = format!("i>{0} {0}>o", child["id"].as_str().unwrap());
+        let edges = format!("{edges} {}>o", &edges[edges.len() - 1..]);
+        let docs = [
+            ("main", edges.as_str(), vec![step, called()]),
+            ("child", within.as_str(), vec![child]),
+        ];
+        agree(&docs, &[row.clone()], &[expected.clone()]).await
+    }
+}
+
+#[tokio::test]
 async fn a_written_null_removes_the_field() {
     let rows = [
         json!({"r":{"a":null,"b":{"c":null}},"list":[{"k":{"n":null}},{"k":{"n":1}}]}),
@@ -403,6 +424,94 @@ async fn what_is_written_back_in_place_keeps_its_nulls() {
     }
 }
 
+/// `2.50` and `2.5` are equal, and a merge keeps the older of two equal values.
+#[tokio::test]
+async fn equal_numbers_keep_the_form_they_had_first() {
+    let below = json!({"passThrough":true,"outputPath":"o"});
+    let own = |id, value| sets(id, json!({}), &[("n", value)]);
+    let chain = "i>n0 n0>n1 n1>s s>o";
+    let both = "i>n0 i>n1 n0>s n1>s s>o";
+    let cases = [
+        (
+            chain,
+            own("n0", "2.50"),
+            sets("n1", pass(), &[("n", "2.5")]),
+            "n",
+        ),
+        (
+            chain,
+            sets("n0", pass(), &[("o.n", "2.50")]),
+            sets("n1", pass(), &[("o.n", "2.5")]),
+            "o.n",
+        ),
+        (
+            chain,
+            sets("n0", pass(), &[("o.n", "2.50")]),
+            sets("n1", below, &[("n", "2.5")]),
+            "o.n",
+        ),
+        (
+            chain,
+            sets("n0", pass(), &[("o.l", "[2.50]")]),
+            sets("n1", pass(), &[("o.l", "[2.5]")]),
+            "o.l[0]",
+        ),
+        (both, own("n0", "2.5"), own("n1", "2.50"), "n"),
+    ];
+    let rows = [json!({})];
+    for (edges, first, last, read) in cases {
+        let nodes = vec![
+            first,
+            last,
+            sets("s", json!({}), &[("s", &format!("string({read})"))]),
+        ];
+        agree(&[("main", edges, nodes)], &rows, &[json!({"s":"2.50"})]).await
+    }
+}
+
+#[tokio::test]
+async fn a_loop_keeps_the_equal_list_of_the_loop_before() {
+    let each =
+        json!({"inputField":"items","executionMode":"loop","passThrough":true,"outputPath":"res"});
+    let set = |id, value| sets(id, each.clone(), &[("d", value)]);
+    let read = || sets("s", json!({}), &[("s", "map(res, string(#.d))")]);
+    let rows = [json!({"items":[{"v":1}]})];
+    for (last, kept) in [("5", "5.00"), ("6", "6")] {
+        let nodes = vec![set("n0", "5.00"), set("n1", last), read()];
+        let expected = [json!({"s":[kept]})];
+        agree(&[("main", "i>n0 n0>n1 n1>s s>o", nodes)], &rows, &expected).await
+    }
+}
+
+#[tokio::test]
+async fn a_field_which_was_removed_comes_back_last() {
+    let wide = |i: usize| format!("f{i}");
+    for more in [0, 20] {
+        let mut row = json!({"a":1,"b":2});
+        for i in 0..more {
+            row[wide(i)] = json!(i)
+        }
+        let kept = json!({"b":2});
+        let nodes = vec![
+            sets("n0", pass(), &[("a", "null")]),
+            sets("n1", pass(), &[("a", "b > 2 ? null : 1")]),
+            sets(
+                "n2",
+                json!({}),
+                &[("first", "keys($root)[0]"), ("held", "a")],
+            ),
+        ];
+        let rows = [row, kept];
+        let expected = [json!({"first":"b","held":1}), json!({"first":"b","held":1})];
+        agree(
+            &[("main", "i>n0 n0>n1 n1>n2 n2>o", nodes)],
+            &rows,
+            &expected,
+        )
+        .await
+    }
+}
+
 #[tokio::test]
 async fn whole_results_lose_the_nulls_both_sides_write() {
     let rows = [json!({"a":null}), json!({"a":1}), json!({})];
@@ -440,8 +549,20 @@ async fn deep_values_do_not_end_the_process() {
         (path.as_str(), "x", DEPTH),
         ("r", list.as_str(), DEPTH + 1),
         ("r", record.as_str(), DEPTH + 1),
+        ("script", "", 4 * DEPTH + 1),
     ] {
-        let nodes = ["n", "m"].map(|id| sets(id, pass(), &[(key, value)]));
+        let nodes = ["n", "m"].map(|id| match (key, id) {
+            ("script", "n") => {
+                let body = format!("for (let i = 1; i < {depth}; i++) x = [x]; return {{r: x}}");
+                let source = format!("export const handler = ({{x}}) => {{ {body} }}");
+                node(id, "functionNode", json!({}), json!({"source": source}))
+            }
+            ("script", _) => {
+                let source = "export const handler = input => input";
+                node(id, "functionNode", json!({}), json!({"source": source}))
+            }
+            _ => sets(id, pass(), &[(key, value)]),
+        });
         let loader = Arc::new(MemoryLoader::default());
         loader.add("main", graph("i>n n>m m>o", &nodes));
         let engine = DecisionEngine::default().with_loader(loader);

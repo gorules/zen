@@ -27,7 +27,10 @@ pub(crate) struct Limits {
 struct Attached(Rc<Limits>);
 
 impl Limits {
-    const DEPTH: usize = 128;
+    const DEPTH: usize = match cfg!(target_family = "wasm") {
+        true => 128,
+        false => 10_000,
+    };
     const CONTAINER: usize = 64;
 
     pub fn new() -> Rc<Self> {
@@ -174,6 +177,7 @@ impl Limits {
         promise.result().unwrap_or(Err(rquickjs::Error::WouldBlock))
     }
 
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
     pub fn nested<T>(
         ctx: &Ctx,
         convert: impl FnOnce() -> rquickjs::Result<T>,

@@ -1,12 +1,16 @@
 use serde_json::{json, Value};
 use std::sync::Arc;
 use zen_engine::{
-    compiled::View,
+    compiled::{Version, View},
     loader::MemoryLoader,
     model::GraphContent,
     nodes::{custom, NodeResponse, NodeResult},
     Decision, EvaluationOptions, Variable,
 };
+
+#[path = "../../types/tests/support/shown.rs"]
+mod shown;
+use shown::shown;
 
 #[derive(Debug)]
 struct Mutating;
@@ -88,19 +92,39 @@ async fn check(decision: Decision, hazard: impl Fn(i64) -> Value) {
     assert_eq!(rows[0], json!({"inp":{"x":1}}));
     assert_eq!(json!(variables[1]), json!({"inp":{"x":2}}));
 }
+/// Every way to run it returns what V1 returns.
+async fn agrees(decision: Decision, seen: impl Fn(i64) -> Value) {
+    let plan = decision.prepare().await.unwrap();
+    let first = decision.with_version(Version::V1);
+    let rows = [json!({"inp":{"x":1}}), json!({"inp":{"x":2}})];
+    for trace in [false, true] {
+        let options = EvaluationOptions {
+            trace,
+            ..Default::default()
+        };
+        let mut run = plan.session();
+        run.run(&rows[..], options).await;
+        for (i, row) in rows.iter().enumerate() {
+            let expected = first.evaluate(row.into()).await.unwrap();
+            assert_eq!(shown(&expected.result), seen(i as i64 + 1));
+            assert_eq!(shown(&run.result(i).unwrap()), seen(i as i64 + 1));
+        }
+    }
+}
 const FORK: [(&str, &str); 5] = [("i", "h"), ("h", "t"), ("i", "s"), ("t", "o"), ("s", "o")];
 fn sibling() -> Value {
     assign("s", false, &[("sibling", "inp.x + 10")])
 }
 
 #[tokio::test]
-async fn a_custom_node_changes_only_its_own_copy() {
+async fn a_custom_node_changes_the_request() {
     let nodes = vec![
         json!({"id":"h","name":"h","type":"customNode","content":{"kind":"k","config":{}}}),
         assign("t", false, &[("hazard", "seen")]),
         sibling(),
     ];
-    check(decision(nodes, &FORK), |_| json!(99)).await;
+    let seen = |_| json!({"hazard": 99, "sibling": 109});
+    agrees(decision(nodes, &FORK), seen).await;
 }
 
 #[tokio::test]
@@ -114,30 +138,42 @@ async fn a_handler_changes_only_its_own_copy() {
 }
 
 #[tokio::test]
-async fn overlapping_writes_stay_in_their_branch() {
+async fn overlapping_writes_reach_the_other_branch() {
     let nodes = vec![
         assign("h", true, &[("copy", "inp"), ("copy.x", "99")]),
         assign("t", false, &[("hazard", "[copy.x, inp.x]")]),
         sibling(),
     ];
-    check(decision(nodes, &FORK), |x| json!([99, x])).await;
+    let seen = |_| json!({"hazard": [99, 99], "sibling": 109});
+    agrees(decision(nodes, &FORK), seen).await;
 }
 
 #[tokio::test]
-async fn copies_made_in_an_expression_stay_apart_from_the_request() {
+async fn a_name_in_an_expression_writes_into_the_request() {
     let copies = [("same", "c = inp; c"), ("copy", "c = inp; c.x = 5; c")];
     let body = "input.same.x = 99; return {seen: [input.same.x, input.copy.x]}";
     let custom =
         json!({"id":"t","name":"t","type":"customNode","content":{"kind":"k","config":{}}});
     let own = ("inp", "c = inp; c.y = 1; $root.inp");
-    for (h, t, hazard) in [
-        (assign("h", true, &copies), js("t", body), json!([99, 5])),
-        (assign("h", false, &[own]), custom, json!(99)),
+    for (h, t, seen) in [
+        (
+            assign("h", true, &copies),
+            js("t", body),
+            json!({"hazard": [99, 5], "sibling": 15}),
+        ),
+        (assign("h", false, &[own]), custom, json!({"hazard": 99})),
     ] {
         let mut edges = vec![("t", "u"), ("u", "o"), ("s", "o")];
         edges.extend([("i", "h"), ("h", "t"), ("i", "s")]);
         let nodes = vec![h, t, assign("u", false, &[("hazard", "seen")]), sibling()];
-        check(decision(nodes, &edges), |_| hazard.clone()).await;
+        let seen = |x| {
+            let mut seen = seen.clone();
+            if seen["sibling"].is_null() {
+                seen["sibling"] = json!(x + 10)
+            }
+            seen
+        };
+        agrees(decision(nodes, &edges), seen).await;
     }
 }
 
@@ -188,4 +224,123 @@ async fn a_merged_child_result_drops_forwarded_nulls() {
     run.run(View::from(&rows[..]), EvaluationOptions::default())
         .await;
     assert_eq!(json!(run.result(0).unwrap()), json!({"n":3}));
+}
+
+/// Answers with its own input.
+#[derive(Debug)]
+struct Same;
+impl custom::CustomNodeAdapter for Same {
+    fn handle(
+        &self,
+        request: custom::CustomNodeRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = NodeResult> + '_>> {
+        Box::pin(async move {
+            Ok(NodeResponse {
+                output: request.input,
+                trace_data: None,
+            })
+        })
+    }
+}
+
+/// Runs steps one after another, on a request whose lists hold records.
+async fn steps(nodes: Vec<Value>) -> Value {
+    let ids: Vec<_> = nodes
+        .iter()
+        .map(|n| n["id"].as_str().unwrap().to_string())
+        .collect();
+    let path: Vec<&str> = (std::iter::once("i"))
+        .chain(ids.iter().map(String::as_str))
+        .chain(["o"])
+        .collect();
+    let edges: Vec<_> = path.windows(2).map(|w| (w[0], w[1])).collect();
+    let decision = decision(nodes, &edges).with_adapter(Arc::new(Same));
+    let plan = decision.prepare().await.unwrap();
+    let first = decision.with_version(Version::V1);
+    let row = |n: usize| json!({"n": n, "o": {"k": 1}, "items": [{"k": 1}, {"k": 2}, {"k": 3}]});
+    let rows: Vec<_> = (0..3).map(row).collect();
+    let mut run = plan.session();
+    let mut results = vec![];
+    for trace in [false, true] {
+        let options = EvaluationOptions {
+            trace,
+            ..Default::default()
+        };
+        results.clear();
+        run.run(&rows[..], options).await;
+        for (i, row) in rows.iter().enumerate() {
+            let v1 = first.evaluate(row.into()).await.unwrap();
+            let result = shown(&run.result(i).unwrap());
+            assert_eq!(result, shown(&v1.result), "{row}");
+            results.push(result)
+        }
+    }
+    json!(results)
+}
+
+#[tokio::test]
+async fn a_write_reaches_an_item_which_the_row_picks() {
+    let found = steps(vec![assign(
+        "a",
+        true,
+        &[("x", "v = items[n]; v.k = 9; 0")],
+    )])
+    .await;
+    for (i, result) in found.as_array().unwrap().iter().enumerate() {
+        assert_eq!(result["items"][i]["k"], 9, "{result}")
+    }
+    let first = ("w", "filter(items, #.k > 1)[0]");
+    let found = steps(vec![assign("a", true, &[first, ("w.k", "9")])]).await;
+    assert_eq!(found[0]["items"], json!([{"k": 1}, {"k": 9}, {"k": 3}]));
+    let written = [("w", "n > 0 ? o : items[n]"), ("w.k", "9")];
+    let found = steps(vec![assign("a", true, &written)]).await;
+    assert_eq!(
+        [&found[0]["o"]["k"], &found[0]["items"][0]["k"]],
+        [&json!(1), &json!(9)]
+    );
+    assert_eq!(
+        [&found[1]["o"]["k"], &found[1]["items"][0]["k"]],
+        [&json!(9), &json!(1)]
+    );
+}
+
+#[tokio::test]
+async fn a_custom_node_can_answer_with_its_input() {
+    let custom =
+        json!({"id":"c","name":"c","type":"customNode","content":{"kind":"k","config":{}}});
+    let write = assign("a", true, &[("x", "v = o; v.k = 9; 0")]);
+    let read = assign("b", true, &[("seen", "[o.k, $nodes.c.o.k, $nodes.i.o.k]")]);
+    let found = steps(vec![custom, write, read]).await;
+    assert_eq!(found[0]["seen"], json!([9, 9, 9]));
+}
+
+#[tokio::test]
+async fn a_script_changes_a_record_under_both_names() {
+    let change = "input.o.k = 9; return input;";
+    for copy in [
+        ("w", "o"),
+        ("w", "{r: o}"),
+        ("w", "n > 0 ? o : items[0]"),
+        ("w.a", "o"),
+    ] {
+        let found = steps(vec![assign("a", true, &[copy]), js("s", change)]).await;
+        assert!(found[1]["w"].to_string().contains("\"k\":9"), "{found}");
+    }
+}
+
+#[tokio::test]
+async fn a_table_copies_each_cell_before_the_next_one_writes() {
+    let output = |id: &str| json!({"id": id, "name": id, "field": id});
+    let table = json!({"id":"t","name":"t","type":"decisionTableNode","content":{
+        "hitPolicy": "first",
+        "passThrough": true,
+        "inputs": [{"id": "in", "name": "in", "field": "n"}],
+        "outputs": [output("a"), output("b")],
+        "rules": [{"_id": "1", "in": "", "a": "o", "b": "v = o; v.k = 9; 0"}]
+    }});
+    let found = steps(vec![table]).await;
+    assert_eq!(
+        [&found[0]["a"], &found[0]["o"]],
+        [&json!({"k": 1}), &json!({"k": 9})]
+    );
 }

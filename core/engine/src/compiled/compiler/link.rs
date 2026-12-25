@@ -193,24 +193,28 @@ impl Compiler {
         inputs: &[DecisionTableInputField],
         outputs: Vec<Field>,
         rules: &[HashMap<Name, Name>],
+        lookup: impl FnOnce() -> Option<Lookup>,
     ) -> Switch {
         let reference = matches!(mode, Mode::First | Mode::Collect).then(|| self.slots.scope());
         let scope = Scope {
             dollar: reference,
             ..scope
         };
-        let inputs: Vec<_> = inputs
-            .iter()
-            .map(|field| {
-                let source = field.field.as_ref().map(|s| self.expression(scope, s));
-                let slot = self.slots.scope();
-                Input {
-                    id: field.id.clone(),
-                    source,
-                    slot,
-                }
+        let fields = inputs;
+        let mut inputs = Vec::<Input>::with_capacity(fields.len());
+        for (j, field) in fields.iter().enumerate() {
+            let first = fields.iter().position(|f| f.field == field.field);
+            let first = first.filter(|_| field.field.is_some()).unwrap_or(j);
+            inputs.push(Input {
+                id: field.id.clone(),
+                source: field.field.as_ref().map(|s| self.expression(scope, s)),
+                slot: match inputs.get(first) {
+                    Some(known) => known.slot,
+                    None => self.slots.scope(),
+                },
+                first,
             })
-            .collect();
+        }
         let cases: Vec<_> = rules
             .iter()
             .map(|rule| {
@@ -260,8 +264,10 @@ impl Compiler {
                 })
         });
         let reference = reference.map(|dollar| (dollar, self.slots.field(scope.input, "$")));
+        let told = reference.is_some() || mode == Mode::Fields;
         Switch {
             reference,
+            lookup: told.then(lookup).flatten(),
             inputs,
             outputs,
             mode,

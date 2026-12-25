@@ -105,9 +105,9 @@ enum Op {
     Group(Slot, Vec<usize>, Vec<(usize, V)>, bool),
     /// Run the items of a list and publish one of their slots as a list.
     Each(Each, Vec<Op>),
-    /// Turn a list into a shared table of its items, as policies do.
+    /// Turn a list into a table of its items, as policies do.
     Member(Slot, Slot),
-    Lend(Slot, Vec<Op>, bool),
+    Lend(Slot, Vec<Op>),
     BindItems(Slot, Slot, Slot),
     Clear(usize),
     Read(u64),
@@ -190,11 +190,7 @@ impl Op {
                 recent.extend([slot, slot, item].into_iter().chain(fields));
                 Self::Member(slot, item)
             }
-            _ => Self::Lend(
-                slot,
-                Self::several(random, slots, recent, depth + 1, 4),
-                random.one(2),
-            ),
+            _ => Self::Lend(slot, Self::several(random, slots, recent, depth + 1, 4)),
         }
     }
     fn several(
@@ -260,7 +256,7 @@ impl Op {
                     0 | 1 => Self::BindItems(list, *random.pick(&written), *random.pick(recent)),
                     2 => Self::random(random, slots, recent, depth),
                     3 => Self::Copy(*random.pick(&fields), random.rows(), list),
-                    _ => Self::Lend(list, own, random.one(3)),
+                    _ => Self::Lend(list, own),
                 })
             }
         }
@@ -282,10 +278,10 @@ impl Op {
                     found.push(all)
                 }
             }
-            if let Self::Each(_, inner) | Self::Lend(_, inner, _) = op {
+            if let Self::Each(_, inner) | Self::Lend(_, inner) = op {
                 for fewer in Self::shorter(inner) {
                     let mut all = ops.to_vec();
-                    let (Self::Each(_, inner) | Self::Lend(_, inner, _)) = &mut all[i] else {
+                    let (Self::Each(_, inner) | Self::Lend(_, inner)) = &mut all[i] else {
                         unreachable!()
                     };
                     *inner = fewer;
@@ -546,7 +542,7 @@ impl<'a> State<'a> {
         match op {
             Op::Bind(slot, values, seed) => {
                 let values = values.get(..n)?;
-                legal(self.model.opens(*slot, &whole) && !self.model.reflects(*slot))?;
+                legal(self.model.opens(*slot, &whole))?;
                 let mut random = Random::new(*seed);
                 if random.one(2) {
                     let column = self.inputs.column(&mut random, values);
@@ -564,8 +560,6 @@ impl<'a> State<'a> {
                 let rows = within(rows);
                 let values: Vec<_> = rows.iter().map(|&r| values[r].clone()).collect();
                 let bare = self.model.writes(*slot, &rows)?;
-                let present = values.iter().all(|v| !matches!(v, V::Missing));
-                legal(present || !self.model.reflects(*slot))?;
                 let out = self.data.buffer();
                 let out = (self.inputs).output(&mut Random::new(*seed), out, &values);
                 self.data.commit(*slot, &rows, out);
@@ -576,8 +570,6 @@ impl<'a> State<'a> {
                 let rows = within(rows);
                 let values = self.model.values(*from, &rows)?;
                 let bare = self.model.writes(*slot, &rows)?;
-                let present = values.iter().all(|v| !matches!(v, V::Missing));
-                legal(present || !self.model.reflects(*slot))?;
                 legal(slots.ancestors(*slot).all(|s| s != *from))?;
                 self.data.write(*slot, &rows, |data, r| data.at(*from, r));
                 self.model.write(*slot, &rows, values);
@@ -655,17 +647,13 @@ impl<'a> State<'a> {
                 legal(self.model.opens(*source, &whole) && self.model.private())?;
                 return self.member(*source, *item, values);
             }
-            Op::Lend(slot, ops, unshare) => {
+            Op::Lend(slot, ops) => {
                 let d = self.model.domain(*slot)?;
                 self.data.lists(*slot)?;
                 let (mut data, mut model) = (self.spare(), Model::new(slots, 0));
                 self.data.exchange_list(*slot, &mut data);
                 std::mem::swap(&mut model, &mut self.model.domains[d].model);
                 self.enter(&mut data, &mut model, self.model.locked, ops);
-                if *unshare && !data.escaped() {
-                    data.unshare();
-                    model.shared = None
-                }
                 self.data.exchange_list(*slot, &mut data);
                 self.model.domains[d].model = model;
                 self.spare.push(data)
@@ -674,9 +662,7 @@ impl<'a> State<'a> {
                 let Domain { model, parents, id } =
                     &self.model.domains[self.model.domain(*list)?];
                 let items: Vec<_> = (0..model.rows).collect();
-                legal(
-                    self.model.private() && !model.reflects(*slot) && model.opens(*slot, &items),
-                )?;
+                legal(self.model.private() && model.opens(*slot, &items))?;
                 let values = self.model.values(*source, parents)?;
                 self.data
                     .bind_items((*id)?, *slot, *source, &parents.clone().into());
@@ -732,7 +718,7 @@ impl<'a> State<'a> {
             data.clear(items.len());
             data.adopt(item, &self.data, list, spread);
             let from = picks.map(|(d, picks)| (&self.model.domains[d].model, picks));
-            match from.filter(|(from, _)| from.shared.is_none()) {
+            match from {
                 Some((from, picks)) => model = from.select(&picks),
                 None => model.set(item, items.into_iter().map(Base::Value).collect()),
             }
@@ -756,7 +742,7 @@ impl<'a> State<'a> {
         let place = domain.unwrap_or(self.model.domains.len() - 1);
         let spans: Vec<_> = offsets.windows(2).map(|o| o[0]..o[1]).collect();
         let whole = (full || self.data.vacant(target)) && self.model.opens(target, &whole);
-        if results.is_some() && whole && !self.model.reflects(target) {
+        if results.is_some() && whole {
             match domain {
                 Some(_) => self.data.project_list(target, list, result),
                 None => (self.data).publish_items(target, &rows, offsets, &mut data, result),
@@ -777,38 +763,44 @@ impl<'a> State<'a> {
         self.spare.push(data);
         Some(())
     }
-    fn member(&mut self, source: Slot, item: Slot, mut values: Vec<V>) -> Option<()> {
+    fn member(&mut self, source: Slot, item: Slot, values: Vec<V>) -> Option<()> {
         let (n, slots) = (self.model.rows, self.model.slots);
         let mut data = self.spare();
         let spread = self.data.spread(source, &(0..n).collect::<Vec<_>>(), true);
-        let (offsets, mut absent) = (spread.offsets.clone(), spread.absent.clone());
+        let (offsets, absent) = (spread.offsets.clone(), spread.absent.clone());
         let (expected, mut items) = V::spread(&values);
         assert_eq!(offsets, expected, "spread {source:?}");
         let mut parents = Column::parents(&offsets, 0..n);
-        let singles = absent.iter_mut().filter(|(_, v)| v.is_record());
-        let mut singles: Vec<_> = singles.collect();
-        for (r, _) in &singles {
-            items.push(values[*r].clone());
-            parents.push(*r)
+        let mut singles = vec![];
+        for &(r, _) in absent.iter().filter(|(_, v)| v.is_record()) {
+            singles.push((r, item, items.len()));
+            items.push(values[r].clone());
+            parents.push(r)
         }
         (!items.is_empty()).then_some(())?;
+        let stored = |v: Lists| matches!(v.items(), Lent::Stored(_, slot) if slot == item);
+        let computed = singles.is_empty() && self.data.lists(source).is_some_and(stored);
+        let picks = self.model.picks(source, &(0..n).collect::<Vec<_>>());
+        let picks = picks.filter(|_| computed);
+        (picks.is_some() || !computed).then_some(())?;
         data.clear(items.len());
         data.adopt(item, &self.data, source, spread);
-        data.share(item);
         let mut model = Model::new(slots, items.len());
-        model.set(item, items.into_iter().map(Base::Value).collect());
-        model.share(item);
-        model.pinned.push(item);
-        for (i, (r, v)) in (offsets[n]..).zip(&mut singles) {
-            *v = data.at(item, i);
-            values[*r] = model.value(item, i).unwrap()
+        match picks {
+            Some((d, picks)) => model = self.model.domains[d].model.select(&picks),
+            None => model.set(item, items.into_iter().map(Base::Value).collect()),
         }
+        model.pinned.push(item);
         let id = (self.data).publish_list(source, offsets.clone(), &mut data, item);
         self.data.list_exceptions(source, absent);
+        self.data.list_singles(source, singles.clone());
         let place = self.model.domains.len();
-        let row = |r: usize| match values[r].kind() {
-            Kinds::LIST => Base::List(place, item, offsets[r]..offsets[r + 1]),
-            _ => Base::Value(values[r].clone()),
+        let row = |r: usize| match singles.iter().find(|single| single.0 == r) {
+            Some(&(_, item, i)) => Base::Item(place, item, i),
+            None if values[r].kind() == Kinds::LIST => {
+                Base::List(place, item, offsets[r]..offsets[r + 1])
+            }
+            None => Base::Value(values[r].clone()),
         };
         let id = Some(id);
         self.model.domains.push(Domain { model, parents, id });
@@ -1059,7 +1051,7 @@ fn cell<'s>(
                 let (a, b) = (data.at(s, r).materialize(), data.observe(s, r));
                 let b = V::from(&b).ordered();
                 assert!(
-                    matches!(v, V::Missing) || v.shared() || order(a.clone()) == b,
+                    matches!(v, V::Missing) || order(a.clone()) == b,
                     "order of {s:?} row {r}: {} {b}",
                     order(a)
                 )

@@ -25,7 +25,9 @@ impl<'a> Frame<'a> {
         let mut rows = std::borrow::Cow::Borrowed(rows);
         if let Some(plan) = schema.and_then(|s| s.validation.as_ref()) {
             let mut odd = plan.exceptions(&self.data, node.input, &rows);
-            if matches!(node.op, Op::Input(_)) {
+            if self.data.layout().references {
+                odd = rows.to_vec()
+            } else if matches!(node.op, Op::Input(_)) {
                 odd.extend(self.data.dynamic(node.input, &rows));
                 odd.sort_unstable();
                 odd.dedup();
@@ -39,7 +41,8 @@ impl<'a> Frame<'a> {
         }
 
         // Only an adapter can keep or change what it is given or answers.
-        let foreign = matches!(node.op, Op::Custom);
+        let references = self.data.layout().references;
+        let foreign = matches!(node.op, Op::Custom) && !references;
         let own = |v: Variable| if foreign { v.deep_clone() } else { v };
         let trace = cx.options.trace;
         let details = |v: Option<Variable>| v.filter(|_| trace).map(|v| Note::Details(own(v)));
@@ -87,7 +90,9 @@ impl<'a> Frame<'a> {
                 },
                 trace: cx.options.trace.then(|| RefCell::new(Variable::Null)),
             };
-            let error = schema.and_then(|s| s.error.clone());
+            let endless = references && ctx.input.endless();
+            let endless = endless.then(|| EvaluationError::DepthLimitExceeded.to_string());
+            let error = schema.and_then(|s| s.error.clone()).or(endless);
             let response = match &node.model.kind {
                 _ if error.is_some() => ctx.error(error.unwrap_or_default()),
                 Kind::CustomNode { content } => {

@@ -105,19 +105,19 @@ impl<'a> Frame<'a> {
         let active = self.lively(Cow::Borrowed(live));
         let mut items = PerRow::default();
         if let Some(each) = node.each {
-            items = self.each(node, each, &active, depth, cx).await;
+            items = Box::pin(self.each(node, each, &active, depth, cx)).await;
         } else if !active.is_empty() {
             self.execute(node, &active, depth, picks, cx).await;
             if node.output != node.value && !self.forward(node, &active) {
                 cx.observe(|d| d.records += active.len());
-                self.write(node.output, &active, |data, r| {
+                self.build(node.output, &active, |data, r| {
                     let value = match &node.op {
                         Op::Call(Child::Linked(g)) if !g.exports.is_empty() => {
                             data.merged(node.value, r, None)
                         }
                         _ => data.at(node.value, r).materialize(),
                     };
-                    node.transform(data, r, value).into()
+                    node.transform(data, r, value)
                 })
             }
         }
@@ -156,6 +156,18 @@ impl<'a> Frame<'a> {
         let incoming = |r: usize| paths.incoming(r);
         let output = |edge: usize| g.nodes[edges[edge].from.0].output;
         let live = |r: usize| incoming(r).iter().copied();
+        if self.data.layout().references {
+            return self.build(target, selected, |data, r| {
+                let mut incoming = live(r).map(|e| data.at(output(e), r));
+                let head = if join.fresh { None } else { incoming.next() };
+                let head = head.filter(|v| v.kind().has(Kinds::NESTED));
+                let head = head.unwrap_or(Cell::EmptyRecord).materialize();
+                incoming.try_fold(head, |all, next| match join.fresh {
+                    true => all.merged_in_place(&next.into()),
+                    false => all.merged(&next.into()),
+                })
+            });
+        }
         let covers =
             |edge: usize, rows: &[usize]| rows.iter().all(|&r| incoming(r).contains(&edge));
         let merged = |r: usize| join.fresh || incoming(r).len() > 1;
@@ -290,6 +302,7 @@ impl<'a> Frame<'a> {
     }
     fn forward(&mut self, node: &Node, rows: &[usize]) -> bool {
         match &node.publish {
+            _ if self.data.layout().references => return false,
             Publish::Wrap(target) if rows.len() == self.data.len() => {
                 self.data.forward(*target, node.value)
             }
@@ -344,9 +357,10 @@ impl<'a> Frame<'a> {
                 self.hand(node.value, node.input, rows);
                 let dated = self.data.dynamic(node.input, rows);
                 let zone = cx.evaluation.timezone;
-                self.write(node.value, &dated, |data, r| {
+                self.build(node.value, &dated, |data, r| {
                     let v = data.at(node.input, r).materialize();
-                    DeclaredDates::prepare(&v, None, zone).unwrap_or(v).into()
+                    let dates = |v: Variable| DeclaredDates::prepare(&v, None, zone).unwrap_or(v);
+                    (!v.endless()).then(|| dates(v))
                 })
             }
             Op::Input(None) | Op::Output(None) => {}
@@ -390,14 +404,18 @@ impl<'a> Frame<'a> {
                     }
                 }
             }
-            Op::Call(Child::Dynamic(key)) => self.dynamic(node, key, rows, None, depth, cx).await,
+            Op::Call(Child::Dynamic(key)) => {
+                Box::pin(self.dynamic(node, key, rows, None, depth, cx)).await
+            }
             Op::Call(Child::Invalid(message)) => {
                 for &r in rows {
                     self.fail(r, node.error(message.clone()))
                 }
             }
-            Op::Function(script) => self.javascript(node, script, rows, depth, cx).await,
-            Op::Input(_) | Op::Output(_) | Op::Custom => self.host(node, rows, depth, cx).await,
+            Op::Function(script) => Box::pin(self.javascript(node, script, rows, depth, cx)).await,
+            Op::Input(_) | Op::Output(_) | Op::Custom => {
+                Box::pin(self.host(node, rows, depth, cx)).await
+            }
             Op::Assert(..) => unreachable!(),
         }
     }
@@ -405,7 +423,7 @@ impl<'a> Frame<'a> {
     async fn each(
         &mut self,
         node: &Node,
-        Each { item, list }: Each,
+        Each { item, list, older }: Each,
         rows: &[usize],
         depth: u8,
         cx: &mut Context<'_>,
@@ -474,6 +492,9 @@ impl<'a> Frame<'a> {
         self.raise(&mut frame, rows.iter().copied().zip(ranges));
         let attrs = &node.attrs;
         let result = node.item_result();
+        let replaces = |s| self.data.reader(s).kinds(rows).has(Kinds::LIST);
+        let shared = self.data.layout().references;
+        let list = list.filter(|_| !shared && !older.is_some_and(replaces));
         let list = list.filter(|&target| {
             let ordered = || rows.windows(2).all(|r| r[0] < r[1]);
             let flat = || frame.data.flat(node.value, &domain, Some(item)).len() == len;
@@ -492,15 +513,23 @@ impl<'a> Frame<'a> {
         if list.is_none() {
             cx.observe(|d| d.records += len);
             lists.extend(offsets.windows(2).map(|range| {
-                let values = (range[0]..range[1]).map(|i| {
+                let mut values = (range[0]..range[1]).map(|i| {
                     let v = frame.data.at(node.value, i);
                     let handed = node.handed.at(&frame.data, i);
-                    Variable::from(match attrs.pass_through {
+                    Some(Variable::from(match attrs.pass_through {
+                        true if frame.data.layout().references => {
+                            let item = frame.data.at(item, i).materialize();
+                            return item.merged(&v.into());
+                        }
                         true => frame.data.at(item, i).overlay(v, handed.as_slice()),
                         false => v,
-                    })
+                    }))
                 });
-                Variable::from_array(values.collect())
+                let list = values.try_fold(vec![], |mut list, v| {
+                    list.push(v?);
+                    Some(list)
+                });
+                list.map(Variable::from_array)
             }))
         }
         if chained {
@@ -517,34 +546,33 @@ impl<'a> Frame<'a> {
                     .publish_items(target, rows, offsets, &mut frame.data, result)
             }
         } else {
-            let mut output = self.data.buffer();
-            let dst = output.values();
-            for (&r, list) in rows.iter().zip(lists) {
-                dst.push(match self.live(r) {
-                    true => node.transform(&self.data, r, list).into(),
-                    false => Cell::Missing,
-                })
-            }
-            self.scatter(node.output, rows, output);
+            let live = |(&r, list)| self.live(r).then_some((r, list));
+            let lists: Vec<_> = rows.iter().zip(lists).filter_map(live).collect();
+            let rows: Vec<_> = lists.iter().map(|(r, _)| *r).collect();
+            let mut lists = lists.into_iter().map(|(_, list)| list);
+            self.build(node.output, &rows, |data, r| {
+                node.transform(data, r, lists.next().flatten()?)
+            })
         }
         self.children.push(frame);
         items
     }
 }
 impl Node {
-    fn transform(&self, data: &Storage<'_>, r: usize, mut v: Variable) -> Variable {
+    fn transform(&self, data: &Storage<'_>, r: usize, mut v: Variable) -> Option<Variable> {
         if let Some(path) = &self.attrs.output_path {
             let wrapper = Variable::empty_object();
             wrapper.dot_insert(path, v);
             v = wrapper;
         }
-        if self.attrs.pass_through {
+        if self.attrs.pass_through && data.layout().references {
+            data.at(self.input, r).materialize().merged(&v)
+        } else if self.attrs.pass_through {
             let handed = self.handed.at(data, r).filter(|_| self.each.is_none());
-            data.at(self.input, r)
-                .overlay(v.into(), handed.as_slice())
-                .into()
+            let input = data.at(self.input, r);
+            Some(input.overlay(v.into(), handed.as_slice()).into())
         } else {
-            v
+            Some(v)
         }
     }
 }

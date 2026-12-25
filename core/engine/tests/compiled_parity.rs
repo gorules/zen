@@ -16,6 +16,10 @@ use zen_engine::{
     DecisionEngine, EvaluationOptions, Variable,
 };
 
+#[path = "../../types/tests/support/shown.rs"]
+mod shown;
+use shown::shown;
+
 #[derive(Debug, Default)]
 struct Echo {
     objects: AtomicUsize,
@@ -127,9 +131,9 @@ impl Case {
             for (i, expected) in expected.iter().enumerate() {
                 let mut single = program.session();
                 single.run(&rows[i..=i], options()).await;
-                assert_eq!(json!(batch.result(i).unwrap()), *expected, "batch {trace}");
+                assert_eq!(shown(&batch.result(i).unwrap()), *expected, "batch {trace}");
                 assert_eq!(
-                    json!(single.result(0).unwrap()),
+                    shown(&single.result(0).unwrap()),
                     *expected,
                     "single {trace}"
                 );
@@ -141,8 +145,9 @@ impl Case {
     }
     async fn as_v1(&self, rows: &[Value], expected: &[Value]) {
         for (row, expected) in rows.iter().zip(expected) {
-            let v1 = self.engine.evaluate("main", row.into()).await.unwrap();
-            assert_eq!(json!(v1.result), *expected, "V1 {row}");
+            let v1 = self.engine.evaluate("main", row.into()).await;
+            let v1 = v1.unwrap_or_else(|e| panic!("{e:?}"));
+            assert_eq!(shown(&v1.result), *expected, "V1 {row}");
         }
         self.answers(rows, expected).await
     }
@@ -175,7 +180,7 @@ async fn a_chain_of_custom_nodes_does_not_multiply_its_history() {
 }
 
 #[tokio::test]
-async fn a_custom_node_returns_what_it_changed_but_no_history() {
+async fn a_custom_node_shares_its_input_and_the_history() {
     let read = |id: &str, key: &str, value: &str| json!({"id": id, "key": key, "value": value});
     let first = [
         read("1", "x", "x"),
@@ -203,10 +208,12 @@ async fn a_custom_node_returns_what_it_changed_but_no_history() {
         }));
         let rows = [json!({"x": {"y": 1}}), json!({"x": {"y": 2}})];
         let expected = [1, 2].map(|y| {
-            let own = if path == "x.y" { 99 } else { y };
-            json!({"own": own, "input": y, "before": [y, y], "other": 1.5, "history": [null, null], "keys": 3})
+            let request = json!({"x": {"y": y}});
+            let a = json!({"n": null, "x": {"y": 99}, "z": [{"h": {"$": request, "x": {"y": y}}}, 1.5]});
+            let history = json!([{"a": a, "i": {"x": {"y": 99}}}, {"i": request}]);
+            json!({"own": 99, "input": 99, "before": [99, y], "other": 1.5, "history": history, "keys": 4})
         });
-        case.answers(&rows, &expected).await;
+        case.as_v1(&rows, &expected).await;
         assert_eq!(rows[0], json!({"x": {"y": 1}}));
     }
 }
@@ -235,27 +242,178 @@ async fn items_read_the_history_of_their_own_parent() {
 }
 
 #[tokio::test]
-async fn a_record_inside_itself_is_a_copy() {
+async fn a_result_which_holds_itself_fails() {
     let rows = [json!({"customer": {"companies": [{"rev": 1}, {"rev": 7}]}})];
-    let company = json!([{"rev": 1}, {"rev": 7}]);
-    for (value, inner) in [
-        ("company.customer", json!({"companies": company})),
-        ("customer.companies", company.clone()),
-    ] {
-        let case = Case::new(Case::companies(&[("company.o", value)]));
-        let items = [1, 7].map(|rev| json!({"rev": rev, "o": inner}));
-        let expected = json!({"customer": {"companies": items}});
-        case.answers(&rows, &[expected]).await;
-    }
-    let case = Case::new(Case::companies(&[("company.o", "company")]));
-    let items = [1, 7]
-        .map(|rev| json!({"rev": rev, "o": {"rev": rev, "customer": {"companies": company}}}));
-    let expected = json!({"customer": {"companies": items}});
-    case.answers(&rows, &[expected]).await;
     let swap = "len(customer.companies) > 1 ? customer.companies[company.rev == 1 ? 1 : 0] : null";
-    let case = Case::new(Case::companies(&[("company.p", swap)]));
-    let expected = json!({"customer": {"companies": [{"rev": 1, "p": {"rev": 7}}, {"rev": 7, "p": {"rev": 1}}]}});
-    case.answers(&rows, &[expected]).await;
+    for value in ["company.customer", "customer.companies", swap] {
+        let case = Case::new(Case::companies(&[("company.o", value)]));
+        let program = case.engine.prepare("main", &[]).await.unwrap();
+        for trace in [false, true] {
+            let options = EvaluationOptions {
+                trace,
+                ..Default::default()
+            };
+            let mut session = program.session();
+            session.run(&rows[..], options).await;
+            assert!(session.result(0).is_err(), "{value}")
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_endless_record_midway_can_end_in_a_finite_result() {
+    let fields = |id: &str, list: &[(&str, &str)]| {
+        let list = list.iter().enumerate();
+        let list = list.map(|(i, (k, v))| json!({"id": format!("{id}{i}"), "key": k, "value": v}));
+        let content = json!({"passThrough": id == "a", "expressions": list.collect::<Vec<_>>()});
+        Case::node(id, "expressionNode", content)
+    };
+    let nodes = vec![
+        fields("a", &[("r", "x = o; x.y = {k: 1, o: o}; 0")]),
+        fields("b", &[("back", "o.y.o.y.o.n"), ("k", "o.y.k")]),
+    ];
+    let case = Case::new(Case::chain(nodes));
+    let rows = [json!({"o": {"n": 1}}), json!({"o": {"n": 2}})];
+    let expected = [json!({"back": 1, "k": 1}), json!({"back": 2, "k": 1})];
+    case.as_v1(&rows, &expected).await;
+}
+
+/// V1 has no end there and takes the process with it.
+#[tokio::test]
+async fn an_endless_record_fails_its_own_request_only() {
+    let node = |id: &str, pass_through: bool, list: &[(&str, &str)]| {
+        let list = list.iter();
+        let list = list.map(|(k, v)| json!({"id": format!("{id}{k}"), "key": k, "value": v}));
+        let list: Vec<_> = list.collect();
+        let content = json!({"passThrough": pass_through, "expressions": list});
+        Case::node(id, "expressionNode", content)
+    };
+    let endless = |name: &str| format!("x = {name}; x.y = c ? {name} : 1; 0");
+    let (o, q) = (endless("o"), endless("q"));
+    let first = node("a", true, &[("r", &o), ("s", &q)]);
+    let call = json!({"passThrough": false, "key": "child"});
+    let script = json!({"source": "export const handler = input => ({y: input.o})"});
+    let nexts = [
+        node("b", true, &[("o.n.y", "o")]),
+        node("b", true, &[("n", "1")]),
+        node("b", true, &[("o", "q")]),
+        node("b", true, &[("o", "[o, q]"), ("z", "$.o")]),
+        node("b", false, &[("n", "mergeDeep([o, q]).y")]),
+        Case::node("b", "decisionNode", call),
+        Case::node("b", "functionNode", script),
+    ];
+    let row = |c: bool| json!({"o": {"n": 1}, "q": {"n": 1}, "c": c});
+    let rows = [row(false), row(true), row(false)];
+    for next in nexts {
+        let loader = MemoryLoader::default();
+        let child = Case::chain(vec![node("k", false, &[("n", "o.n")])]);
+        for (key, document) in [
+            ("main", Case::chain(vec![first.clone(), next.clone()])),
+            ("child", child),
+        ] {
+            let document: DecisionContent = serde_json::from_value(document).unwrap();
+            loader.add(key, document)
+        }
+        let engine = DecisionEngine::default().with_loader(Arc::new(loader));
+        let v1 = engine.evaluate("main", (&rows[0]).into()).await.unwrap();
+        let program = engine.prepare("main", &[]).await.unwrap();
+        for trace in [false, true] {
+            let options = EvaluationOptions {
+                trace,
+                ..Default::default()
+            };
+            let mut batch = program.session();
+            batch.run(&rows[..], options).await;
+            for i in [0, 2] {
+                let result = batch.result(i).unwrap();
+                assert_eq!(shown(&result), shown(&v1.result), "{next}")
+            }
+            assert!(batch.result(1).is_err(), "{next}")
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_dollar_is_a_second_record_beside_the_result() {
+    let list = [("a", "{k: 1}"), ("b", "x = $; x.a = 9; 0"), ("c", "$.a")];
+    let list = list.map(|(k, v)| json!({"id": k, "key": k, "value": v}));
+    let nodes = vec![Case::node(
+        "e",
+        "expressionNode",
+        json!({"expressions": list}),
+    )];
+    let expected = json!({"a": {"k": 1}, "b": 0, "c": 9});
+    Case::new(Case::chain(nodes))
+        .as_v1(&[json!({})], &[expected])
+        .await;
+}
+
+#[tokio::test]
+async fn blocks_write_into_their_entities() {
+    let owned = Case::companies(&[("company.z", "c = company; c.hit = 1; 2")]);
+    let row = json!({"customer": {"companies": [{"rev": 1}, {"rev": 2}]}});
+    let made = [1, 2].map(|rev| json!({"rev": rev, "hit": 1, "z": 2}));
+    let expected = json!({"customer": {"companies": made}});
+    Case::new(owned).as_v1(&[row], &[expected]).await;
+
+    let number = json!({"id": "n", "name": "n", "type": "number", "optional": true});
+    let link = |name: &str, target: &str, array: bool| json!({"id": name, "name": name, "type": "relationship", "target": target, "optional": false, "array": array});
+    let turns = Case::policy(
+        &[
+            ("customer", json!([link("items", "item", true)])),
+            ("item", json!([number])),
+        ],
+        &[("item.k", "map(customer.items, len(keys(#)))")],
+    );
+    let row = json!({"customer": {"items": [{"n": 1}, {"n": 2}, {"n": 3}]}});
+    let made = [[1, 1, 1], [2, 1, 1], [2, 2, 1]];
+    let made: Vec<_> = (1..)
+        .zip(made)
+        .map(|(n, k)| json!({"n": n, "k": k}))
+        .collect();
+    let expected = json!({"customer": {"items": made}});
+    Case::new(turns).as_v1(&[row], &[expected]).await;
+
+    let one = Case::policy(
+        &[
+            ("customer", json!([link("prof", "prof", false)])),
+            ("prof", json!([number])),
+        ],
+        &[
+            ("prof.k", "p = prof; p.m = 5; len(values(prof))"),
+            ("total", "customer.prof.k + 1"),
+        ],
+    );
+    let rows = [
+        json!({"customer": {"prof": {"n": 1}}}),
+        json!({"customer": {"prof": {"n": 1, "o": 1}}}),
+    ];
+    let expected = [
+        json!({"customer": {"prof": {"n": 1, "m": 5, "k": 3}}, "total": 4}),
+        json!({"customer": {"prof": {"n": 1, "o": 1, "m": 5, "k": 4}}, "total": 5}),
+    ];
+    Case::new(one).as_v1(&rows, &expected).await;
+}
+
+#[tokio::test]
+async fn a_table_without_a_match_answers_null_beside_shared_records() {
+    let number = json!([{"id": "n", "name": "n", "type": "number"}]);
+    let mut policy = Case::policy(&[("customer", number)], &[("seen", "customer.a")]);
+    let column = |id: &str| json!({"id": id, "name": id, "field": format!("customer.{id}")});
+    let table = json!({
+        "hitPolicy": "first",
+        "inputs": [column("n")],
+        "outputs": [column("a"), column("b")],
+        "rules": [{"_id": "1", "n": "> 5", "a": "c = customer; c.m = 9; 1", "b": "2"}]
+    });
+    let table = json!({"id": "t", "type": "decisionTable", "props": {"data": table}});
+    policy["blocks"].as_array_mut().unwrap().push(table);
+    let rows = [json!({"customer": {"n": 1}}), json!({"customer": {"n": 7}})];
+    let expected = [
+        json!({"customer": {"n": 1, "a": null, "b": null}, "seen": null}),
+        json!({"customer": {"n": 7, "m": 9, "a": 1, "b": 2}, "seen": 1}),
+    ];
+    Case::new(policy).as_v1(&rows, &expected).await;
 }
 
 #[tokio::test]
@@ -304,7 +462,7 @@ async fn items_write_to_their_parent() {
 }
 
 #[tokio::test]
-async fn arms_with_one_id_keep_their_own_reads() {
+async fn arms_with_one_id_give_the_value_of_the_first() {
     let arm =
         |condition: &str, value: &str| json!({"id": "a", "condition": condition, "value": value});
     let arms = [arm("customer.n > 5", "customer.x"), arm("", "customer.y")];
@@ -316,10 +474,10 @@ async fn arms_with_one_id_keep_their_own_reads() {
     policy["blocks"].as_array_mut().unwrap().push(kind);
     let rows = [3, 9].map(|n| json!({"customer": {"n": n}}));
     let expected = [
-        json!({"customer": {"n": 3, "y": "Y", "m": "Y"}}),
+        json!({"customer": {"n": 3, "x": "X", "m": "X"}}),
         json!({"customer": {"n": 9, "x": "X", "m": "X"}}),
     ];
-    Case::new(policy).answers(&rows, &expected).await;
+    Case::new(policy).as_v1(&rows, &expected).await;
 }
 
 #[tokio::test]
@@ -442,7 +600,10 @@ async fn a_number_has_no_more_digits_than_it_can_hold() {
 
 #[tokio::test]
 async fn a_policy_leaves_the_values_of_its_caller_alone() {
-    let blocks = [("company.v", "company.rev"), ("company.whole", "[company]")];
+    let blocks = [
+        ("company.v", "company.rev"),
+        ("company.w", "x = company; x.rev = 5; x.rev"),
+    ];
     let case = Case::new(Case::companies(&blocks));
     let program = case.engine.prepare("main", &[]).await.unwrap();
     let row = json!({"customer": {"companies": [{"rev": 1, "v": 1}, {"rev": 2}]}});
@@ -450,9 +611,9 @@ async fn a_policy_leaves_the_values_of_its_caller_alone() {
     for _ in 0..2 {
         let mut session = program.session();
         session.run(&rows[..], Default::default()).await;
-        let result = session.result(0).unwrap();
-        let first = &json!(result)["customer"]["companies"][0];
-        assert_eq!(first["whole"][0]["rev"], 1);
+        let result = shown(&session.result(0).unwrap());
+        let v1 = case.engine.evaluate("main", (&row).into()).await.unwrap();
+        assert_eq!(result, shown(&v1.result));
         assert_eq!(json!(rows[0]), row)
     }
 }

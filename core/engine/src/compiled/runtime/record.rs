@@ -285,7 +285,8 @@ impl<'a> Frame<'a> {
                 from = &from[1..]
             }
             let out = &mut trace.text;
-            if from.is_empty() && last.is_some() {
+            let told = !self.data.layout().references;
+            if last.is_some() && (from.is_empty() || !told) {
                 out.key("input").encoded(&self.data.observe(node.input, r))
             } else if from.len() > 1 || from.first().map(node_of) != last {
                 let id = |i: usize| &*g.nodes[i].model.labels().id;
@@ -328,7 +329,8 @@ impl<'a> Frame<'a> {
             rows: live,
             scan: &scan,
         };
-        let assigns = matches!(node.op, Op::Assign(_));
+        let told = !data.layout().references;
+        let assigns = matches!(node.op, Op::Assign(_)) && told;
         let results = match &node.op {
             Op::Assign(list) if !node.looped() => Some(Results::new(node, list, &batch, &notes)),
             _ => None,
@@ -366,6 +368,10 @@ impl<'a> Frame<'a> {
                 out.key("output");
                 let (from, to) = (input.at(r), output.at(r));
                 let changed = match &changes {
+                    _ if !told => {
+                        out.encoded(&to);
+                        true
+                    }
                     Some(changes) if record || from.is_record() => {
                         let mut delta = Delta::new(out);
                         for gone in [true, false] {

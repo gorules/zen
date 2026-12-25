@@ -2,6 +2,7 @@ use super::*;
 use crate::decision_graph::cleaner::ZEN_RESERVED_PROPERTIES;
 use crate::{DecisionGraphResponse, EvaluationTrace};
 use std::time::Instant;
+use zen_expression::lane::rows::BySlot;
 
 impl Program {
     pub async fn evaluate(
@@ -75,8 +76,11 @@ impl<'a> Session<'a> {
     /// A copy, which the caller may change.
     fn materialize(&self, row: usize) -> Variable {
         let data = &self.frame.data;
+        if data.layout().references {
+            return data.observe(self.plan.result_slot(), row).copied();
+        }
         match &self.plan.body {
-            Body::Graph(g) => g.output(data, row, Some(ZEN_RESERVED_PROPERTIES)),
+            Body::Graph(g) => g.output(data, row, ZEN_RESERVED_PROPERTIES),
             Body::Policy(_) => data.detached(Slot::ROOT, row),
         }
     }

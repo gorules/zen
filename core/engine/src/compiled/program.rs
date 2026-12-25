@@ -1,10 +1,12 @@
 use super::*;
 use crate::model::TransformAttributes;
+use crate::nodes::decision_table::index::TableIndex;
 use crate::nodes::{
     custom::DynamicCustomNode, function::v2::function::Function, http_handler::DynamicHttpHandler,
     validator_cache::ValidatorCache, NodeHandlerExtensions,
 };
 use crate::policy::{evaluator::EvalArtifact, BlockRef};
+use fixedbitset::FixedBitSet;
 use std::rc::Rc;
 use zen_expression::context::EvaluationContext;
 use zen_expression::lane::rows::BySlot;
@@ -112,6 +114,17 @@ impl Code {
     pub fn draws(&self) -> bool {
         self.program.as_ref().is_ok_and(lane::Program::draws)
     }
+    pub fn stores(&self) -> bool {
+        self.program.as_ref().is_ok_and(lane::Program::stores)
+    }
+    pub fn leaks(&self) -> &[lane::Leak] {
+        let program = self.program.as_ref();
+        program.map_or(&[], |program| &program.facts.leaks)
+    }
+    pub fn looked(&self) -> &[Vec<lane::Key>] {
+        let program = self.program.as_ref();
+        program.map_or(&[], |program| &program.facts.looked)
+    }
 }
 
 #[derive(Clone)]
@@ -184,6 +197,31 @@ pub(super) struct Assign {
     /// A record is written whole and then a field of it.
     pub reopens: bool,
 }
+impl Assignment {
+    /// The records it passes on. A node copies what a text with a `$` gives.
+    pub fn leaks(&self) -> &[lane::Leak] {
+        match self.source.source.contains('$') {
+            true => &[],
+            false => self.source.leaks(),
+        }
+    }
+}
+impl Assign {
+    /// Whether a later path writes into a record which an earlier value only
+    /// passed on.
+    pub fn aliased(&self) -> bool {
+        self.list.iter().enumerate().any(|(i, a)| {
+            let within = |b: &Assignment| {
+                let rest = b.target.path.strip_prefix(&*a.target.path);
+                let rest = rest.and_then(|rest| rest.strip_prefix('.'));
+                let path: Vec<_> = rest.into_iter().flat_map(|p| p.split('.')).collect();
+                let path: Vec<_> = path.into_iter().map(lane::Key::from).collect();
+                a.leaks().iter().any(|leak| leak.takes(&path))
+            };
+            self.list[i + 1..].iter().any(within)
+        })
+    }
+}
 impl std::ops::Deref for Assign {
     type Target = [Assignment];
     fn deref(&self) -> &[Assignment] {
@@ -218,6 +256,8 @@ pub(super) struct Script {
     pub fields: Option<Vec<(Name, Slot)>>,
     pub console: bool,
     pub draws: bool,
+    /// It writes into a record or a list, which its input can hold twice.
+    pub edits: bool,
     /// It reaches no other decision and no custom node, so that nothing
     /// outside of its request can tell when it runs.
     pub free: bool,
@@ -236,6 +276,7 @@ impl Op {
     pub fn in_turn(&self) -> bool {
         match self {
             Self::Switch(s) if s.inputs.iter().flat_map(|f| &f.source).any(|e| e.draws()) => true,
+            _ if self.stores() => true,
             Self::Switch(_) | Self::Assert(..) | Self::Assign(_) => {
                 self.expressions().filter(|e| e.draws()).nth(1).is_some()
             }
@@ -243,6 +284,14 @@ impl Op {
             Self::Call(Child::Dynamic(_)) | Self::Custom => true,
             Self::Function(script) => script.lingers() || script.draws,
             _ => false,
+        }
+    }
+    /// Whether one item can write into what another one reads.
+    pub fn stores(&self) -> bool {
+        match self {
+            Self::Call(Child::Linked(g)) => g.nodes.iter().any(|n| n.op.stores()),
+            Self::Assign(list) if list.reopens && list.aliased() => true,
+            _ => self.expressions().any(|e| e.stores()),
         }
     }
     /// Whether requests can take their turns together.
@@ -296,11 +345,26 @@ pub(super) enum Mode {
     Route,
     Routes,
 }
+/// The cells of a table which V1 looks up instead of running them, for each
+/// column that has some. They leave `$` as it is, which these columns set
+/// beforehand, and cannot fail.
+pub(super) struct Lookup(pub Vec<Option<FixedBitSet>>);
+impl Lookup {
+    pub fn new(index: &TableIndex, cases: usize) -> Self {
+        let cells = |j| (0..cases).filter(|&i| index.decides(j, i)).collect();
+        let columns = index.columns.iter().enumerate();
+        Self(columns.map(|(j, c)| c.as_ref().map(|_| cells(j))).collect())
+    }
+    pub fn decides(&self, column: usize, case: usize) -> bool {
+        self.0[column].as_ref().is_some_and(|cells| cells[case])
+    }
+}
 #[derive(Default)]
 pub(super) struct Switch {
     pub mode: Mode,
     /// The local `$`, and the one of the input which counts until it is set.
     pub reference: Option<(Slot, Slot)>,
+    pub lookup: Option<Lookup>,
     pub inputs: Vec<Input>,
     pub outputs: Vec<Field>,
     /// Outputs lie inside each other, or their keys depend on the row.
@@ -402,6 +466,8 @@ pub(super) struct Input {
     pub id: Name,
     pub source: Option<Expr>,
     pub slot: Slot,
+    /// The first column with the same field: it is evaluated once for all.
+    pub first: usize,
 }
 impl Input {
     pub fn traced(&self) -> Option<&Expr> {
@@ -514,6 +580,8 @@ pub(super) struct JoinField {
 pub(super) struct Each {
     pub item: Slot,
     pub list: Option<Slot>,
+    /// Another list which the result replaces, unless they are equal.
+    pub older: Option<Slot>,
 }
 /// The parts of its input which a node may write back to where they were, each
 /// with its path in there.
@@ -581,21 +649,31 @@ impl Graph {
         let mut effects = self.nodes.iter().filter(|n| n.effects > 0);
         effects.all(|n| n.op.free())
     }
+    /// Whether its result can hold parts of its input as they were.
+    pub fn hands_on(&self) -> bool {
+        let mut trail = vec![false; self.nodes.len()];
+        for (i, node) in self.nodes.iter().enumerate().rev() {
+            let mut next = self.out[i].iter().map(|&l| trail[self.links[l].to]);
+            let on = i == self.entry || node.hands_on();
+            trail[i] = on && (self.out[i].is_empty() || next.any(|on| on))
+        }
+        trail[self.entry]
+    }
     /// Whether the result is a finished record, without null fields.
     pub fn merged(&self) -> bool {
         self.end.as_ref().is_some_and(|(_, join)| join.fresh)
     }
-    pub fn output(&self, data: &Storage, row: usize, omit: Option<&[&str]>) -> Variable {
+    pub fn output(&self, data: &Storage, row: usize, omit: &[&str]) -> Variable {
         match self.merged() {
-            true => data.read(self.result, row, omit).materialize(),
-            false => data.merged(self.result, row, omit),
+            true => data.read(self.result, row, Some(omit)).materialize(),
+            false => data.merged(self.result, row, Some(omit)),
         }
     }
 }
 impl Node {
     pub fn in_turn(&self) -> bool {
         let select = self.select.as_ref().is_some_and(|e| e.draws());
-        self.effects > 0 && self.op.in_turn() || self.effects > 1 && select
+        self.effects > 0 && self.op.in_turn() || self.effects > 1 && select || self.op.stores()
     }
     pub fn patched(&self) -> bool {
         matches!(self.publish, Publish::Fields(_))
@@ -606,8 +684,13 @@ impl Node {
     /// Whether its output can hold parts of its input as they were. Functions,
     /// tables and most expressions make all they return.
     pub fn hands_on(&self) -> bool {
-        let returns = matches!(self.op, Op::Call(_) | Op::Custom | Op::Output(_));
-        self.carries() || returns || !self.handed.0.is_empty()
+        let whole = |a: &Assignment| a.leaks().iter().any(|leak| leak.at.is_empty());
+        let returns = match &self.op {
+            Op::Call(Child::Linked(g)) => g.hands_on(),
+            Op::Assign(list) => !self.handed.0.is_empty() && list.iter().any(whole),
+            op => matches!(op, Op::Call(_) | Op::Custom | Op::Output(_)),
+        };
+        self.carries() || returns
     }
     /// The slot whose records make the output one, if it is not always one.
     pub fn record(&self) -> Option<Slot> {
@@ -685,6 +768,7 @@ pub(super) struct EntityList {
     pub path: Name,
     pub source: Slot,
     pub entity: Slot,
+    pub entity_name: Name,
     pub item: Slot,
     pub owner: Option<Name>,
 }

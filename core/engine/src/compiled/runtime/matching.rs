@@ -1,5 +1,6 @@
 use super::*;
 use compiler::{Address, Classes, Hits, Subject};
+use fixedbitset::FixedBitSet;
 use std::{borrow::Cow, collections::BTreeMap};
 use zen_expression::lane::rows::{ByRow, BySlot, Observe};
 
@@ -118,14 +119,14 @@ impl<'a> Frame<'a> {
     ) -> Vec<usize> {
         let Subject { slot, root, input } = address.subject;
         if let Some(j) = input {
-            self.provide(&s.inputs[j], rows, &mut ready[j], cx);
+            self.provide(&s.inputs[j], rows, &mut ready[s.inputs[j].first], cx);
         }
         let mut found = address.classes.classify(&self.data.reader(slot), rows);
         let root = root.map(|s| self.data.reader(s));
         let root = root.filter(|root| !root.scoped());
         if input.is_some() || root.is_some() {
             for (class, &r) in found.iter_mut().zip(rows) {
-                let given = input.is_none_or(|j| ready[j][r]);
+                let given = input.is_none_or(|j| ready[s.inputs[j].first][r]);
                 if !given || root.as_ref().is_some_and(|v| !v.observe(r).is_record()) {
                     *class = Classes::OPEN
                 }
@@ -155,9 +156,9 @@ impl<'a> Frame<'a> {
             let open = Open { rows, tested };
             return (0..s.cases.len()).map(|i| (i, open.clone())).collect();
         };
-        for (input, ready) in s.inputs.iter().zip(&mut *ready) {
+        for input in &s.inputs {
             if cx.options.trace && input.traced().is_some() {
-                self.provide(input, rows, ready, cx);
+                self.provide(input, rows, &mut ready[input.first], cx);
             }
         }
         let found: Vec<_> = (plan.addresses.iter())
@@ -191,6 +192,32 @@ impl<'a> Frame<'a> {
         }
         open
     }
+    /// Set `$` as the lookup of V1 does, which a trace turns off. Gives the rows
+    /// for which it finds all fields.
+    fn look_up(
+        &mut self,
+        s: &Switch,
+        rows: &[usize],
+        ready: &mut [PerRow<bool>],
+        cx: &mut Context,
+    ) -> FixedBitSet {
+        let mut found = FixedBitSet::with_capacity(self.data.len());
+        let lookup = s.lookup.as_ref().filter(|_| !cx.options.trace);
+        let (Some(lookup), Some((dollar, _))) = (lookup, s.reference) else {
+            return found;
+        };
+        let mut rows = rows.to_vec();
+        for (input, _) in s.inputs.iter().zip(&lookup.0).filter(|c| c.1.is_some()) {
+            let ready = &mut ready[input.first];
+            self.provide(input, &rows, ready, cx);
+            rows.retain(|&r| ready[r]);
+            self.copy(dollar, input.slot, &rows);
+            let dated = self.data.dynamic(input.slot, &rows);
+            rows.retain(|r| !dated.contains(r))
+        }
+        found.extend(rows);
+        found
+    }
     /// Run the tests case by case, each on the rows that no case before it
     /// satisfied. A graph rejects a case with a bad output, so its cells are
     /// evaluated here and published once every row has its hits.
@@ -212,6 +239,7 @@ impl<'a> Frame<'a> {
         let traced = policy && cx.options.trace;
         let site = if policy { site } else { Site::Quiet };
         let mut matched = PerRow::over(given);
+        let looked_up = self.look_up(s, given, ready, cx);
         let mut known = ahash::HashMap::<(usize, ExprId), PerRow<Option<bool>>>::default();
         for (i, Open { rows, tested }) in open {
             let case = &s.cases[i];
@@ -227,15 +255,20 @@ impl<'a> Frame<'a> {
             }
             // A failed cell only counts if no other cell rules the case out.
             let mut faults = BTreeMap::new();
-            for (j, test) in case.tests.iter().enumerate() {
-                let Some(test) = test else { continue };
+            let decides = |j| s.lookup.as_ref().is_some_and(|l| l.decides(j, i));
+            let decided = (0..case.tests.len())
+                .filter(|&j| decides(j))
+                .map(|j| (j, true));
+            for (j, early) in decided.chain((0..case.tests.len()).map(|j| (j, false))) {
+                let Some(test) = &case.tests[j] else { continue };
+                let turn = |r: usize| early == (decides(j) && looked_up.contains(r));
                 let input = s.inputs.get(j).filter(|f| f.source.is_some());
                 let source = input.and_then(|f| f.source.as_ref());
                 let observed = traced && !test.draws() && source.is_none_or(|e| !e.draws());
-                let asked = |&r: &usize| self.live(r) && (matched[r] || observed);
+                let asked = |&r: &usize| turn(r) && self.live(r) && (matched[r] || observed);
                 let mut asked: Vec<_> = tested.iter().copied().filter(asked).collect();
                 let mut fail = |r: usize, error: Option<EvaluationError>| {
-                    match error.filter(|_| matched[r]) {
+                    match error.filter(|_| matched[r] && !decides(j)) {
                         Some(error) => drop(faults.entry(r).or_insert(error)),
                         None => matched[r] = false,
                     }
@@ -244,17 +277,18 @@ impl<'a> Frame<'a> {
                     }
                 };
                 if let (Some(input), Some(source)) = (input, source) {
-                    for (r, error) in self.provide(input, &asked, &mut ready[j], cx) {
+                    for (r, error) in self.provide(input, &asked, &mut ready[input.first], cx) {
                         fail(r, site.error(source, error))
                     }
-                    asked.retain(|&r| ready[j][r]);
-                    if let Some((dollar, _)) = s.reference {
+                    asked.retain(|&r| ready[input.first][r]);
+                    if let Some((dollar, _)) = s.reference.filter(|_| !early) {
                         self.copy(dollar, input.slot, &asked)
                     }
                 }
                 let mut unknown = PerRow::default();
                 let again = Arc::strong_count(test) > 1;
-                let known = match again && s.reference.is_none() && !test.draws() {
+                let known = match again && s.reference.is_none() && !test.draws() && !test.stores()
+                {
                     true => (known.entry((j, test.id))).or_insert_with(|| PerRow::over(given)),
                     false => &mut unknown,
                 };
@@ -299,6 +333,9 @@ impl<'a> Frame<'a> {
                 }
                 let mut out = self.eval(cell, &active, Site::Quiet, cx);
                 out.resolve_missing();
+                if self.data.layout().references {
+                    self.detach(&active, &mut out)
+                }
                 for (k, &r) in active.iter().enumerate() {
                     matched[r] = self.reason(cell, k).is_none()
                 }
@@ -345,7 +382,7 @@ impl<'a> Frame<'a> {
         };
         let columns: Vec<_> = s.columns().map(&mut column).collect();
         let parents: Vec<_> = records.iter().map(|(r, _)| *r).collect();
-        let whole = s.clash.then(|| {
+        let whole = (s.clash || self.data.layout().references).then(|| {
             let mut out = self.data.buffer();
             let record = |k| {
                 let record = Variable::empty_object();

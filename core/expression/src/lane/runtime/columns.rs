@@ -1,3 +1,4 @@
+use super::bind::Enclosing;
 use super::*;
 use crate::lane::builtins::{Input, Lane};
 use crate::lane::kernels::Numbers;
@@ -502,9 +503,18 @@ impl<'a> Runner<'a> {
             }
             Op::Read(slot, mode) => {
                 b.check_records(*slot, *mode, domain, &mut self.faults);
-                if !b.gather(*slot, domain, &mut self.vectors[d].output) {
-                    self.vectors[d].location = Location::Input(*slot);
+                let out = &mut self.vectors[d].output;
+                if b.gather(*slot, domain, out) {
+                    return;
                 }
+                if !b.program().stores() {
+                    self.vectors[d].location = Location::Input(*slot);
+                    return;
+                }
+                out.collect_typed(n, |i| match domain.active(i) {
+                    true => b.direct(*slot, i),
+                    false => Cell::Missing,
+                });
                 return;
             }
             Op::Not(r) => {

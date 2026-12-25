@@ -11,6 +11,7 @@ mod matching;
 mod paths;
 mod scheduler;
 use super::*;
+use crate::decision_graph::cleaner::VariableCleaner;
 use crate::model::DecisionNodeKind as Kind;
 use crate::nodes::NodeHandlerExtensions;
 use crate::policy::EvaluationError as PolicyError;
@@ -24,6 +25,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::time::Instant;
 use zen_expression::context::{EvaluationContext, RuntimeOptions};
+use zen_expression::lane::rows::BySlot;
 
 pub struct Session<'a> {
     pub(super) plan: &'a Program,
@@ -151,7 +153,10 @@ impl<'a> Session<'a> {
             journal: self.journal.as_mut(),
         };
         if let Some(d) = &mut cx.metrics {
-            **d = Diagnostics::default()
+            **d = Diagnostics {
+                references: self.plan.slots.references,
+                ..Default::default()
+            }
         }
         self.rows.clear();
         self.rows.extend(0..n);
@@ -159,6 +164,11 @@ impl<'a> Session<'a> {
         f.reset(n, options.trace);
         f.instrument(&mut cx);
         f.data.bind_view(Slot::ROOT, input);
+        if self.plan.slots.references {
+            f.write(Slot::ROOT, &self.rows, |data, r| {
+                data.observe(Slot::ROOT, r).copied().into()
+            })
+        }
         if let Body::Policy(p) = &self.plan.body {
             f.admit(p, &mut cx);
             self.rows.retain(|&i| f.live(i));
@@ -167,6 +177,16 @@ impl<'a> Session<'a> {
             _ if self.rows.is_empty() => {}
             Body::Graph(g) => f.graph(g, &self.rows, 0, &mut cx).await,
             Body::Policy(p) => f.policy(p, &self.rows, &mut cx),
+        }
+        if self.plan.slots.references {
+            self.rows.retain(|&r| f.live(r));
+            f.build(self.plan.result_slot(), &self.rows, |data, r| {
+                let result = data.observe(self.plan.result_slot(), r).materialize();
+                if matches!(self.plan.body, Body::Graph(_)) {
+                    VariableCleaner::new().clean(&result)
+                }
+                (!result.endless()).then_some(result)
+            })
         }
         let policy = matches!(self.plan.body, Body::Policy(_));
         let mut spare = Default::default();
@@ -327,6 +347,26 @@ impl<'a> Frame<'a> {
     ) {
         self.changed(target);
         self.data.write(target, rows, get)
+    }
+    /// Write what is put together from records. A row fails if a record in it
+    /// contains itself so that there is no end to that.
+    fn build(
+        &mut self,
+        target: Slot,
+        rows: &[usize],
+        mut get: impl FnMut(&Storage<'a>, usize) -> Option<Variable>,
+    ) {
+        let mut endless = vec![];
+        self.write(target, rows, |data, r| match get(data, r) {
+            Some(v) => v.into(),
+            None => {
+                endless.push(r);
+                Cell::Missing
+            }
+        });
+        for r in endless {
+            self.fail(r, EvaluationError::DepthLimitExceeded)
+        }
     }
     fn copy(&mut self, target: Slot, source: Slot, rows: &[usize]) {
         self.changed(target);

@@ -1,6 +1,7 @@
 use super::builtins::Call;
 use super::{Key, Slot, Step, ValueRef as Cell};
 mod facts;
+mod leaks;
 mod names;
 use crate::compiler::CompilerError as Error;
 use crate::functions::{ClosureFunction as Loop, FunctionKind, InternalFunction as F};
@@ -12,6 +13,8 @@ use crate::parser::{Node, Parser};
 use crate::{ExpressionKind, IsolateError, Variable};
 use bumpalo::Bump;
 pub use facts::{Facts, Test};
+pub use leaks::Leak;
+use leaks::Leaks;
 use names::Name;
 use rust_decimal::{prelude::ToPrimitive, Decimal};
 use std::ops::Bound;
@@ -107,6 +110,7 @@ pub struct Program {
     pub(super) dollar: Option<Read>,
     pub(super) draws: bool,
     pub(super) in_turn: bool,
+    pub(super) stores: bool,
     pub(super) clock: bool,
     pub(super) sources: Vec<Source>,
 }
@@ -168,7 +172,8 @@ impl Program {
             None
         };
         c.assigns = !c.written(parsed.root).is_empty();
-        c.whole = c.assigns && c.mentions(&None, parsed.root) > 0;
+        c.stores = c.assigns && Leaks::written(parsed.root);
+        c.whole = c.stores || c.assigns && c.mentions(&None, parsed.root) > 0;
         let mut code = Vec::new();
         let result = c.node(parsed.root, &mut code)?;
         let mut body = Block { code, result };
@@ -193,6 +198,7 @@ impl Program {
             count: c.peak,
             draws: c.draws > 0,
             in_turn: c.in_turn,
+            stores: c.stores,
             clock: c.clock,
         })
     }
@@ -226,6 +232,10 @@ impl Program {
     }
     pub fn draws(&self) -> bool {
         self.draws
+    }
+    /// Does it write into records which have other names as well?
+    pub fn stores(&self) -> bool {
+        self.stores
     }
 }
 
@@ -298,6 +308,10 @@ pub(super) enum Op {
     Given(Reg),
     /// Only a record has names to write.
     Writable,
+    /// A copy of a record with one more value, as its name shows it.
+    Insert(Reg, Key, Reg),
+    /// Write into the record itself, for whoever holds it.
+    Store(Reg, Key, Reg),
 }
 /// Without a kind the test chooses. Otherwise `yes` is the right side of a
 /// logical operator and `no` keeps the left one. Merges are (to, yes, no).
@@ -351,6 +365,9 @@ struct Compiler<'a> {
     peak: usize,
     draws: usize,
     in_turn: bool,
+    /// Whether assignments write into records, and how many did so far.
+    stores: bool,
+    stored: usize,
     clock: bool,
 }
 type ResultReg = Result<Reg, Error>;

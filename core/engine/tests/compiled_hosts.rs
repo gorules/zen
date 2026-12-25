@@ -11,8 +11,14 @@ use zen_engine::{
     Decision, DecisionEngine, EvaluationOptions, Variable,
 };
 
+#[path = "../../types/tests/support/shown.rs"]
+mod shown;
+use shown::shown;
 #[path = "support/pack.rs"]
 mod pack;
+#[path = "support/replay.rs"]
+#[allow(dead_code)]
+mod replay;
 use pack::pack;
 
 /// Finds the decisions whose name starts with `late` only while running.
@@ -50,8 +56,8 @@ thread_local! {
     static KEPT: RefCell<Vec<Variable>> = const { RefCell::new(vec![]) };
 }
 
-/// Answers from its input. The greedy one then changes the input, and at the
-/// next call what it answered before.
+/// Answers from its input. The greedy one then changes the input, which others
+/// see as in V1, and at the next call what it had traced before.
 #[derive(Debug)]
 struct Node {
     greedy: bool,
@@ -65,9 +71,11 @@ impl custom::CustomNodeAdapter for Node {
         output.dot_remove("$nodes");
         let trace = output.deep_clone();
         if self.greedy {
-            change(&request.input);
-            let kept = vec![output.clone(), trace.clone()];
-            KEPT.replace(kept).iter().for_each(change)
+            if let Some(inp @ Variable::Object(_)) = request.input.dot("inp") {
+                inp.dot_insert("x", json!(99).into());
+                inp.dot_remove("sub");
+            }
+            KEPT.replace(vec![trace.clone()]).iter().for_each(change)
         }
         Box::pin(async move {
             Ok(NodeResponse {
@@ -220,9 +228,9 @@ async fn answers(decision: &Decision, len: i64) -> Vec<(String, Vec<Answer>)> {
                 run.run(view, options).await;
                 for i in 0..view.len() {
                     let result = run.result(i).map(|v| {
-                        let first = json!(v);
+                        let first = shown(&v);
                         change(&v);
-                        assert_eq!(json!(run.result(i).unwrap()), first);
+                        assert_eq!(shown(&run.result(i).unwrap()), first);
                         first
                     });
                     let trace = run.trace(i).map(|t| {
@@ -240,46 +248,38 @@ async fn answers(decision: &Decision, len: i64) -> Vec<(String, Vec<Answer>)> {
     out
 }
 
-async fn check(case: impl Fn(bool) -> Case, name: &str, like_v1: bool) {
-    let (modest, greedy) = (case(false), case(true));
-    let len = 5;
-    let expected = answers(&modest.decision(false), len).await;
-    let found = answers(&greedy.decision(true), len).await;
-    for ((mode, a), (_, b)) in expected.iter().zip(&found) {
-        for (i, (a, b)) in a.iter().zip(b).enumerate() {
-            assert_eq!(a.0, b.0, "{name} {mode} row {i}: {:#}", greedy.document());
-            let bare = |t: &Option<Value>| {
-                let nodes = t.as_ref()?["nodes"].clone();
-                Some(nodes.to_string().replace(CHANGE, ""))
-            };
-            assert_eq!(
-                bare(&a.1),
-                bare(&b.1),
-                "{name} {mode} trace {i}: {:#}",
-                greedy.document()
-            );
+async fn check(case: impl Fn(bool) -> Case, name: &str) {
+    let mut all = vec![];
+    for greedy in [false, true] {
+        let case = case(greedy);
+        let found = answers(&case.decision(greedy), 5).await;
+        let first = case.decision(greedy).with_version(Version::V1);
+        for i in 0..5 {
+            let v1 = first.evaluate(Variable::from(&row(i as i64))).await;
+            let v1 = v1.map(|v| shown(&v.result));
+            let one = v1.as_ref().ok().or(found[0].1[i].0.as_ref().ok());
+            for (mode, list) in &found {
+                let context = || format!("{name} {mode} row {i}: {:#}", case.document());
+                assert_eq!(list[i].0.as_ref().ok(), one, "{}", context())
+            }
         }
-        for (i, (one, other)) in a.iter().zip(&expected[0].1).enumerate() {
-            assert_eq!(
-                one.0.as_ref().ok(),
-                other.0.as_ref().ok(),
-                "{name} {mode} row {i}: {:#}",
-                modest.document()
-            );
-        }
+        all.push((case, found))
     }
-    if !like_v1 {
+    let [(modest, expected), (greedy, found)] = &all[..] else {
+        unreachable!("two cases")
+    };
+    if modest.document().to_string().contains("customNode") {
         return;
     }
-    let first = modest.decision(false).with_version(Version::V1);
-    for (i, (result, _)) in expected[0].1.iter().enumerate() {
-        if let Ok(v1) = first.evaluate(Variable::from(&row(i as i64))).await {
-            assert_eq!(
-                Ok(&json!(v1.result)),
-                result.as_ref(),
-                "{name} V1 row {i}: {:#}",
-                modest.document()
-            );
+    for ((mode, a), (_, b)) in expected.iter().zip(found) {
+        for (i, (a, b)) in a.iter().zip(b).enumerate() {
+            let context = || format!("{name} {mode} row {i}: {:#}", greedy.document());
+            assert_eq!(a.0, b.0, "{}", context());
+            let nodes = |t: &Option<Value>| {
+                let nodes = replay::Node::read(t.as_ref()?, &row(i as i64));
+                Some(format!("{nodes:#?}"))
+            };
+            assert_eq!(nodes(&a.1), nodes(&b.1), "trace {}", context())
         }
     }
 }
@@ -305,7 +305,7 @@ fn child(host: &str, greedy: bool) -> GraphContent {
 }
 
 #[tokio::test]
-async fn a_host_changes_nothing_but_its_own_input() {
+async fn a_host_changes_what_it_changes_in_v1() {
     for host in HOSTS {
         for call in ["", "linked", "late"] {
             for looped in [false, true] {
@@ -342,7 +342,7 @@ async fn a_host_changes_nothing_but_its_own_input() {
                         children: vec![(call.into(), child(host, greedy))],
                     }
                 };
-                check(case, &format!("{host} {call} {looped}"), true).await
+                check(case, &format!("{host} {call} {looped}")).await
             }
         }
     }
@@ -489,16 +489,15 @@ fn random(seed: u64, greedy: bool) -> Case {
 }
 
 #[tokio::test]
-async fn hosts_in_random_graphs_change_nothing_but_their_own_input() {
+async fn hosts_in_random_graphs_change_what_they_change_in_v1() {
     let number = |key: &str, or| {
         let set = std::env::var(key).ok();
         set.and_then(|v| v.parse().ok()).unwrap_or(or)
     };
     let from: u64 = number("SEED", 0);
     for seed in from..from + number("GRAPHS", 60) {
-        // V1 writes a dotted path into every name of the same object.
         let case = |greedy| random(seed, greedy);
-        check(case, &format!("seed {seed}"), seed % 2 == 0).await
+        check(case, &format!("seed {seed}")).await
     }
 }
 

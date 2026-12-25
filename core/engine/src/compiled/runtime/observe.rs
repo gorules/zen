@@ -11,6 +11,9 @@ pub struct Submission {
 pub struct Diagnostics {
     pub submissions: Vec<Submission>,
     pub records: usize,
+    /// Whether a write shows under every name of a record. Such a decision
+    /// has no typed columns.
+    pub references: bool,
     /// Owned whole-history records, including nested parent views.
     pub histories: usize,
     pub lookups: usize,

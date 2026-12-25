@@ -21,6 +21,7 @@ use rquickjs::{
     Module, Object, Persistent, Value,
 };
 use std::cell::Cell as Shelf;
+use std::cell::RefCell;
 use std::future::{poll_fn, Future};
 use std::pin::pin;
 use std::sync::atomic::Ordering;
@@ -245,7 +246,7 @@ impl Call<'_, '_, '_> {
         ctx.globals().set("config", config)?;
         let nodes = self.nodes.clone().unwrap_or_default();
         let exact = self.batch.script.old;
-        let nodes = Func::from(move || Copied(nodes.clone().into(), exact));
+        let nodes = Func::from(move || Copied::new(nodes.clone().into(), exact));
         ctx.globals().set("__getNodesData", nodes)?;
         Console::init(ctx)
     }
@@ -253,13 +254,17 @@ impl Call<'_, '_, '_> {
     fn input<'js>(&self, ctx: &Ctx<'js>, names: &[Atom<'js>]) -> rquickjs::Result<Value<'js>> {
         let exact = self.batch.script.old;
         if self.nodes.is_some() {
-            return JsValueWithNodes(Copied(self.batch.whole.cell(self.row), exact)).into_js(ctx);
+            return JsValueWithNodes(Copied::new(self.batch.whole.cell(self.row), exact))
+                .into_js(ctx);
         }
-        let input = Object::new(ctx.clone())?;
+        let (input, known) = (Object::new(ctx.clone())?, Known::default());
         for (name, (_, feed)) in names.iter().zip(self.batch.fields.iter().flatten()) {
             match feed.cell(self.row) {
                 Cell::Missing => {}
-                cell => input.set(name.clone(), Copied(cell, exact))?,
+                cell => {
+                    let known = known.clone();
+                    input.set(name.clone(), Copied { cell, exact, known })?
+                }
             }
         }
         Ok(input.into_value())
@@ -311,26 +316,56 @@ impl<'js> IntoJs<'js> for &Call<'_, '_, '_> {
     }
 }
 
-/// A value of which a script gets an object of its own under each name,
-/// however the rows are stored. Its numbers can be the nearest to what their
-/// digits say, as in a program text.
-struct Copied<'v>(Cell<'v>, bool);
-impl<'js> IntoJs<'js> for Copied<'_> {
+/// What a script gets for a value. A record with several names is one object.
+/// Its numbers can be the nearest to what their digits say, as in a program
+/// text.
+struct Copied<'v, 'js> {
+    cell: Cell<'v>,
+    exact: bool,
+    known: Known<'v, 'js>,
+}
+type Known<'v, 'js> = Rc<RefCell<ahash::HashMap<lane::Address, (Cell<'v>, Value<'js>)>>>;
+
+impl<'v, 'js> Copied<'v, 'js> {
+    fn new(cell: Cell<'v>, exact: bool) -> Self {
+        let known = Known::default();
+        Self { cell, exact, known }
+    }
+    fn part(&self, cell: Cell<'v>) -> Self {
+        let (exact, known) = (self.exact, self.known.clone());
+        Self { cell, exact, known }
+    }
+    fn know(&self, value: &Value<'js>) {
+        if let Some(place) = self.cell.address() {
+            let mut known = self.known.borrow_mut();
+            known.insert(place, (self.cell.clone(), value.clone()));
+        }
+    }
+}
+impl<'js> IntoJs<'js> for Copied<'_, 'js> {
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
     fn into_js(self, ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
-        match self.0 {
+        let place = self.cell.address();
+        let known = place.and_then(|place| Some(self.known.borrow().get(&place)?.1.clone()));
+        if let Some(value) = known {
+            return Ok(value);
+        }
+        match &self.cell {
             Cell::Text(text) => text.into_js(ctx),
             cell if cell.is_record() => {
                 let object = Object::new(ctx.clone())?;
+                self.know(&object);
                 for (key, field) in cell.fields() {
-                    object.set(key.as_str(), Self(field, self.1))?
+                    object.set(key.as_str(), self.part(field))?
                 }
                 Ok(object.into_value())
             }
             cell => match cell.list_len() {
                 Some(len) => {
                     let array = Array::new(ctx.clone())?;
+                    self.know(&array);
                     for i in 0..len {
-                        array.set(i, Self(cell.element(i), self.1))?
+                        array.set(i, self.part(cell.element(i)))?
                     }
                     Ok(array.into_value())
                 }
@@ -338,7 +373,7 @@ impl<'js> IntoJs<'js> for Copied<'_> {
                     let value = cell.materialize();
                     let nearest = |v| serde_json::to_string(v).ok()?.parse::<f64>().ok();
                     match &value {
-                        Variable::Number(_) if self.1 => nearest(&value).into_js(ctx),
+                        Variable::Number(_) if self.exact => nearest(&value).into_js(ctx),
                         _ => JsValue(value).into_js(ctx),
                     }
                 }

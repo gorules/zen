@@ -1,3 +1,4 @@
+mod aliases;
 mod dispatch;
 mod graph;
 mod javascript;
@@ -28,6 +29,29 @@ struct Compiler {
     js_compiler: Option<rquickjs::Context>,
     shared_state: bool,
     nodes: usize,
+    /// A record is written which has another name as well.
+    aliased: bool,
+    /// Code which is not known here, a custom node or a decision that is only
+    /// found at run time, gets the records.
+    lent: bool,
+    /// Several ends are written into the records of the first one.
+    ends: bool,
+}
+impl Compiler {
+    fn new(references: bool) -> Self {
+        let mut compiler = Self::default();
+        compiler.slots.references = references;
+        compiler
+    }
+    /// Whether the slots have to hold their records by reference.
+    fn aliased(&self) -> bool {
+        let handed = || self.code.iter().any(|e| !e.leaks().is_empty());
+        let edits = || self.scripts.values().any(|s| s.edits);
+        self.aliased
+            || self.lent
+            || (self.ends || edits()) && handed()
+            || self.code.iter().any(|e| e.stores())
+    }
 }
 
 #[derive(Clone, Copy)]

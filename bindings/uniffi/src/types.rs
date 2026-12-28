@@ -2,7 +2,7 @@ use crate::error::ZenError;
 use serde_json::Value;
 use std::collections::HashMap;
 use zen_engine::nodes::custom::CustomDecisionNode;
-use zen_engine::{DecisionGraphResponse, DecisionGraphTrace};
+use zen_engine::{DecisionGraphResponse, DecisionGraphTrace, EvaluationTrace};
 use zen_expression::Variable;
 
 pub struct JsonBuffer(pub Vec<u8>);
@@ -76,24 +76,34 @@ pub struct ZenEngineResponse {
     pub performance: String,
     pub result: JsonBuffer,
     pub trace: Option<HashMap<String, ZenEngineTrace>>,
+    /// The trace of a policy, and on engine version 2 of every decision, as one JSON document.
+    #[uniffi(default = None)]
+    pub trace_document: Option<JsonBuffer>,
 }
 
 impl TryFrom<DecisionGraphResponse> for ZenEngineResponse {
     type Error = ZenError;
 
     fn try_from(value: DecisionGraphResponse) -> Result<Self, Self::Error> {
+        let (trace, trace_document) = match value.trace {
+            None => (None, None),
+            Some(EvaluationTrace::Graph(nodes)) => {
+                let nodes = nodes.into_iter();
+                let nodes =
+                    nodes.map(|(id, node)| Ok((id.to_string(), ZenEngineTrace::try_from(node)?)));
+                (Some(nodes.collect::<Result<_, ZenError>>()?), None)
+            }
+            Some(document @ (EvaluationTrace::Policy(_) | EvaluationTrace::Compiled(_))) => {
+                let text = serde_json::to_vec(&document);
+                let text = text.map_err(|_| ZenError::JsonSerializationFailed)?;
+                (None, Some(JsonBuffer(text)))
+            }
+        };
         Ok(Self {
             performance: value.performance,
             result: JsonBuffer::try_from(value.result)?,
-            trace: value
-                .trace
-                .and_then(|t| t.into_graph())
-                .map(|opt| {
-                    opt.into_iter()
-                        .map(|(key, value)| Ok((key.to_string(), ZenEngineTrace::try_from(value)?)))
-                        .collect::<Result<_, ZenError>>()
-                })
-                .transpose()?,
+            trace,
+            trace_document,
         })
     }
 }

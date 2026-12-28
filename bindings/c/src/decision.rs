@@ -72,8 +72,13 @@ pub extern "C" fn zen_decision_evaluate(
     };
 
     let zen_decision = unsafe { &*(decision as *mut ZenDecision) };
+    let options = match options.try_into() {
+        Ok(options) => options,
+        Err(error) => return ZenResult::error(error),
+    };
+
     let maybe_result =
-        tokio_runtime().block_on(zen_decision.evaluate_with_opts(context.into(), options.into()));
+        tokio_runtime().block_on(zen_decision.evaluate_with_opts(context.into(), options));
     let result = match maybe_result {
         Ok(r) => r,
         Err(e) => return ZenResult::from(&e),

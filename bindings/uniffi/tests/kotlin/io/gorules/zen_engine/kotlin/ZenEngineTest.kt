@@ -151,6 +151,16 @@ class ZenEngineTest {
     }
 
     @Test
+    fun versionTwo() = runBlocking {
+        ZenEngine.withVersion(2u, ZenLoader.Filesystem(testDataRoot().toString())).use { engine ->
+            val options = ZenEvaluateOptions(5u, true, "2025-08-19T23:30:00Z", "Europe/Berlin", 7u)
+            val response = engine.evaluate("clock.json", JsonBuffer("{}"), options)
+            assertEquals("2025-08-20 01:30", json(response.result).get("at").asText())
+            assertEquals(2, json(response.traceDocument!!).get("version").asInt())
+        }
+    }
+
+    @Test
     fun expressionGraph() = runBlocking {
         ZenEngine(ZenLoader.Filesystem(testDataRoot().toString())).use { engine ->
             val context = JsonBuffer("""{"numbers":[1,5,15,25],"firstName":"John","lastName":"Doe"}""")

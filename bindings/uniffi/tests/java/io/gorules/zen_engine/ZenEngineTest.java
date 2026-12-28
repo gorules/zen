@@ -161,10 +161,20 @@ class ZenEngineTest {
     @Test
     void traceOption() throws Exception {
         try (var engine = new ZenEngine(new ZenLoader.Filesystem(testDataRoot().toString()), null)) {
-            var options = new ZenEvaluateOptions((byte) 5, true);
+            var options = new ZenEvaluateOptions((byte) 5, true, null, null, null);
             var response = engine.evaluate("table.json", new JsonBuffer("{\"input\":12}"), options).get();
             assertNotNull(response.trace());
             assertFalse(response.trace().isEmpty());
+        }
+    }
+
+    @Test
+    void versionTwo() throws Exception {
+        try (var engine = ZenEngine.withVersion(2, new ZenLoader.Filesystem(testDataRoot().toString()), null)) {
+            var options = new ZenEvaluateOptions((byte) 5, true, "2025-08-19T23:30:00Z", "Europe/Berlin", 7L);
+            var response = engine.evaluate("clock.json", new JsonBuffer("{}"), options).get();
+            assertEquals("2025-08-20 01:30", json(response.result()).get("at").asText());
+            assertEquals(2, json(response.traceDocument()).get("version").asInt());
         }
     }
 

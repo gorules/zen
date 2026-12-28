@@ -40,6 +40,7 @@ impl From<DecisionGraphTrace> for ZenEngineTrace {
 pub struct ZenEngineResponse {
     pub performance: String,
     pub result: Value,
+    /// The trace of a graph on engine version 1. On engine version 2 every decision has a `ZenTrace`.
     pub trace: Option<HashMap<Arc<str>, ZenEngineTrace>>,
 }
 

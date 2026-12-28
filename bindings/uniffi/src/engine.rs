@@ -9,6 +9,8 @@ use serde_json::Value;
 use std::sync::Arc;
 use tokio::runtime::Handle;
 use tokio::task;
+use zen_engine::compiled::Version;
+use zen_engine::context::{parse_instant, parse_timezone};
 use zen_engine::loader::DynamicLoader;
 use zen_engine::{DecisionEngine, EvaluationOptions};
 
@@ -17,10 +19,19 @@ pub(crate) struct ZenEngine {
     engine: Arc<DecisionEngine>,
 }
 
-#[derive(uniffi::Record)]
+#[derive(Clone, uniffi::Record)]
 pub struct ZenEvaluateOptions {
     pub max_depth: Option<u8>,
     pub trace: Option<bool>,
+    /// The instant which counts as now, in RFC 3339. Used by engine version 2.
+    #[uniffi(default = None)]
+    pub now: Option<String>,
+    /// The IANA time zone of dates without an offset. Used by engine version 2.
+    #[uniffi(default = None)]
+    pub timezone: Option<String>,
+    /// Makes random numbers repeatable. Used by engine version 2.
+    #[uniffi(default = None)]
+    pub seed: Option<u64>,
 }
 
 impl Default for ZenEvaluateOptions {
@@ -28,17 +39,27 @@ impl Default for ZenEvaluateOptions {
         Self {
             max_depth: Some(5),
             trace: Some(false),
+            now: None,
+            timezone: None,
+            seed: None,
         }
     }
 }
 
-impl From<ZenEvaluateOptions> for EvaluationOptions {
-    fn from(value: ZenEvaluateOptions) -> Self {
-        Self {
+impl TryFrom<ZenEvaluateOptions> for EvaluationOptions {
+    type Error = ZenError;
+
+    fn try_from(value: ZenEvaluateOptions) -> Result<Self, ZenError> {
+        let now = value.now.as_deref().map(parse_instant).transpose();
+        let timezone = value.timezone.as_deref().map(parse_timezone).transpose();
+        Ok(Self {
             max_depth: value.max_depth.unwrap_or(5),
             trace: value.trace.unwrap_or(false),
+            now: now.map_err(|e| ZenError::ValidationError(e.to_string()))?,
+            timezone: timezone.map_err(|e| ZenError::ValidationError(e.to_string()))?,
+            seed: value.seed,
             ..Default::default()
-        }
+        })
     }
 }
 
@@ -49,6 +70,18 @@ impl ZenEngine {
         loader: Option<ZenLoader>,
         custom_node: Option<Box<dyn ZenCustomNodeCallback>>,
     ) -> Result<Self, ZenError> {
+        Self::with_version(1, loader, custom_node)
+    }
+
+    /// Creates an engine of a version: 1 is the interpreted engine, 2 the compiled engine.
+    #[uniffi::constructor(default(loader = None, custom_node = None))]
+    pub fn with_version(
+        version: u32,
+        loader: Option<ZenLoader>,
+        custom_node: Option<Box<dyn ZenCustomNodeCallback>>,
+    ) -> Result<Self, ZenError> {
+        let version =
+            Version::try_from(version).map_err(|e| ZenError::ValidationError(e.to_string()))?;
         let loader: DynamicLoader = match loader {
             Some(loader) => loader.into_dynamic_loader()?,
             None => Arc::new(ZenDecisionLoaderCallbackWrapper(Arc::new(
@@ -61,7 +94,8 @@ impl ZenEngine {
             Arc::new(ZenCustomNodeCallbackWrapper(
                 custom_node.unwrap_or_else(|| Box::new(NoopCustomNodeCallback)),
             )),
-        );
+        )
+        .with_version(version);
         engine.compile();
 
         Ok(Self {
@@ -75,7 +109,7 @@ impl ZenEngine {
         context: JsonBuffer,
         options: Option<ZenEvaluateOptions>,
     ) -> Result<ZenEngineResponse, ZenError> {
-        let options = options.unwrap_or_default();
+        let options: EvaluationOptions = options.unwrap_or_default().try_into()?;
         let context: Value = context.try_into()?;
 
         let engine = self.engine.clone();
@@ -87,7 +121,7 @@ impl ZenEngine {
                 let context = zen_engine::Variable::try_from_value(context)
                     .map_err(|e| ZenError::ValidationError(e.to_string()))?;
                 engine
-                    .evaluate_with_opts(key, context, options.into())
+                    .evaluate_with_opts(key, context, options)
                     .await
                     .map(|response| ZenEngineResponse::try_from(response))
                     .map_err(|err| {
@@ -109,19 +143,20 @@ impl ZenEngine {
         requests: Vec<ZenBatchRequest>,
         options: Option<ZenEvaluateOptions>,
     ) -> Vec<ZenBatchResult> {
-        let options: EvaluationOptions = options.unwrap_or_default().into();
+        let options = options.unwrap_or_default();
 
         let handles: Vec<_> = requests
             .into_iter()
             .map(|request| {
                 let engine = self.engine.clone();
+                let options = options.clone();
                 task::spawn_blocking(move || {
                     Handle::current().block_on(async move {
                         let context: Value = request.context.try_into()?;
                         let context = zen_engine::Variable::try_from_value(context)
                             .map_err(|e| ZenError::ValidationError(e.to_string()))?;
                         let response = engine
-                            .evaluate_with_opts(request.key, context, options)
+                            .evaluate_with_opts(request.key, context, options.try_into()?)
                             .await
                             .map_err(|err| {
                                 ZenError::EvaluationError(

@@ -4,7 +4,7 @@ import {
   evaluateUnaryExpression,
   renderTemplate,
   evaluateExpressionSync,
-  evaluateUnaryExpressionSync, renderTemplateSync, ZenDecisionContent,
+  evaluateUnaryExpressionSync, renderTemplateSync, ZenDecisionContent, ZenTrace,
 } from '../index';
 import fs from 'fs/promises';
 import path from 'path';
@@ -126,10 +126,10 @@ describe('ZenEngine', () => {
     const graphsRoot = path.join(testDataRoot, 'graphs');
     const loader = async (key: string) => fs.readFile(path.join(graphsRoot, key));
 
-    const engine = new ZenEngine({ loader });
+    const engines = [1, 2].map((version) => new ZenEngine({ loader, version: version as 1 | 2 }));
 
     const entries = await fs.readdir(graphsRoot);
-    for (const entry of entries) {
+    for (const [engine, entry] of engines.flatMap((engine) => entries.map((entry) => [engine, entry] as const))) {
       if (!entry.endsWith('.json')) continue;
 
       const fileContents = await fs.readFile(path.join(graphsRoot, entry));
@@ -154,7 +154,47 @@ describe('ZenEngine', () => {
   });
 });
 
-it('Returns numbers above 64 bits', async () => {
+describe('Engine version 2', () => {
+  const engine = new ZenEngine({ loader, version: 2 });
+  const traceOf = ({ trace }: { trace?: unknown }) => trace as ZenTrace;
+
+  it('Uses the given clock, time zone and seed', async () => {
+    const now = '2025-08-19T23:30:00Z';
+    const options = { now, timezone: 'Europe/Berlin', seed: 7 };
+    const decision = await engine.getDecision('clock.json');
+    const [first] = await engine.evaluateBatch([{ key: 'clock.json', context: {} }], options);
+    assert.ok(first.success);
+
+    expect(first.data.result.at).toEqual('2025-08-20 01:30');
+    for (const same of [options, { ...options, now: Date.parse(now), seed: '7' }]) {
+      expect((await engine.evaluate('clock.json', {}, same)).result).toEqual(first.data.result);
+      expect((await decision.evaluate({}, same)).result).toEqual(first.data.result);
+    }
+    const other = await engine.evaluate('clock.json', {}, { ...options, seed: '18446744073709551615' });
+    expect(other.result.draw).not.toEqual(first.data.result.draw);
+  });
+
+  it('Refuses options it cannot read', async () => {
+    const wrong = [{ now: 'today' }, { now: 1.5 }, { now: 1e15 }, { timezone: 'Mars' }, { seed: -1 }, { seed: 'x' }];
+    for (const options of wrong) {
+      await expect(engine.evaluate('clock.json', {}, options)).rejects.toThrow(/invalid (now|timezone|seed)/);
+    }
+    expect(() => new ZenEngine({ version: 3 as 2 })).toThrow('unknown engine version 3, expected 1 or 2');
+  });
+
+  it('Writes the trace as an object or as text', async () => {
+    const trace = traceOf(await engine.evaluate('table.json', { input: 12 }, { trace: true }));
+    assert.ok(trace.kind === 'graph');
+    expect(trace.version).toEqual(2);
+    expect(trace.nodes.find((node) => node.type === 'table')).toMatchObject({ rule: { index: 0 } });
+
+    const text = await engine.evaluate('table.json', { input: 12 }, { trace: 'string' });
+    expect(JSON.parse(String(text.trace))).toMatchObject({ version: 2, kind: 'graph' });
+    expect((await engine.evaluate('table.json', { input: 12 })).trace).toBeUndefined();
+  });
+});
+
+it.each([1, 2] as const)('Returns numbers above 64 bits on version %i', async (version) => {
   const position = { x: 0, y: 0 };
   const expressions = [{ id: 'big', key: 'big', value: '123456789012345678901234' }];
   const content = Buffer.from(JSON.stringify({
@@ -164,7 +204,7 @@ it('Returns numbers above 64 bits', async () => {
     ],
     edges: [{ id: 'edge', type: 'edge', sourceId: 'in', targetId: 'node' }],
   }));
-  const engine = new ZenEngine({ loader: async () => content });
+  const engine = new ZenEngine({ loader: async () => content, version });
   const decision = engine.createDecision(content);
   for (const trace of [false, true, 'string', 'reference', 'referenceString'] as const) {
     for (const response of [await engine.evaluate('any', {}, { trace }), await decision.evaluate({}, { trace })]) {

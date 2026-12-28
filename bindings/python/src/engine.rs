@@ -8,14 +8,18 @@ use crate::mt::{block_on, worker_pool};
 use crate::value::PyValue;
 use crate::variable::PyVariable;
 use anyhow::{anyhow, Context};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::{PyAnyMethods, PyDictMethods, PyListMethods};
 use pyo3::types::{PyDict, PyList};
-use pyo3::{pyclass, pymethods, Bound, FromPyObject, IntoPyObjectExt, Py, PyAny, PyResult, Python};
+use pyo3::{
+    pyclass, pymethods, Bound, FromPyObject, IntoPyObjectExt, Py, PyAny, PyErr, PyResult, Python,
+};
 use pyo3_async_runtimes::tokio::get_current_locals;
 use pyo3_async_runtimes::{tokio, TaskLocals};
 use pythonize::{depythonize, pythonize};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use zen_engine::compiled::Version;
+use zen_engine::context::{instant_from_millis, parse_instant, parse_timezone, Instant, Timezone};
 use zen_engine::loader::{DynamicLoader, LoaderConfig};
 use zen_engine::{DecisionEngine, EvaluationOptions};
 
@@ -25,10 +29,13 @@ pub struct PyZenEngine {
     engine: Arc<DecisionEngine>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Default)]
 pub struct PyZenEvaluateOptions {
     pub trace: Option<bool>,
     pub max_depth: Option<u8>,
+    pub now: Option<Instant>,
+    pub timezone: Option<Timezone>,
+    pub seed: Option<u64>,
 }
 
 impl From<PyZenEvaluateOptions> for EvaluationOptions {
@@ -36,9 +43,27 @@ impl From<PyZenEvaluateOptions> for EvaluationOptions {
         Self {
             max_depth: value.max_depth.unwrap_or(5),
             trace: value.trace.unwrap_or_default(),
+            now: value.now,
+            timezone: value.timezone,
+            seed: value.seed,
             ..Default::default()
         }
     }
+}
+
+fn invalid(error: impl ToString) -> PyErr {
+    PyValueError::new_err(error.to_string())
+}
+
+fn instant(value: Bound<'_, PyAny>) -> PyResult<Instant> {
+    if let Ok(ms) = value.extract::<i64>() {
+        return instant_from_millis(ms).map_err(invalid);
+    }
+    let text = match value.hasattr("isoformat")? {
+        true => value.call_method0("isoformat")?,
+        false => value,
+    };
+    parse_instant(&text.extract::<String>()?).map_err(invalid)
 }
 
 impl<'py> FromPyObject<'py> for PyZenEvaluateOptions {
@@ -55,16 +80,18 @@ impl<'py> FromPyObject<'py> for PyZenEvaluateOptions {
             .map(|v| v.extract::<u8>())
             .transpose()?;
 
-        Ok(PyZenEvaluateOptions { trace, max_depth })
-    }
-}
+        let given = |key: &str| Ok::<_, PyErr>(dict.get_item(key)?.filter(|v| !v.is_none()));
+        let timezone = |v: Bound<'py, PyAny>| -> PyResult<Timezone> {
+            parse_timezone(&v.extract::<String>()?).map_err(invalid)
+        };
 
-impl Default for PyZenEvaluateOptions {
-    fn default() -> Self {
-        Self {
-            trace: None,
-            max_depth: None,
-        }
+        Ok(PyZenEvaluateOptions {
+            trace,
+            max_depth,
+            now: given("now")?.map(instant).transpose()?,
+            timezone: given("timezone")?.map(timezone).transpose()?,
+            seed: given("seed")?.map(|v| v.extract()).transpose()?,
+        })
     }
 }
 
@@ -158,10 +185,16 @@ impl PyZenEngine {
             None => Arc::new(PyDecisionLoader::default()),
         };
 
+        let version = match options.get_item("version")?.filter(|v| !v.is_none()) {
+            Some(version) => Version::try_from(version.extract::<u32>()?).map_err(invalid)?,
+            None => Version::default(),
+        };
+
         let engine = DecisionEngine::new(
             loader,
             Arc::new(PyCustomNode::new(custom_node, make_locals())),
-        );
+        )
+        .with_version(version);
         engine.compile();
 
         Ok(Self {

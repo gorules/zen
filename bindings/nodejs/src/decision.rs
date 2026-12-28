@@ -31,7 +31,7 @@ impl ZenDecision {
         opts: Option<ZenEvaluateOptions>,
     ) -> napi::Result<NodeEvalResponse> {
         let decision = self.0.clone();
-        let options: EvaluationSerializedOptions = opts.unwrap_or_default().into();
+        let options: EvaluationSerializedOptions = opts.unwrap_or_default().try_into()?;
         let result = spawn_worker(move || async move {
             let context = zen_engine::Variable::try_from_value(context).map_err(
                 |e| serde_json::json!({ "type": "ContextError", "source": e.to_string() }),

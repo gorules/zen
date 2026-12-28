@@ -147,6 +147,25 @@ struct ZenEngineTests {
         #expect(!trace.isEmpty)
     }
 
+    @Test func versionTwo() async throws {
+        let engine = try ZenEngine.withVersion(version: 2, loader: .filesystem(path: testDataRoot().path))
+        let options = ZenEvaluateOptions(
+            maxDepth: 5, trace: true, now: "2025-08-19T23:30:00Z", timezone: "Europe/Berlin", seed: 7
+        )
+        let context = Data("{}".utf8)
+        let response = try await engine.evaluate(key: "clock.json", context: context, options: options)
+        let again = try await engine.getDecision(key: "clock.json").evaluate(context: context, options: options)
+        #expect(try json(response.result)["at"] as? String == "2025-08-20 01:30")
+        #expect(try json(response.result) as NSDictionary == json(again.result) as NSDictionary)
+        #expect(try json(#require(response.traceDocument))["version"] as? Int == 2)
+
+        let wrong = ZenEvaluateOptions(maxDepth: 5, trace: false, now: "today")
+        await #expect(throws: (any Error).self) {
+            try await engine.evaluate(key: "clock.json", context: context, options: wrong)
+        }
+        #expect(throws: (any Error).self) { try ZenEngine.withVersion(version: 3) }
+    }
+
     @Test func expressionGraph() async throws {
         let engine = try ZenEngine(loader: .filesystem(path: testDataRoot().path))
         let context = Data("{\"numbers\":[1,5,15,25],\"firstName\":\"John\",\"lastName\":\"Doe\"}".utf8)

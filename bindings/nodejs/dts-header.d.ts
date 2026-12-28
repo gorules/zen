@@ -351,6 +351,187 @@ export interface PolicyEvaluationFailure {
   message: string;
 }
 
+/**
+ * What engine version 2 writes as `trace`. With the request it gives the input and output of every
+ * node, and everything a policy wrote and read.
+ *
+ * Values are written as they are, except that an object with a key which starts with `$` is wrapped
+ * in `{ $literal: ... }`. Paths are JSON pointers, such as `/basket/items`.
+ *
+ * @see https://github.com/gorules/zen/blob/master/core/engine/docs/trace-format.md
+ */
+export type ZenTrace = ZenGraphTrace | ZenPolicyTrace;
+
+/** What a reader has to know to read a trace. Refuse a trace with one you do not know. */
+export type ZenTraceFeature = 'result-rows' | 'steps' | 'absent-default' | 'redacted' | 'truncated' | 'documents';
+
+/** An object by name, wrapped if a name starts with `$`. */
+export type ZenTraceRecord<T> = Record<string, T> | { $literal: Record<string, T> };
+
+export interface ZenGraphTrace {
+  version: 2;
+  kind: 'graph';
+  requires?: ZenTraceFeature[];
+  /** In the order they ran. */
+  nodes: ZenTraceNode[];
+  steps?: ZenTraceSteps[];
+}
+
+export interface ZenTraceNodeBase {
+  id: string;
+  /** Absent if it is the same as the id. */
+  name?: string;
+  /** Nanoseconds. Absent in the `paths` of a loop, which has them in `timings`. */
+  perf?: number;
+  /** Absent: the output of the node before it, or the request for the first node. */
+  input?: ZenTraceMerge | unknown;
+  /** Absent: the results of an expression node, and the input of any other node. */
+  output?: ZenTraceFrom | ZenTraceChange | unknown;
+  /** The part of the input it worked on, if it was not all of it. */
+  scope?: ZenTracePlace | unknown;
+  /** The list a loop went over. */
+  items?: ZenTracePlace | unknown;
+  failed?: true;
+  error?: string;
+  /** The index of the item at which a loop failed. */
+  failedItem?: number;
+}
+
+export type ZenTraceNode = ZenTraceNodeBase &
+  (
+    | { type?: 'input' | 'output' }
+    | {
+        type: 'expression';
+        /** One entry per item in a loop. Absent if the loop has `resultColumns`. */
+        results?: ZenTraceResults | ZenTraceResults[];
+        /** The values of every item, by key. */
+        resultColumns?: Record<string, unknown[]>;
+        resultsAt?: string;
+        failedKey?: string;
+      }
+    | {
+        type: 'table';
+        /** The field of every input, by its id. */
+        inputs?: ZenTraceRecord<string>;
+        rule?: ZenTraceRule;
+        rules?: ZenTraceRule[];
+        rulesPerItem?: ZenTraceRule[][];
+      }
+    | { type: 'switch'; branches: string[] }
+    | { type: 'function'; log?: unknown[] }
+    | { type: 'decision'; sub?: ZenTraceCall; loop?: ZenTraceCall[] | ZenTraceCalls }
+    | { type: 'custom'; details?: unknown }
+  );
+
+/** The outputs of these nodes, merged in this order. */
+export interface ZenTraceMerge {
+  $merge: string[];
+  $origins?: string[][];
+}
+
+/** The results merged over the input, or over every item. */
+export interface ZenTraceFrom {
+  $from: 'input+results' | 'input+items+results';
+}
+
+/** The input with these changes. */
+export interface ZenTraceChange {
+  $set?: Record<string, unknown>;
+  $delete?: string[];
+}
+
+/** A place in the input. */
+export interface ZenTracePlace {
+  $at: string;
+}
+
+/** A list, in the order it was written, if keys overlap or start with `$`. */
+export type ZenTraceResults = Record<string, unknown> | { id: string; key: string; value: unknown }[];
+
+export interface ZenTraceRule {
+  id: string;
+  index: number;
+  cells: ZenTraceRecord<string>;
+  description?: string;
+  references?: ZenTraceRecord<unknown>;
+}
+
+/** One run of a sub-decision. */
+export interface ZenTraceCall {
+  nodes: ZenTraceNode[];
+}
+
+/** The runs of a loop. Runs which went the same way share a path. */
+export interface ZenTraceCalls {
+  paths: ZenTraceCall[];
+  /** The index in `paths` for every item. */
+  iterationPaths: number[];
+  /** The `perf` of the nodes for every item, in the order of the path. */
+  timings: number[][];
+}
+
+/** The parts of the expressions of a node. */
+export interface ZenTraceSteps {
+  /** The sub-decision the node is in. */
+  in?: string;
+  node: string;
+  keys?: ZenTraceRecord<ZenTraceStep[]>;
+  columns?: ZenTraceRecord<{ expr: string; values: unknown[] }[]>;
+  perItem?: ZenTraceRecord<ZenTraceStep[][]>;
+}
+
+/** It has `values` if it ran more than once, or never. */
+export type ZenTraceStep = { expr: string } & ({ value: unknown } | { values: unknown[] });
+
+export interface ZenPolicyTrace {
+  version: 2;
+  kind: 'policy';
+  engine: string;
+  requires?: ZenTraceFeature[];
+  /** What no execution had. */
+  absent?: ('reads' | 'operands')[];
+  executions: ZenTraceExecution[];
+}
+
+export interface ZenTraceExecutionBase {
+  block: string;
+  /** Absent if it is the policy which was evaluated. */
+  policy?: string;
+  /** The list member it ran on. */
+  member?: string;
+  /** The list whose members share the execution. Fields then have one entry per member. */
+  members?: string;
+  /** The indices of the members, if they are not all of the list. */
+  items?: number[];
+  /** By path, or a list in the order they were written. With `members` it has `values`. */
+  writes?: Record<string, unknown> | { path: string; value?: unknown; values?: unknown[] }[];
+  reads?: string[];
+  /** How the fields which had a value differ from `reads`. */
+  operandKeys?: { add?: string[]; remove?: string[] };
+  operandsAfterWrite?: string[];
+  readsAbsent?: true;
+  operandsAbsent?: true;
+}
+
+export type ZenTraceExecution = ZenTraceExecutionBase &
+  (
+    | { kind: 'expression' }
+    | { kind: 'assertion'; conditions: boolean[] | boolean[][] }
+    | { kind: 'match'; arms: boolean[] | boolean[][] }
+    | {
+        kind: 'decisionTable';
+        /** The indices of the rules which matched. */
+        rows: number[] | number[][];
+        ruleCount: number;
+        inputCount: number;
+        /** The inputs which did not match, by the index of the rule. */
+        failedCells?: Record<string, number[]> | (Record<string, number[]> | null)[];
+        /** The paths every matching rule wrote. */
+        evaluations?: string[][] | (string[][] | null)[];
+        collected?: string[] | (string[] | null)[];
+      }
+  );
+
 export interface PolicyTrace {
   engineVersion: string;
   properties: Record<string, unknown>;

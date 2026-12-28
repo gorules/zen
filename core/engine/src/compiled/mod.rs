@@ -25,6 +25,22 @@ pub enum Version {
     V2,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("unknown engine version {0}, expected 1 or 2")]
+pub struct UnknownVersion(pub u32);
+
+impl TryFrom<u32> for Version {
+    type Error = UnknownVersion;
+
+    fn try_from(version: u32) -> Result<Self, UnknownVersion> {
+        match version {
+            1 => Ok(Self::V1),
+            2 => Ok(Self::V2),
+            other => Err(UnknownVersion(other)),
+        }
+    }
+}
+
 use crate::loader::DynamicLoader;
 use crate::model::{Expression, ExpressionNodeContent};
 use crate::nodes::function::v2::function::Bytecode;

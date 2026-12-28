@@ -1,10 +1,17 @@
 from collections.abc import Awaitable, Callable
+from datetime import datetime
 from typing import Any, Optional, TypedDict, Literal, TypeAlias, Union
 
 
 class DecisionEvaluateOptions(TypedDict, total=False):
     max_depth: int
     trace: bool
+    now: Union[int, str, datetime]
+    """The instant which counts as now: epoch milliseconds, an RFC 3339 string or an aware datetime. Used by engine version 2."""
+    timezone: str
+    """The IANA time zone of dates without an offset. Used by engine version 2."""
+    seed: int
+    """Makes random numbers repeatable. Used by engine version 2."""
 
 
 class EvaluateResponse(TypedDict):
@@ -39,6 +46,8 @@ ZenLoaderCallback: TypeAlias = Callable[[str], Union[str, dict, ZenDecisionConte
 class ZenEngineOptions(TypedDict, total=False):
     loader: Union[ZenLoaderCallback, ZenLoaderConfig]
     customHandler: Callable
+    version: Literal[1, 2]
+    """1 is the interpreted engine and the default, 2 the compiled engine."""
 
 
 class EvaluateBatchRequest(TypedDict):

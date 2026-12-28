@@ -1,0 +1,22 @@
+{
+  "nodes": [
+    { "id": "in", "name": "Request", "type": "inputNode", "position": { "x": 0, "y": 0 } },
+    {
+      "id": "clock",
+      "name": "Clock",
+      "type": "expressionNode",
+      "position": { "x": 300, "y": 0 },
+      "content": {
+        "expressions": [
+          { "id": "at", "key": "at", "value": "d().format('%Y-%m-%d %H:%M')" },
+          { "id": "draw", "key": "draw", "value": "rand(1000000)" }
+        ]
+      }
+    },
+    { "id": "out", "name": "Response", "type": "outputNode", "position": { "x": 600, "y": 0 } }
+  ],
+  "edges": [
+    { "id": "a", "type": "edge", "sourceId": "in", "targetId": "clock" },
+    { "id": "b", "type": "edge", "sourceId": "clock", "targetId": "out" }
+  ]
+}

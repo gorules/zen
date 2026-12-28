@@ -112,7 +112,7 @@ impl NodeEvalResponse {
                     other => TraceField::Json(other.serialize_trace(&variable)),
                 }
             }
-            Some(EvaluationTrace::Policy(policy)) => {
+            Some(policy @ (EvaluationTrace::Policy(_) | EvaluationTrace::Compiled(_))) => {
                 let value = match mode {
                     EvaluationTraceKind::String | EvaluationTraceKind::ReferenceString => {
                         Value::String(serde_json::to_string(&policy).unwrap_or_default())

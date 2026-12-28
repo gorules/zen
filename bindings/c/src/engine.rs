@@ -64,6 +64,7 @@ impl Into<EvaluationOptions> for ZenEngineEvaluationOptions {
         EvaluationOptions {
             trace: self.trace,
             max_depth: self.max_depth,
+            ..Default::default()
         }
     }
 }

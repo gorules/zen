@@ -103,6 +103,7 @@ impl From<ZenEvaluateOptions> for EvaluationSerializedOptions {
         Self {
             max_depth: value.max_depth.unwrap_or(5),
             trace: value.trace.unwrap_or_default().0,
+            ..Default::default()
         }
     }
 }
@@ -254,10 +255,7 @@ impl ZenEngine {
         let result = spawn_worker(|| {
             let serialized: EvaluationSerializedOptions = opts.unwrap_or_default().into();
             let mode = serialized.trace;
-            let options = EvaluationOptions {
-                trace: mode != EvaluationTraceKind::None,
-                max_depth: serialized.max_depth,
-            };
+            let options = EvaluationOptions::from(serialized);
 
             async move {
                 let context = zen_engine::Variable::try_from_value(context).map_err(
@@ -354,6 +352,7 @@ impl ZenEngine {
                 let eval_opts = EvaluationOptions {
                     trace: mode != EvaluationTraceKind::None,
                     max_depth,
+                    ..Default::default()
                 };
 
                 let context = zen_engine::Variable::try_from_value(context).map_err(

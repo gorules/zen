@@ -37,6 +37,7 @@ impl From<ZenEvaluateOptions> for EvaluationOptions {
         Self {
             max_depth: value.max_depth.unwrap_or(5),
             trace: value.trace.unwrap_or(false),
+            ..Default::default()
         }
     }
 }

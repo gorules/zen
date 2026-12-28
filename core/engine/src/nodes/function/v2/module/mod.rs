@@ -12,10 +12,12 @@ pub(crate) mod console;
 pub(crate) mod http;
 pub(crate) mod zen;
 
-static JS_BUNDLE: Bundle = embed! {
+pub(crate) static JS_BUNDLE: Bundle = embed! {
     "dayjs": "js/dayjs.mjs",
     "big.js": "js/big.mjs",
-    "zod": "js/zod.mjs"
+    "zod": "js/zod.mjs",
+    "v1/dayjs": "js/v1/dayjs.mjs",
+    "v1/script": "js/v1/script.mjs"
 };
 
 #[derive(Clone)]

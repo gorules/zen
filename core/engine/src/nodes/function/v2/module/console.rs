@@ -4,6 +4,7 @@ use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 use crate::nodes::function::v2::error::{FunctionResult, ResultExt};
+use crate::nodes::function::v2::limits::Limits;
 use crate::nodes::function::v2::listener::{RuntimeEvent, RuntimeListener};
 use rquickjs::prelude::Rest;
 use rquickjs::{Ctx, Object, Value};
@@ -88,6 +89,7 @@ impl Console {
             .into_iter()
             .map(|s| s.unwrap_or_default())
             .collect::<Vec<String>>();
+        Limits::charge(&ctx, step3.iter().map(String::len).sum())?;
 
         let mut logs = self.logs.borrow_mut();
         logs.push(Log {

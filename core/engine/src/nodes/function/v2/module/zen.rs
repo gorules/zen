@@ -1,6 +1,7 @@
 use crate::decision_graph::graph::{DecisionGraph, DecisionGraphConfig};
 use crate::loader::DynamicLoader;
 use crate::nodes::custom::DynamicCustomNode;
+use crate::nodes::function::replay::Replay;
 use crate::nodes::function::v2::error::{FunctionResult, ResultExt};
 use crate::nodes::function::v2::listener::{RuntimeEvent, RuntimeListener};
 use crate::nodes::function::v2::module::export_default;
@@ -11,6 +12,8 @@ use rquickjs::prelude::{Async, Func, Opt};
 use rquickjs::{CatchResultExt, Ctx, Function, Object};
 use std::future::Future;
 use std::pin::Pin;
+use zen_expression::lane::Program;
+use zen_expression::Variable;
 
 use crate::nodes::function::http_handler::DynamicHttpHandler;
 
@@ -18,6 +21,7 @@ pub(crate) struct ZenListener {
     pub loader: DynamicLoader,
     pub custom_node: DynamicCustomNode,
     pub http_handler: DynamicHttpHandler,
+    pub limited: bool,
 }
 
 impl RuntimeListener for ZenListener {
@@ -29,6 +33,7 @@ impl RuntimeListener for ZenListener {
         let loader = self.loader.clone();
         let custom_node = self.custom_node.clone();
         let http_handler = self.http_handler.clone();
+        let limited = self.limited;
 
         Box::pin(async move {
             if event != RuntimeEvent::Startup {
@@ -75,6 +80,7 @@ impl RuntimeListener for ZenListener {
                                         loader: loader.clone(),
                                         custom_node: custom_node.clone(),
                                         http_handler: http_handler.clone(),
+                                        limited,
                                         ..Default::default()
                                     },
                                 })
@@ -100,9 +106,11 @@ fn evaluate_expression<'js>(
     expression: String,
     context: JsValue,
 ) -> rquickjs::Result<JsValue> {
-    let s = zen_expression::evaluate_expression(expression.as_str(), context.0).or_throw(&ctx)?;
-
-    Ok(JsValue(s))
+    let value = match Replay::of(&ctx) {
+        Some(replay) => Program::standard(&expression).and_then(|p| replay.evaluate(p, context.0)),
+        None => zen_expression::evaluate_expression(&expression, context.0),
+    };
+    value.map(JsValue).or_throw(&ctx)
 }
 
 fn evaluate_unary_expression<'js>(
@@ -110,10 +118,13 @@ fn evaluate_unary_expression<'js>(
     expression: String,
     context: JsValue,
 ) -> rquickjs::Result<bool> {
-    let s =
-        zen_expression::evaluate_unary_expression(expression.as_str(), context.0).or_throw(&ctx)?;
-
-    Ok(s)
+    let test = match Replay::of(&ctx) {
+        Some(replay) => Program::unary(&expression)
+            .and_then(|p| replay.evaluate(p, context.0))
+            .map(|value| matches!(value, Variable::Bool(true))),
+        None => zen_expression::evaluate_unary_expression(&expression, context.0),
+    };
+    test.or_throw(&ctx)
 }
 
 fn evaluate<'js>(

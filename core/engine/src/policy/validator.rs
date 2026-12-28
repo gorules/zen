@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use ahash::{HashMap, HashMapExt, HashSet};
+use zen_expression::context::Timezone;
 use zen_expression::variable::Variable;
 
 use crate::nodes::input::dates::DeclaredDates;
@@ -17,7 +18,23 @@ impl Db {
         let visible_dms = self.visible_data_models(policy_path);
         let (roots, ref_targets) =
             DataModelIr::classify_roots(visible_dms.iter().map(|dm| dm.as_ref()));
+        let entity = |name: &Arc<str>, array| Property {
+            id: name.clone(),
+            name: name.clone(),
+            kind: PropertyTypeIr::Relationship {
+                target: name.clone(),
+            },
+            array,
+            optional: true,
+        };
+        let pools = ref_targets.iter().map(|name| entity(name, true));
+        let single = roots.iter().map(|name| entity(name, false));
+        let inputs = pools
+            .chain(single)
+            .chain(globals.values().cloned())
+            .collect();
         InputSchema {
+            inputs,
             entities,
             globals,
             roots,
@@ -68,11 +85,13 @@ impl Db {
 }
 
 pub(crate) struct InputSchema {
-    entities: Arc<HashMap<Arc<str>, Arc<DataModelIr>>>,
+    pub(crate) entities: Arc<HashMap<Arc<str>, Arc<DataModelIr>>>,
     globals: HashMap<Arc<str>, Property>,
     roots: HashSet<Arc<str>>,
     ref_targets: HashSet<Arc<str>>,
-    dictionaries: HashMap<Arc<str>, Arc<DictionaryIr>>,
+    pub(crate) dictionaries: HashMap<Arc<str>, Arc<DictionaryIr>>,
+    /// The fields of an input: pools, entities and globals.
+    pub(crate) inputs: Vec<Property>,
 }
 
 impl InputSchema {
@@ -116,42 +135,49 @@ impl InputSchema {
 }
 
 impl InputSchema {
-    pub(crate) fn convert_dates(&self, input: &Variable) -> Option<Variable> {
+    pub(crate) fn convert_dates(&self, input: &Variable, zone: Timezone) -> Option<Variable> {
         DeclaredDates::rewrite_fields(input, |key, value| {
             if self.ref_targets.contains(key) {
-                DeclaredDates::rewrite_items(value, |item| self.convert_entity(item, key, 0))
+                DeclaredDates::rewrite_items(value, |item| self.convert_entity(item, key, 0, zone))
             } else if self.roots.contains(key) {
-                self.convert_entity(value, key, 0)
+                self.convert_entity(value, key, 0, zone)
             } else {
-                self.convert_property(value, self.globals.get(key)?, 0)
+                self.convert_property(value, self.globals.get(key)?, 0, zone)
             }
         })
     }
 
-    fn convert_entity(&self, value: &Variable, entity: &str, depth: usize) -> Option<Variable> {
+    fn convert_entity(
+        &self,
+        value: &Variable,
+        entity: &str,
+        depth: usize,
+        zone: Timezone,
+    ) -> Option<Variable> {
         if depth >= MAX_RECURSION_DEPTH {
             return None;
         }
         let model = self.entities.get(entity)?;
         DeclaredDates::rewrite_fields(value, |key, child| {
             let property = model.properties.iter().find(|p| *p.name == *key)?;
-            self.convert_property(child, property, depth + 1)
+            self.convert_property(child, property, depth + 1, zone)
         })
     }
 
-    fn convert_property(
+    pub(crate) fn convert_property(
         &self,
         value: &Variable,
         property: &Property,
         depth: usize,
+        zone: Timezone,
     ) -> Option<Variable> {
         let convert_one = |item: &Variable| match &property.kind {
             PropertyTypeIr::Date => match item {
-                Variable::String(text) => zen_expression::DateValue::from_text(text),
+                Variable::String(text) => zen_expression::DateValue::from_text(text, zone),
                 _ => None,
             },
             PropertyTypeIr::Relationship { target } if self.entities.contains_key(target) => {
-                self.convert_entity(item, target, depth)
+                self.convert_entity(item, target, depth, zone)
             }
             _ => None,
         };

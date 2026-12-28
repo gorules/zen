@@ -1029,7 +1029,7 @@ impl DecisionTableIr {
             .map(ColumnRef::Output)
     }
 
-    fn table_index(&self) -> Option<&TableIndex> {
+    pub(crate) fn table_index(&self) -> Option<&TableIndex> {
         self.index
             .get_or_init(|| TableIndex::build(&self.inputs, &self.rules))
             .as_ref()

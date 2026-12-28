@@ -2,6 +2,7 @@ use std::ops::Deref;
 use std::time::{Duration, Instant};
 
 use crate::nodes::definition::NodeHandler;
+use crate::nodes::function::replay::Replay;
 use crate::nodes::function::v2::error::{FunctionError, FunctionResult};
 use crate::nodes::function::v2::function::Function;
 use crate::nodes::function::v2::module::console::Log;
@@ -16,6 +17,7 @@ use zen_types::decision::FunctionContent;
 
 pub(crate) mod error;
 pub(crate) mod function;
+pub(crate) mod limits;
 pub(crate) mod listener;
 pub(crate) mod module;
 pub(crate) mod serde;
@@ -41,12 +43,15 @@ impl NodeHandler for FunctionV2NodeHandler {
         let module_name = function.suggest_module_name(ctx.id.deref(), source.as_ref());
 
         let max_duration = Duration::from_millis(ctx.config.function_timeout_millis);
-        let interrupt_handler = Box::new(move || start.elapsed() > max_duration);
-
-        function
-            .runtime()
-            .set_interrupt_handler(Some(interrupt_handler))
-            .await;
+        if let Some(limits) = function.limits() {
+            limits.start(max_duration);
+        } else {
+            let interrupt_handler = Box::new(move || start.elapsed() > max_duration);
+            function
+                .runtime()
+                .set_interrupt_handler(Some(interrupt_handler))
+                .await;
+        }
 
         let function_context = FunctionContext {
             start,
@@ -60,7 +65,7 @@ impl NodeHandler for FunctionV2NodeHandler {
             .await?;
 
         function
-            .register_module(&module_name, source.as_ref())
+            .register_module(&module_name, source.as_ref(), None)
             .await
             .function_context(&function_context)
             .await?;
@@ -69,7 +74,9 @@ impl NodeHandler for FunctionV2NodeHandler {
             .call_handler(&module_name, JsValueWithNodes(JsValue(ctx.input.clone())))
             .await;
 
-        function.runtime().set_interrupt_handler(None).await;
+        if function.limits().is_none() {
+            function.runtime().set_interrupt_handler(None).await;
+        }
 
         let response = response_result.function_context(&function_context).await?;
         ctx.trace(|t| {
@@ -87,6 +94,7 @@ impl FunctionV2NodeHandler {
         node_ctx: &NodeContext<FunctionContent, FunctionV2Trace>,
     ) -> FunctionResult {
         async_with!(function.context() => |ctx| {
+            Replay::attach(&ctx, &node_ctx.extensions.evaluation).catch(&ctx)?;
             let config = Object::new(ctx.clone()).catch(&ctx)?;
 
             config.prop("iteration", node_ctx.iteration).catch(&ctx)?;

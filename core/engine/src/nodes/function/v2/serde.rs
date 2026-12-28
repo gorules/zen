@@ -1,20 +1,49 @@
 use crate::decision_graph::cleaner::ZEN_RESERVED_PROPERTIES;
 use crate::nodes::function::v2::error::ResultExt;
+use crate::nodes::function::v2::limits::Limits;
 use nohash_hasher::BuildNoHashHasher;
-use rquickjs::{Ctx, FromJs, IntoJs, Type, Value as QValue};
+use rquickjs::{Atom, Ctx, FromJs, Function, IntoJs, JsLifetime, Type, Value as QValue};
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 use serde_json::json;
 use std::collections::HashMap as StdHashMap;
 use zen_expression::variable::{Variable, VariableMap};
 use zen_types::rccell::RcCell;
+use zen_types::symbol::Symbol;
 
 #[derive(Debug)]
 pub(crate) struct JsValue(pub(crate) Variable);
 
 impl<'js> FromJs<'js> for JsValue {
     fn from_js(ctx: &Ctx<'js>, v: QValue<'js>) -> rquickjs::Result<Self> {
-        let computed_value = match v.type_of() {
+        Names::default().read(ctx, v).map(Self)
+    }
+}
+
+/// Reads values whose objects tend to have the same field names.
+#[derive(Default)]
+pub(crate) struct Names<'js>(Vec<(Atom<'js>, Symbol)>);
+
+impl<'js> Names<'js> {
+    const KEPT: usize = 64;
+
+    /// The name is most likely where it was in the object before.
+    fn name(&mut self, at: usize, key: Atom<'js>) -> rquickjs::Result<Symbol> {
+        if let Some((_, name)) = self.0.get(at).filter(|(known, _)| *known == key) {
+            return Ok(name.clone());
+        }
+        if let Some((_, name)) = self.0.iter().find(|(known, _)| *known == key) {
+            return Ok(name.clone());
+        }
+        let name = Symbol::from(key.to_string()?.as_str());
+        if self.0.len() < Self::KEPT {
+            self.0.push((key, name.clone()))
+        }
+        Ok(name)
+    }
+
+    pub fn read(&mut self, ctx: &Ctx<'js>, v: QValue<'js>) -> rquickjs::Result<Variable> {
+        Ok(match v.type_of() {
             Type::Uninitialized | Type::Undefined | Type::Null => Variable::Null,
             Type::Bool => {
                 Variable::Bool(v.as_bool().or_throw_msg(ctx, "failed to convert to bool")?)
@@ -35,45 +64,49 @@ impl<'js> FromJs<'js> for JsValue {
                 )
                 .or_throw_msg(ctx, "failed to convert to number")?,
             ),
-            Type::String => Variable::String(
-                v.into_string()
+            Type::String => {
+                let text = v
+                    .into_string()
                     .map(|s| s.to_string().ok())
                     .flatten()
-                    .map(|s| zen_types::symbol::Symbol::from(s.as_str()))
-                    .or_throw_msg(ctx, "failed to convert to string")?,
-            ),
-            Type::Array => {
+                    .or_throw_msg(ctx, "failed to convert to string")?;
+                Limits::charge(ctx, text.len())?;
+
+                Variable::String(Symbol::from(text.as_str()))
+            }
+            Type::Array => Limits::nested(ctx, || {
                 let arr = v
                     .into_array()
                     .or_throw_msg(ctx, "failed to convert to array")?;
+                Limits::charge_array(ctx, &arr, size_of::<Variable>())?;
 
                 let mut js_arr = Vec::with_capacity(arr.len());
                 for x in arr.into_iter() {
-                    js_arr.push(JsValue::from_js(ctx, x?)?.0)
+                    js_arr.push(self.read(ctx, x?)?)
                 }
 
-                Variable::from_array(js_arr)
-            }
-            Type::Object => {
+                Ok(Variable::from_array(js_arr))
+            })?,
+            Type::Object => Limits::nested(ctx, || {
                 let object = v
                     .into_object()
                     .or_throw_msg(ctx, "failed to convert to object")?;
 
                 let mut js_object = VariableMap::new();
-                for p in object.props::<String, QValue>() {
+                for (at, p) in object.props::<Atom, QValue>().enumerate() {
                     let (k, v) = p?;
-                    if ZEN_RESERVED_PROPERTIES.contains(&k.as_str()) {
+                    let name = self.name(at, k)?;
+                    if ZEN_RESERVED_PROPERTIES.contains(&name.as_str()) {
                         continue;
                     }
 
-                    js_object.insert(
-                        zen_types::symbol::Symbol::from(k.as_str()),
-                        JsValue::from_js(ctx, v)?.0,
-                    );
+                    js_object.insert(name, self.read(ctx, v)?);
                 }
 
-                Variable::from_object(js_object)
-            }
+                Limits::charge(ctx, js_object.len() * size_of::<(usize, Variable)>())?;
+
+                Ok(Variable::from_object(js_object))
+            })?,
             Type::Exception => {
                 let exception = v
                     .into_exception()
@@ -91,12 +124,10 @@ impl<'js> FromJs<'js> for JsValue {
             Type::Unknown => json!("[Unknown]").into(),
             Type::Promise => {
                 let promise = v.into_promise().or_throw(ctx)?;
-                let val: JsValue = promise.finish()?;
+                let val: JsValue = Limits::nested(ctx, || Limits::finish(ctx, &promise))?;
                 val.0
             }
-        };
-
-        Ok(JsValue(computed_value))
+        })
     }
 }
 
@@ -107,9 +138,9 @@ impl<'js> IntoJs<'js> for JsValue {
     }
 }
 
-pub struct JsValueWithNodes(pub JsValue);
+pub struct JsValueWithNodes<T = JsValue>(pub T);
 
-impl<'js> IntoJs<'js> for JsValueWithNodes {
+impl<'js, T: IntoJs<'js>> IntoJs<'js> for JsValueWithNodes<T> {
     fn into_js(self, ctx: &Ctx<'js>) -> rquickjs::Result<QValue<'js>> {
         let base_js = self.0.into_js(ctx)?;
         if !base_js.is_object() {
@@ -117,8 +148,31 @@ impl<'js> IntoJs<'js> for JsValueWithNodes {
         }
 
         let obj = base_js.into_object().or_throw(ctx)?;
-        let nodes_proxy: QValue<'js> = ctx.eval(
-            r#"
+        let nodes_proxy = NodesProxy::get(ctx)?.call::<_, QValue>(())?;
+
+        obj.set("$nodes", nodes_proxy)?;
+        Ok(obj.into_value())
+    }
+}
+
+#[derive(JsLifetime)]
+pub(crate) struct NodesProxy<'js>(Function<'js>);
+
+impl<'js> NodesProxy<'js> {
+    fn get(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
+        if let Some(factory) = ctx.userdata::<Self>() {
+            return Ok(factory.0.clone());
+        }
+        Self::set(ctx, ctx.eval(NODES_PROXY)?)
+    }
+
+    pub fn set(ctx: &Ctx<'js>, factory: Function<'js>) -> rquickjs::Result<Function<'js>> {
+        let _ = ctx.store_userdata(Self(factory.clone()));
+        Ok(factory)
+    }
+}
+
+pub(crate) const NODES_PROXY: &str = r#"
             (() => {
               const _data = { loaded: false, inner: null };
               const data = () => {
@@ -136,14 +190,8 @@ impl<'js> IntoJs<'js> for JsValueWithNodes {
                 ownKeys: () => Object.keys(data()),
                 getOwnPropertyDescriptor: (target, prop) => Object.getOwnPropertyDescriptor(data(), prop),
               });
-            })();
-        "#,
-        )?;
-
-        obj.set("$nodes", nodes_proxy)?;
-        Ok(obj.into_value())
-    }
-}
+            })
+        "#;
 
 pub(crate) struct JsConverter<'r, 'js> {
     ctx: &'r Ctx<'js>,
@@ -207,6 +255,7 @@ impl<'r, 'js> JsConverter<'r, 'js> {
 
 pub(crate) mod rquickjs_conv {
     use crate::nodes::function::v2::error::ResultExt;
+    use crate::nodes::function::v2::limits::Limits;
     use crate::nodes::function::v2::serde::QValue;
     use rquickjs::{Ctx, FromJs, IntoJs, Type};
 
@@ -250,20 +299,22 @@ pub(crate) mod rquickjs_conv {
                         .or_throw_msg(ctx, "failed to convert to string")?
                         .to_string()
                         .or_throw_msg(ctx, "failed to get string value")?;
+                    Limits::charge(ctx, str_val.len())?;
                     serde_json::Value::String(str_val)
                 }
-                Type::Array => {
+                Type::Array => Limits::nested(ctx, || {
                     let arr = value
                         .into_array()
                         .or_throw_msg(ctx, "failed to convert to array")?;
+                    Limits::charge_array(ctx, &arr, size_of::<serde_json::Value>())?;
                     let mut json_arr = Vec::with_capacity(arr.len());
                     for item in arr.into_iter() {
                         let item_val = item.or_throw(ctx)?;
                         json_arr.push(JsonValue::from_js(ctx, item_val).or_throw(ctx)?.0);
                     }
-                    serde_json::Value::Array(json_arr)
-                }
-                Type::Object => {
+                    Ok(serde_json::Value::Array(json_arr))
+                })?,
+                Type::Object => Limits::nested(ctx, || {
                     let obj = value
                         .into_object()
                         .or_throw_msg(ctx, "failed to convert to object")?;
@@ -272,11 +323,12 @@ pub(crate) mod rquickjs_conv {
                         let (key, val) = prop.or_throw(ctx)?;
                         json_obj.insert(key, JsonValue::from_js(ctx, val).or_throw(ctx)?.0);
                     }
-                    serde_json::Value::Object(json_obj)
-                }
+                    Limits::charge(ctx, json_obj.len() * size_of::<serde_json::Value>())?;
+                    Ok(serde_json::Value::Object(json_obj))
+                })?,
                 Type::Promise => {
                     let promise = value.into_promise().or_throw(ctx)?;
-                    let val: JsonValue = promise.finish()?;
+                    let val: JsonValue = Limits::nested(ctx, || Limits::finish(ctx, &promise))?;
                     val.0
                 }
                 _ => serde_json::Value::Null,

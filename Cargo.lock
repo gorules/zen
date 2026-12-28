@@ -6210,14 +6210,18 @@ name = "zen-types"
 version = "2.1.8"
 dependencies = [
  "ahash 0.8.12",
+ "chrono",
+ "chrono-tz",
  "hipstr",
  "nohash-hasher",
+ "recursive",
  "rust_decimal",
  "rust_decimal_macros",
  "serde",
  "serde_json",
  "smallvec",
  "thiserror 1.0.69",
+ "typed-arena",
 ]
 
 [[package]]

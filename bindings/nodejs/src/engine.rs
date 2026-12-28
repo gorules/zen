@@ -24,9 +24,7 @@ use crate::safe_result::SafeResult;
 use crate::types::{ZenEngineHandlerRequest, ZenEngineHandlerResponse};
 use zen_engine::loader::{DynamicLoader, LoaderConfig};
 use zen_engine::model::DecisionContent;
-use zen_engine::{
-    DecisionEngine, EvaluationOptions, EvaluationSerializedOptions, EvaluationTraceKind,
-};
+use zen_engine::{DecisionEngine, EvaluationSerializedOptions, EvaluationTraceKind};
 
 #[napi]
 pub struct ZenEngine {
@@ -253,22 +251,14 @@ impl ZenEngine {
     ) -> napi::Result<NodeEvalResponse> {
         let graph = self.graph.clone();
         let result = spawn_worker(|| {
-            let serialized: EvaluationSerializedOptions = opts.unwrap_or_default().into();
-            let mode = serialized.trace;
-            let options = EvaluationOptions::from(serialized);
+            let options: EvaluationSerializedOptions = opts.unwrap_or_default().into();
 
             async move {
                 let context = zen_engine::Variable::try_from_value(context).map_err(
                     |e| serde_json::json!({ "type": "ContextError", "source": e.to_string() }),
                 )?;
-                graph
-                    .evaluate_with_opts(key, context, options)
-                    .await
-                    .map(|response| NodeEvalResponse::build(response, mode))
-                    .map_err(|e| {
-                        e.serialize_with_mode(serde_json::value::Serializer, mode)
-                            .unwrap_or_default()
-                    })
+                let result = graph.evaluate_with_opts(key, context, options.into());
+                NodeEvalResponse::build(result.await, options.trace)
             }
         })
         .await
@@ -341,31 +331,17 @@ impl ZenEngine {
         opts: Option<ZenEvaluateOptions>,
     ) -> napi::Result<Vec<EvaluateBatchResult>> {
         let options: EvaluationSerializedOptions = opts.unwrap_or_default().into();
-        let mode = options.trace;
-        let max_depth = options.max_depth;
 
         let mut handles = Vec::with_capacity(requests.len());
         for req in requests {
             let engine = self.graph.clone();
             let EvaluateBatchRequest { key, context } = req;
             handles.push(spawn_worker(move || async move {
-                let eval_opts = EvaluationOptions {
-                    trace: mode != EvaluationTraceKind::None,
-                    max_depth,
-                    ..Default::default()
-                };
-
                 let context = zen_engine::Variable::try_from_value(context).map_err(
                     |e| serde_json::json!({ "type": "ContextError", "source": e.to_string() }),
                 )?;
-                engine
-                    .evaluate_with_opts(key, context, eval_opts)
-                    .await
-                    .map(|response| NodeEvalResponse::build(response, mode))
-                    .map_err(|e| {
-                        e.serialize_with_mode(serde_json::value::Serializer, mode)
-                            .unwrap_or_default()
-                    })
+                let result = engine.evaluate_with_opts(key, context, options.into());
+                NodeEvalResponse::build(result.await, options.trace)
             }));
         }
 

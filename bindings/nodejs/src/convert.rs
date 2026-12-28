@@ -6,7 +6,7 @@ use napi::bindgen_prelude::ToNapiValue;
 use napi::sys;
 use napi::sys::{napi_env, napi_value};
 use serde_json::Value;
-use zen_engine::{DecisionGraphResponse, EvaluationTrace, EvaluationTraceKind};
+use zen_engine::{DecisionGraphResponse, EvaluationError, EvaluationTrace, EvaluationTraceKind};
 use zen_expression::variable::{RcCell, ToVariable};
 use zen_expression::Variable;
 
@@ -17,7 +17,6 @@ enum PNode {
     Str(Box<str>),
     Arr(Vec<u32>),
     Obj(Vec<(Box<str>, u32)>),
-    Json(Value),
 }
 
 pub struct PortableArena {
@@ -68,7 +67,7 @@ impl PortableArena {
 
                 PNode::Obj(entries)
             }
-            Variable::Dynamic(d) => PNode::Json(d.to_value()),
+            Variable::Dynamic(d) => return self.add_json(d.to_value()),
         };
 
         let id = self.nodes.len() as u32;
@@ -79,57 +78,69 @@ impl PortableArena {
 
         id
     }
-}
 
-pub enum TraceField {
-    None,
-    Arena(u32),
-    Json(Value),
+    fn add_json(&mut self, value: Value) -> u32 {
+        let node = match value {
+            Value::Null => PNode::Null,
+            Value::Bool(b) => PNode::Bool(b),
+            Value::Number(n) => PNode::Num(n.as_f64().unwrap_or(f64::NAN)),
+            Value::String(s) => PNode::Str(s.into()),
+            Value::Array(items) => {
+                PNode::Arr(items.into_iter().map(|item| self.add_json(item)).collect())
+            }
+            Value::Object(fields) => {
+                let fields = fields.into_iter();
+                PNode::Obj(fields.map(|(k, v)| (k.into(), self.add_json(v))).collect())
+            }
+        };
+        self.nodes.push(node);
+        self.nodes.len() as u32 - 1
+    }
 }
 
 pub struct NodeEvalResponse {
     pub performance: String,
     pub arena: PortableArena,
     pub result_root: u32,
-    pub trace: TraceField,
+    pub trace: Option<u32>,
 }
 
 impl NodeEvalResponse {
-    pub fn build(response: DecisionGraphResponse, mode: EvaluationTraceKind) -> Self {
+    pub fn build(
+        result: Result<DecisionGraphResponse, Box<EvaluationError>>,
+        mode: EvaluationTraceKind,
+    ) -> Result<Self, Value> {
+        let response = result.map_err(|e| {
+            e.serialize_with_mode(serde_json::value::Serializer, mode)
+                .unwrap_or_default()
+        })?;
         let mut arena = PortableArena::new();
         let mut memo = HashMap::new();
 
         let result_root = arena.add(&response.result, &mut memo);
 
-        let trace = match response.trace {
-            None => TraceField::None,
-            Some(EvaluationTrace::Graph(graph)) => {
-                let variable = graph.to_variable();
-                match mode {
-                    EvaluationTraceKind::Default => {
-                        TraceField::Arena(arena.add(&variable, &mut memo))
-                    }
-                    other => TraceField::Json(other.serialize_trace(&variable)),
-                }
+        let trace = response.trace.map(|trace| match (trace, mode) {
+            (EvaluationTrace::Graph(graph), EvaluationTraceKind::Default) => {
+                arena.add(&graph.to_variable(), &mut memo)
             }
-            Some(policy @ (EvaluationTrace::Policy(_) | EvaluationTrace::Compiled(_))) => {
-                let value = match mode {
-                    EvaluationTraceKind::String | EvaluationTraceKind::ReferenceString => {
-                        Value::String(serde_json::to_string(&policy).unwrap_or_default())
-                    }
-                    _ => serde_json::to_value(&policy).unwrap_or_default(),
-                };
-
-                TraceField::Json(value)
+            (EvaluationTrace::Graph(graph), mode) => {
+                arena.add_json(mode.serialize_trace(&graph.to_variable()))
             }
-        };
+            (
+                trace @ (EvaluationTrace::Policy(_) | EvaluationTrace::Compiled(_)),
+                EvaluationTraceKind::String | EvaluationTraceKind::ReferenceString,
+            ) => arena.add_json(serde_json::to_string(&trace).unwrap_or_default().into()),
+            (trace @ (EvaluationTrace::Policy(_) | EvaluationTrace::Compiled(_)), _) => {
+                arena.add_json(serde_json::to_value(&trace).unwrap_or_default())
+            }
+        });
 
-        Self {
+        Ok(Self {
             performance: response.performance,
             arena,
             result_root,
             trace,
-        }
+        })
     }
 }
 
@@ -213,7 +224,6 @@ impl<'a> Materializer<'a> {
 
                 Ok(obj)
             }
-            PNode::Json(value) => ToNapiValue::to_napi_value(self.env, value.clone()),
         }
     }
 }
@@ -238,13 +248,8 @@ impl ToNapiValue for NodeEvalResponse {
         let result_key = materializer.string("result");
         sys::napi_set_property(env, obj, result_key, result);
 
-        let trace = match &val.trace {
-            TraceField::None => None,
-            TraceField::Arena(root) => Some(materializer.value(*root)?),
-            TraceField::Json(value) => Some(ToNapiValue::to_napi_value(env, value.clone())?),
-        };
-
-        if let Some(trace) = trace {
+        if let Some(root) = val.trace {
+            let trace = materializer.value(root)?;
             let trace_key = materializer.string("trace");
             sys::napi_set_property(env, obj, trace_key, trace);
         }

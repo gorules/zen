@@ -154,6 +154,26 @@ describe('ZenEngine', () => {
   });
 });
 
+it('Returns numbers above 64 bits', async () => {
+  const position = { x: 0, y: 0 };
+  const expressions = [{ id: 'big', key: 'big', value: '123456789012345678901234' }];
+  const content = Buffer.from(JSON.stringify({
+    nodes: [
+      { id: 'in', name: 'in', type: 'inputNode', position },
+      { id: 'node', name: 'node', type: 'expressionNode', position, content: { expressions } },
+    ],
+    edges: [{ id: 'edge', type: 'edge', sourceId: 'in', targetId: 'node' }],
+  }));
+  const engine = new ZenEngine({ loader: async () => content });
+  const decision = engine.createDecision(content);
+  for (const trace of [false, true, 'string', 'reference', 'referenceString'] as const) {
+    for (const response of [await engine.evaluate('any', {}, { trace }), await decision.evaluate({}, { trace })]) {
+      expect(response.result.big).toEqual(1.2345678901234568e23);
+      expect(JSON.stringify(response.trace ?? '')).toEqual(trace ? expect.stringContaining('big') : '""');
+    }
+  }
+});
+
 describe('Expressions', () => {
   it('Evaluates standard expressions', async () => {
     const expressions = [

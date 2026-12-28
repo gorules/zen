@@ -1,3 +1,4 @@
+use crate::context::Timezone;
 use crate::variable::Variable;
 use crate::vm::date::VmDate;
 use std::rc::Rc;
@@ -5,8 +6,8 @@ use std::rc::Rc;
 pub struct DateValue;
 
 impl DateValue {
-    pub fn from_text(text: &str) -> Option<Variable> {
-        VmDate::from_text(text).map(|date| Variable::Dynamic(Rc::new(date)))
+    pub fn from_text(text: &str, zone: Timezone) -> Option<Variable> {
+        VmDate::from_text(text, zone).map(|date| Variable::Dynamic(Rc::new(date)))
     }
 
     pub fn is_text(text: &str) -> bool {

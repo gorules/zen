@@ -5,6 +5,7 @@ use crate::functions::{internal, MethodRegistry};
 use crate::scope::Scope;
 use crate::variable::Variable;
 use crate::variable::Variable::*;
+use crate::vm::date::system_timezone;
 use crate::vm::date::DynamicVariableExt;
 use crate::vm::error::VMError::*;
 use crate::vm::error::VMResult;
@@ -252,7 +253,9 @@ impl<'arena, 'parent_ref, 'bytecode_ref> VMInner<'parent_ref, 'bytecode_ref> {
                             self.push(Bool(a.is_some() && b.is_some() && a == b));
                         }
                         (Dynamic(a), String(b)) | (String(b), Dynamic(a)) => {
-                            let equal = a.as_date().is_some_and(|a| a.matches(&String(b)));
+                            let equal = a
+                                .as_date()
+                                .is_some_and(|a| a.matches(&String(b), system_timezone()));
                             self.push(Bool(equal));
                         }
                         _ => {
@@ -389,7 +392,7 @@ impl<'arena, 'parent_ref, 'bytecode_ref> VMInner<'parent_ref, 'bytecode_ref> {
                             };
 
                             let arr = arr.borrow();
-                            let is_in = arr.iter().any(|b| a.matches(b));
+                            let is_in = arr.iter().any(|b| a.matches(b, system_timezone()));
 
                             self.push(Bool(is_in));
                         }
@@ -397,9 +400,9 @@ impl<'arena, 'parent_ref, 'bytecode_ref> VMInner<'parent_ref, 'bytecode_ref> {
                             let arr = b.borrow();
                             let is_in = arr.iter().any(|b| match b {
                                 String(b) => &a == b,
-                                Dynamic(d) => {
-                                    d.as_date().is_some_and(|d| d.matches(&String(a.clone())))
-                                }
+                                Dynamic(d) => d.as_date().is_some_and(|d| {
+                                    d.matches(&String(a.clone()), system_timezone())
+                                }),
                                 _ => false,
                             });
 
@@ -466,8 +469,8 @@ impl<'arena, 'parent_ref, 'bytecode_ref> VMInner<'parent_ref, 'bytecode_ref> {
                         (a @ Dynamic(_), b @ String(_)) | (a @ String(_), b @ Dynamic(_)) => {
                             let valid = |date: &VmDate| date.is_valid();
                             let (Some(a), Some(b)) = (
-                                VmDate::coerce(&a).filter(valid),
-                                VmDate::coerce(&b).filter(valid),
+                                VmDate::coerce(&a, system_timezone()).filter(valid),
+                                VmDate::coerce(&b, system_timezone()).filter(valid),
                             ) else {
                                 return Err(OpcodeErr {
                                     opcode: "Compare".into(),
@@ -868,7 +871,7 @@ impl<'arena, 'parent_ref, 'bytecode_ref> VMInner<'parent_ref, 'bytecode_ref> {
                     })?;
 
                     let len_var =
-                        internal::imp::len(Arguments(&[current.clone()])).map_err(|err| {
+                        internal::imp::len(Arguments::new(&[current.clone()])).map_err(|err| {
                             OpcodeErr {
                                 opcode: "Len".into(),
                                 message: err.to_string(),
@@ -1010,7 +1013,7 @@ impl<'arena, 'parent_ref, 'bytecode_ref> VMInner<'parent_ref, 'bytecode_ref> {
 
                     let params_start = self.stack.len().saturating_sub(*arg_count as usize);
                     let result = function
-                        .call(Arguments(&self.stack[params_start..]))
+                        .call(Arguments::new(&self.stack[params_start..]))
                         .map_err(|err| OpcodeErr {
                             opcode: "CallFunction".into(),
                             message: format!("Function `{kind}` failed: {err}"),
@@ -1027,7 +1030,7 @@ impl<'arena, 'parent_ref, 'bytecode_ref> VMInner<'parent_ref, 'bytecode_ref> {
 
                     let params_start = self.stack.len().saturating_sub(*arg_count as usize) - 1;
                     let result = method
-                        .call(Arguments(&self.stack[params_start..]))
+                        .call(Arguments::new(&self.stack[params_start..]))
                         .map_err(|err| OpcodeErr {
                             opcode: "CallMethod".into(),
                             message: format!("Method `{kind}` failed: {err}"),

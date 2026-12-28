@@ -5,19 +5,25 @@ use rust_decimal::Decimal;
 use std::ops::Deref;
 use zen_types::rccell::RcCell;
 
-pub struct Arguments<'a>(pub &'a [Variable]);
+pub struct Arguments<'a> {
+    pub values: &'a [Variable],
+}
 
 impl<'a> Deref for Arguments<'a> {
     type Target = [Variable];
 
     fn deref(&self) -> &'a Self::Target {
-        &self.0
+        self.values
     }
 }
 
 impl<'a> Arguments<'a> {
+    pub fn new(values: &'a [Variable]) -> Self {
+        Self { values }
+    }
+
     pub fn ovar(&self, pos: usize) -> Option<&'a Variable> {
-        self.0.get(pos)
+        self.values.get(pos)
     }
 
     pub fn var(&self, pos: usize) -> anyhow::Result<&'a Variable> {

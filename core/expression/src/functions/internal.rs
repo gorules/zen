@@ -325,7 +325,7 @@ impl From<&InternalFunction> for Rc<dyn FunctionDefinition> {
 
 pub(crate) mod imp {
     use crate::functions::arguments::Arguments;
-    use crate::vm::date::DynamicVariableExt;
+    use crate::vm::date::{system_timezone, utc_now, DynamicVariableExt};
     use crate::vm::VmDate;
     use crate::{Variable as V, Variable};
     use anyhow::{anyhow, Context};
@@ -623,7 +623,11 @@ pub(crate) mod imp {
 
     pub fn rand(args: Arguments) -> anyhow::Result<V> {
         let a = args.number(0)?;
-        let upper_range = a.round().to_i64().context("Invalid upper range")?;
+        let upper_range = a
+            .round()
+            .to_i64()
+            .filter(|n| *n >= 0)
+            .context("Invalid upper range")?;
 
         let random_number = fastrand::i64(0..=upper_range);
         Ok(V::Number(Decimal::from(random_number)))
@@ -672,14 +676,39 @@ pub(crate) mod imp {
         )))
     }
 
-    pub fn sum(args: Arguments) -> anyhow::Result<V> {
-        let a = __internal_number_array(&args, 0)?;
-        let sum = a
-            .iter()
-            .try_fold(Decimal::ZERO, |acc, v| acc.checked_add(*v))
-            .context("Number overflow")?;
+    /// Keep validating after overflow. Invalid elements take precedence.
+    #[derive(Default)]
+    pub(crate) struct NumberSum {
+        value: Decimal,
+        error: Option<&'static str>,
+    }
 
-        Ok(V::Number(Decimal::from(sum)))
+    impl NumberSum {
+        pub fn add(&mut self, number: Option<Decimal>) {
+            match number {
+                None => self.error = Some("Expected a number array"),
+                Some(n) if self.error.is_none() => match self.value.checked_add(n) {
+                    Some(v) => self.value = v,
+                    None => self.error = Some("Number overflow"),
+                },
+                _ => {}
+            }
+        }
+
+        pub fn finish(self) -> Result<Decimal, &'static str> {
+            match self.error {
+                Some(message) => Err(message),
+                None => Ok(self.value),
+            }
+        }
+    }
+
+    pub fn sum(args: Arguments) -> anyhow::Result<V> {
+        let mut sum = NumberSum::default();
+        for item in args.array(0)?.borrow().iter() {
+            sum.add(item.as_number());
+        }
+        Ok(V::Number(sum.finish().map_err(|message| anyhow!(message))?))
     }
 
     pub fn median(args: Arguments) -> anyhow::Result<V> {
@@ -687,15 +716,12 @@ pub(crate) mod imp {
         a.sort();
 
         let center = a.len() / 2;
+        let right = *a.get(center).context("Index out of bounds")?;
         if a.len() % 2 == 1 {
-            let center_num = a.get(center).context("Index out of bounds")?;
-            Ok(V::Number(*center_num))
+            Ok(V::Number(right))
         } else {
-            let center_left = a.get(center - 1).context("Index out of bounds")?;
-            let center_right = a.get(center).context("Index out of bounds")?;
-
-            let median = center_left
-                .checked_add(*center_right)
+            let median = a[center - 1]
+                .checked_add(right)
                 .context("Number overflow")?
                 / dec!(2);
             Ok(V::Number(median))
@@ -820,9 +846,9 @@ pub(crate) mod imp {
                     (V::String(a), V::String(b)) => a == b,
                     (V::Bool(a), V::Bool(b)) => a == b,
                     (V::Null, V::Null) => true,
-                    (V::Dynamic(d), other) | (other, V::Dynamic(d)) => {
-                        d.as_date().is_some_and(|d| d.matches(other))
-                    }
+                    (V::Dynamic(d), other) | (other, V::Dynamic(d)) => d
+                        .as_date()
+                        .is_some_and(|d| d.matches(other, system_timezone())),
                     _ => false,
                 })
             }
@@ -917,8 +943,8 @@ pub(crate) mod imp {
             .transpose()?;
 
         let date_time = match provided {
-            Some(v) => VmDate::new(v.clone(), tz),
-            None => VmDate::now(),
+            Some(v) => VmDate::new_at(v.clone(), tz, utc_now),
+            None => VmDate::at(utc_now(), system_timezone()),
         };
 
         Ok(V::Dynamic(Rc::new(date_time)))

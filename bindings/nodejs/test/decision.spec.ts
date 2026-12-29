@@ -194,23 +194,62 @@ describe('Engine version 2', () => {
   });
 });
 
-it.each([1, 2] as const)('Returns numbers above 64 bits on version %i', async (version) => {
+const graphOf = (expressions: Record<string, string>) => {
   const position = { x: 0, y: 0 };
-  const expressions = [{ id: 'big', key: 'big', value: '123456789012345678901234' }];
-  const content = Buffer.from(JSON.stringify({
+  const entries = Object.entries(expressions).map(([key, value]) => ({ id: key, key, value }));
+  return Buffer.from(JSON.stringify({
     nodes: [
       { id: 'in', name: 'in', type: 'inputNode', position },
-      { id: 'node', name: 'node', type: 'expressionNode', position, content: { expressions } },
+      { id: 'node', name: 'node', type: 'expressionNode', position, content: { expressions: entries } },
     ],
     edges: [{ id: 'edge', type: 'edge', sourceId: 'in', targetId: 'node' }],
   }));
+};
+
+it.each([1, 2] as const)('Returns numbers above 63 bits on version %i', async (version) => {
+  const content = graphOf({
+    safe: '9007199254740991',
+    whole: '9223372036854775807',
+    large: '12345678901234567890',
+    huge: '123456789012345678901234',
+    below: '-12345678901234567890',
+    part: '12345678901234567890.5',
+  });
   const engine = new ZenEngine({ loader: async () => content, version });
-  const decision = engine.createDecision(content);
+  const same = { safe: 9007199254740991, whole: 9223372036854775807, part: 12345678901234567890.5 };
+  const exact = {
+    ...same,
+    large: '12345678901234567890',
+    huge: '123456789012345678901234',
+    below: '-12345678901234567890',
+  };
+  const rounded = { ...same, large: 12345678901234567890, huge: 1.2345678901234568e23, below: -12345678901234567890 };
+  const decisions = [engine.createDecision(content), await engine.getDecision('any')];
   for (const trace of [false, true, 'string', 'reference', 'referenceString'] as const) {
-    for (const response of [await engine.evaluate('any', {}, { trace }), await decision.evaluate({}, { trace })]) {
-      expect(response.result.big).toEqual(1.2345678901234568e23);
-      expect(JSON.stringify(response.trace ?? '')).toEqual(trace ? expect.stringContaining('big') : '""');
+    const responses = [await engine.evaluate('any', {}, { trace })];
+    expect(responses[0]?.result).toEqual(rounded);
+    for (const decision of decisions) {
+      const response = await decision.evaluate({}, { trace });
+      expect(response.result).toEqual(exact);
+      responses.push(response);
     }
+    for (const response of responses) {
+      const text = JSON.stringify(response.trace ?? '');
+      expect(text).toEqual(trace ? expect.stringContaining('huge') : '""');
+      if (trace === 'reference') expect(text).toContain('"12345678901234567890"');
+    }
+  }
+});
+
+it.each([1, 2] as const)('Returns separate objects from a decision on version %i', async (version) => {
+  const content = graphOf({ z: 'obj', a: 'obj' });
+  const engine = new ZenEngine({ loader: async () => content, version });
+  for (const decision of [engine.createDecision(content), await engine.getDecision('any')]) {
+    const { result, trace } = await decision.evaluate({ obj: { q: 1 } }, { trace: true });
+    const before = JSON.stringify(trace);
+    result.z.q = 99;
+    expect(result).toEqual({ z: { q: 99 }, a: { q: 1 } });
+    expect(JSON.stringify(trace)).toEqual(before);
   }
 });
 

@@ -83,7 +83,11 @@ impl PortableArena {
         let node = match value {
             Value::Null => PNode::Null,
             Value::Bool(b) => PNode::Bool(b),
-            Value::Number(n) => PNode::Num(n.as_f64().unwrap_or(f64::NAN)),
+            Value::Number(n) => match n.as_i64() {
+                Some(whole) => PNode::Num(whole as f64),
+                None if n.is_f64() => PNode::Num(n.as_f64().unwrap_or(f64::NAN)),
+                None => PNode::Str(n.to_string().into()),
+            },
             Value::String(s) => PNode::Str(s.into()),
             Value::Array(items) => {
                 PNode::Arr(items.into_iter().map(|item| self.add_json(item)).collect())
@@ -95,6 +99,25 @@ impl PortableArena {
         };
         self.nodes.push(node);
         self.nodes.len() as u32 - 1
+    }
+}
+
+pub struct SeparateResponse {
+    arena: PortableArena,
+    root: u32,
+}
+
+impl From<Value> for SeparateResponse {
+    fn from(response: Value) -> Self {
+        let mut arena = PortableArena::new();
+        let root = arena.add_json(response);
+        Self { arena, root }
+    }
+}
+
+impl ToNapiValue for SeparateResponse {
+    unsafe fn to_napi_value(env: napi_env, val: Self) -> napi::Result<napi_value> {
+        Materializer::new(env, &val.arena).value(val.root)
     }
 }
 
@@ -152,6 +175,15 @@ struct Materializer<'a> {
 }
 
 impl<'a> Materializer<'a> {
+    fn new(env: napi_env, arena: &'a PortableArena) -> Self {
+        Self {
+            env,
+            nodes: &arena.nodes,
+            cache: vec![ptr::null_mut(); arena.nodes.len()],
+            keys: HashMap::new(),
+        }
+    }
+
     unsafe fn string(&self, s: &str) -> napi_value {
         let mut out = ptr::null_mut();
         sys::napi_create_string_utf8(
@@ -230,12 +262,7 @@ impl<'a> Materializer<'a> {
 
 impl ToNapiValue for NodeEvalResponse {
     unsafe fn to_napi_value(env: napi_env, val: Self) -> napi::Result<napi_value> {
-        let mut materializer = Materializer {
-            env,
-            nodes: &val.arena.nodes,
-            cache: vec![ptr::null_mut(); val.arena.nodes.len()],
-            keys: HashMap::new(),
-        };
+        let mut materializer = Materializer::new(env, &val.arena);
 
         let mut obj = ptr::null_mut();
         sys::napi_create_object(env, &mut obj);

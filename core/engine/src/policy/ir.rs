@@ -522,7 +522,7 @@ impl PropertyTypeIr {
     }
 
     pub(crate) fn same_shape_as(&self, other: &PropertyTypeIr) -> bool {
-        use PropertyTypeIr::*;
+        use PropertyTypeIr::{Boolean, Date, Enum, Number, Reference, Relationship, String};
         match (self, other) {
             (String, String) | (Number, Number) | (Boolean, Boolean) | (Date, Date) => true,
             (Enum(a), Enum(b)) => a == b,

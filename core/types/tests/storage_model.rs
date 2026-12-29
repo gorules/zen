@@ -12,7 +12,10 @@ use std::rc::Rc;
 use typed_arena::Arena;
 use zen_types::variable::Variable;
 use zen_types::view::rows::{ByRow, BySlot, Observe};
-use zen_types::view::*;
+use zen_types::view::{
+    Buffer, Column, Columns, Kinds, Lent, Lists, Native, Output, Scan, Series, Slot, Slots, Step,
+    Storage, ValueRef, View,
+};
 
 const KEYS: [&str; 3] = ["a", "b", "c"];
 const WIDTH: usize = 12;

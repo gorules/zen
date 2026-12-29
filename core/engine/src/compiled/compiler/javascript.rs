@@ -1,4 +1,4 @@
-use super::*;
+use super::{Arc, Bytecode, Compiler, Name, Script, Sharing, Slot};
 use crate::nodes::function::v2::strip::TypeStripper;
 use rquickjs::context::intrinsic;
 use std::collections::HashSet;

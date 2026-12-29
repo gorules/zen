@@ -1,4 +1,4 @@
-use super::*;
+use super::{lane, Case, Cell, Compiler, Expr, HashMap, Input, Mode, Op, Output, Slot, Switch};
 use rust_decimal::{prelude::ToPrimitive, Decimal};
 use std::collections::BTreeMap;
 

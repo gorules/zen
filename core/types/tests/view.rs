@@ -3,7 +3,10 @@ use serde_json::{Value, json};
 use std::rc::Rc;
 use zen_types::variable::{DynamicVariable, Variable};
 use zen_types::view::rows::{ByRow, BySlot, Observe};
-use zen_types::view::*;
+use zen_types::view::{
+    Buffer, Column, Columns, Kinds, Native, Output, Scan, Series, Slot, Slots, Storage, TimeUnit,
+    ValueRef, View, Zone,
+};
 
 #[test]
 fn validity_and_offsets_survive_selection() {

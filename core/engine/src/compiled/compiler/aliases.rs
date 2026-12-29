@@ -1,6 +1,6 @@
 //! Policies where a block writes into a record that has a second name, or
 //! into items which the next items or a reference look at.
-use super::*;
+use super::{lane, Block, EntityList, Expr, Op, Target};
 use crate::policy::queries::scope::ReferenceField;
 use lane::{Key, Leak};
 

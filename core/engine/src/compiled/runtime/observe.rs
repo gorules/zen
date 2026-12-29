@@ -1,4 +1,4 @@
-use super::*;
+use super::{lane, Context, ExprId, Frame, Name};
 
 #[derive(Debug, Clone)]
 pub struct Submission {

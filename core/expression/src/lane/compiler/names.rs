@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    Block, Branch, Carry, Compiler, Error, Instruction, Iteration, Literal, Lookup, Loop, Node, Op,
+    Overlay, Reg, Step, L,
+};
 use std::cell::{Cell as Count, RefCell};
 
 /// The input and loop items never change, so a name can stand for a part of

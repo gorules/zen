@@ -310,7 +310,7 @@ pub(crate) mod rquickjs_conv {
                     let mut json_arr = Vec::with_capacity(arr.len());
                     for item in arr.into_iter() {
                         let item_val = item.or_throw(ctx)?;
-                        json_arr.push(JsonValue::from_js(ctx, item_val).or_throw(ctx)?.0);
+                        json_arr.push(JsonValue::from_js(ctx, item_val)?.0);
                     }
                     Ok(serde_json::Value::Array(json_arr))
                 })?,
@@ -321,7 +321,7 @@ pub(crate) mod rquickjs_conv {
                     let mut json_obj = serde_json::Map::new();
                     for prop in obj.props::<String, QValue>() {
                         let (key, val) = prop.or_throw(ctx)?;
-                        json_obj.insert(key, JsonValue::from_js(ctx, val).or_throw(ctx)?.0);
+                        json_obj.insert(key, JsonValue::from_js(ctx, val)?.0);
                     }
                     Limits::charge(ctx, json_obj.len() * size_of::<serde_json::Value>())?;
                     Ok(serde_json::Value::Object(json_obj))

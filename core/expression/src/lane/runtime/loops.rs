@@ -1,5 +1,7 @@
 use super::columns::{Kept, Location, Others};
-use super::*;
+use super::{
+    Bound, Cell, Column, Domain, Faults, Flags, Kernel, Output, Result, Runner, Selection, Variable,
+};
 use crate::functions::ClosureFunction as Loop;
 use crate::lane::{builtins::Sum, compiler::Iteration, kernels::Numbers};
 use crate::vm::interval::VmInterval;

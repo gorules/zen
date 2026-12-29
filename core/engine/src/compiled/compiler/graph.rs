@@ -1,4 +1,11 @@
-use super::*;
+use super::{
+    cache, lane, Arc, Assign, Assignment, Body, Cache, Case, Child, Compiler, DecisionContent,
+    DecisionEdge, DecisionNode, DecisionNodeKind, DecisionTableHitPolicy, DynamicLoader, Each,
+    Edge, Expr, Failure, Field, FunctionNodeContent, Graph, GraphContent, Handed, HashMap, Host,
+    Join, JoinField, Link, Lookup, Mode, Name, Node, NodeId, Op, Patch, Program, Publish,
+    Published, Schema, Scope, Sharing, Slot, Step, Switch, SwitchStatement,
+    SwitchStatementHitPolicy, Target, TransformExecutionMode, Used, Validation,
+};
 use crate::compiled::wire::Json;
 use crate::nodes::decision_table::index::TableIndex;
 use crate::nodes::{custom::DynamicCustomNode, http_handler::DynamicHttpHandler};
@@ -418,7 +425,10 @@ impl Compiler {
         root: Slot,
         stack: &mut Vec<Name>,
     ) -> Result<Graph, Failure> {
-        use DecisionNodeKind::*;
+        use DecisionNodeKind::{
+            CustomNode, DecisionNode, DecisionTableNode, ExpressionNode, FunctionNode, InputNode,
+            OutputNode, SwitchNode,
+        };
         self.nodes += model.nodes.len();
         Decision::from(model.clone()).validate()?;
         let mut dictionaries = None;

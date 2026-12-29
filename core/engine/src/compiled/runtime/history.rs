@@ -1,6 +1,6 @@
 //! A borrowed view of the outputs published before a graph visit. A linked
 //! child shares storage. A new row domain changes only the row mapping.
-use super::*;
+use super::{lane, Bindings, Cell, Context, Graph, Node, Op, Paths, Slot, Step, Storage, Variable};
 use lane::Projection;
 use std::cell::{Cell as Counter, RefCell};
 use zen_expression::lane::rows::BySlot;

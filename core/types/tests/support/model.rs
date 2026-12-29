@@ -2,7 +2,7 @@
 use rust_decimal::Decimal;
 use std::ops::Range;
 use zen_types::variable::Variable;
-use zen_types::view::*;
+use zen_types::view::{Kinds, Slot, Slots, Step, ValueRef};
 
 #[derive(Clone, Default)]
 pub enum V {

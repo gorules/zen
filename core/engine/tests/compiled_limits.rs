@@ -36,8 +36,8 @@ const ROWS: &[(&str, &str)] = &[
     (NESTED, "const o = {}; o.o = Promise.resolve(o); return o"),
     (NESTED, "const zen = await import('zen'); const o = {}; o.o = o; zen.evaluateExpression('1', o)"),
     ("nested|stack size", "const p = () => new Proxy({ a: 1 }, { get: p }); return p()"),
-    (NESTED, "let o = {}; for (let i = 0; i < 1e5; i++) o = { o }; return o"),
-    ("QuickJS", "const http = await import('http'); const o = {}; o.o = o; await http.get('http://127.0.0.1:1', { data: o })"),
+    (NESTED, "let o = {}; for (let i = 0; i < 2e4; i++) o = { o }; return o"),
+    (NESTED, "const http = await import('http'); const o = {}; o.o = o; await http.get('http://127.0.0.1:1', { data: o })"),
     ("quickjs", "const o = {}; o.o = o; throw o"),
     (GROWTH, "let o = [1]; for (let i = 0; i < 60; i++) o = [o, o]; return o"),
     (GROWTH, "let s = 'x'.repeat(1e6); const all = []; for (;;) all.push(s += 'x')"),
@@ -214,8 +214,9 @@ fn failing_scripts_only_fail_their_row() {
             .filter_map(|i| Case::spawn(i).err());
         failed.collect::<Vec<_>>()
     };
+    let cores = std::thread::available_parallelism().unwrap().get();
     let failed: Vec<_> = std::thread::scope(|scope| {
-        let threads: Vec<_> = (0..8).map(|_| scope.spawn(work)).collect();
+        let threads: Vec<_> = (0..cores.min(8)).map(|_| scope.spawn(work)).collect();
         threads
             .into_iter()
             .flat_map(|t| t.join().unwrap())

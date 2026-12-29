@@ -1,5 +1,5 @@
 use super::wire::Json;
-use super::*;
+use super::{Arc, Name, Switch, Target, Used, ValueRef, Variable};
 use crate::model::{
     DecisionNode, DecisionNodeKind as Kind, DecisionTableContent, DecisionTableHitPolicy,
 };

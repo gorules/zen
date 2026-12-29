@@ -6,7 +6,7 @@ use zen_expression::functions::{
     MethodRegistry,
 };
 use zen_expression::lane::rows::ByRow;
-use zen_expression::lane::*;
+use zen_expression::lane::{Column, Columns, Output, Program, Runner, ValueRef};
 use zen_expression::{compile_expression, DateValue, Variable};
 
 const VALUES: &[&str] = &[

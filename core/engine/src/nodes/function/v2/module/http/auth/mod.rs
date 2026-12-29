@@ -3,4 +3,4 @@ pub(crate) mod providers;
 
 mod types;
 
-pub(crate) use types::*;
+pub(crate) use types::{AwsIamAuth, AzureIamAuth, GcpIamAuth, HttpConfigAuth, IamAuth};

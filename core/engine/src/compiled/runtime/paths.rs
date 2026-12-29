@@ -1,6 +1,6 @@
 //! Where the rows of a run stand. Rows which chose the same so far go
 //! together, and all rows whose next step is the same one take it at once.
-use super::*;
+use super::{Arc, Graph, PerRow};
 use crate::compiled::plan::{Choice, Course, Part, Plan, Turn};
 use smallvec::{smallvec, SmallVec};
 use std::borrow::Cow;

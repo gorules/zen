@@ -1,6 +1,9 @@
 //! Whatever looks at one row at a time: single results, and operations whose
 //! operands have no common type.
-use super::*;
+use super::{
+    Bound, Cell, Enclosing, Input, IsolateError, Kernel, Location, Op, Output, Rc, Reg, Result,
+    Runner, Variable, Vector,
+};
 use crate::lane::builtins::{Arg, Items, Rows};
 use crate::variable::VariableMap;
 use rust_decimal::prelude::ToPrimitive;

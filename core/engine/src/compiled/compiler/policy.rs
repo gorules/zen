@@ -1,5 +1,9 @@
 use super::aliases::Aliases;
-use super::*;
+use super::{
+    cache, Arc, Assign, Block, BlockId, Body, Case, Compiler, Condition, DecisionContent,
+    DynamicLoader, EntityList, EvaluationError, Expr, Failure, Field, HashMap, Lookup, Member,
+    Mode, Name, Op, Policy, Program, Read, Reference, Required, Scope, Slot, Step, Switch, Target,
+};
 use crate::policy::{
     blocks::{assertion::ConditionOperator, BlockKind, ConditionalReads},
     evaluator::EvalArtifact,

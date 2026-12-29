@@ -1,5 +1,8 @@
 use super::bind::Enclosing;
-use super::*;
+use super::{
+    Block, Bound, Branch, Cell, Column, Domain, Kernel, Op, Output, Projection, Read, Reg, Result,
+    Runner, L,
+};
 use crate::lane::builtins::{Input, Lane};
 use crate::lane::kernels::Numbers;
 use crate::lane::{compiler::Literal, Lent, Lists, Reader};

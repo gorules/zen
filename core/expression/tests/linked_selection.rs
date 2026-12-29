@@ -4,7 +4,14 @@ use rust_decimal::Decimal;
 use serde_json::json;
 use support::Place;
 use zen_expression::lane::rows::{ByRow, BySlot};
-use zen_expression::{compile_expression, lane::*, Variable};
+use zen_expression::{
+    compile_expression,
+    lane::{
+        Column, Columns, Output, Program, Runner, RuntimeOptions, Selection, Slot, Slots, Storage,
+        ValueRef, View,
+    },
+    Variable,
+};
 
 #[test]
 fn linked_selection_and_conditional_publication() {

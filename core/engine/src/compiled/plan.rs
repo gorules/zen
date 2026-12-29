@@ -1,6 +1,6 @@
 //! The way of a row through a graph or a policy: which steps run for it and
 //! in which order. Rows only part where a step chooses differently for them.
-use super::*;
+use super::{Arc, Edge, Graph, Link, Op, Policy, Read};
 use ahash::{HashMap, HashSet};
 use fixedbitset::FixedBitSet;
 use smallvec::SmallVec;

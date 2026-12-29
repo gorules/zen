@@ -115,7 +115,10 @@ impl From<&DeprecatedFunction> for Rc<dyn FunctionDefinition> {
 }
 
 mod imp {
-    use super::*;
+    use super::{
+        anyhow, date_time, date_time_end_of, date_time_start_of, time, Arguments, Context,
+        Datelike, NaiveDateTime, Timelike, ToPrimitive, V,
+    };
     use crate::vm::date::{utc_now, DynamicVariableExt};
     use crate::vm::helpers::DateUnit;
     use crate::vm::VMError;

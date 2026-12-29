@@ -1,6 +1,6 @@
 //! Checks the input of a policy by its columns. Single values are only read
 //! where the type of a column does not settle them.
-use super::*;
+use super::{Cell, Column, Columns, EntityList, Slot, Slots, Step};
 use crate::policy::ir::{Property, PropertyTypeIr};
 use crate::policy::refs::Pools;
 use crate::policy::validator::InputSchema;

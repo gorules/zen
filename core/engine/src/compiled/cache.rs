@@ -1,4 +1,4 @@
-use super::*;
+use super::{Arc, DynamicLoader, Failure, Name, Program};
 use crate::loader::{DecisionLoader, LoaderResponse};
 use crate::model::DecisionContent;
 use std::collections::HashMap;

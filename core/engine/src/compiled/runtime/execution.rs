@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    history, lane, Assign, Block, Cell, Condition, Context, Cow, EvaluationError, Expr, Frame,
+    Kinds, Note, Op, Output, Picks, Site, Submission, Target, Variable,
+};
 use zen_expression::lane::rows::ByRow;
 
 impl<'a> Frame<'a> {

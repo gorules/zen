@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    Cell, Column, Domain, EvaluationContext, Faults, IsolateError, Kernel, Output, Program, Result,
+    Runner, RuntimeOptions, Variable, View,
+};
 use crate::lane::builtins::Rows;
 use crate::lane::compiler::{Lookup, Read, Source};
 use crate::lane::kernels::Numbers;

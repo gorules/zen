@@ -284,8 +284,8 @@ enum UnaryNodeBehaviour {
 
 impl From<&Node<'_>> for UnaryNodeBehaviour {
     fn from(value: &Node) -> Self {
-        use ComparisonOperator::*;
-        use UnaryNodeBehaviour::*;
+        use ComparisonOperator::{Equal, In};
+        use UnaryNodeBehaviour::{AsBoolean, CompareWithReference};
 
         match value {
             Node::Null => CompareWithReference(Equal),

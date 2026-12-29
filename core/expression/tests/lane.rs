@@ -4,7 +4,10 @@ use rust_decimal::Decimal;
 use serde_json::{json, Value};
 use support::Place;
 use zen_expression::lane::rows::{ByRow, BySlot};
-use zen_expression::lane::*;
+use zen_expression::lane::{
+    Bound, Column, Columns, Literal, Output, Program, Runner, RuntimeOptions, Slot, Slots, Storage,
+    Test, ValueRef, View,
+};
 use zen_expression::{compile_expression, compile_unary_expression, Variable};
 
 fn check(source: &str, env: Value) {
@@ -799,7 +802,7 @@ fn sparse_and_dense_faults_survive_masks_and_reuse() {
 
 #[test]
 fn facts_follow_the_syntax() {
-    use std::ops::Bound::*;
+    use std::ops::Bound::{Excluded, Included, Unbounded};
     let of = |source: &str| Place(&mut Slots::new(), Slot::ROOT).standard(source).facts;
     let n = |n: i64| Decimal::from(n);
     assert_eq!(of("('a')").literal, Some(Literal::Text("a".into())));

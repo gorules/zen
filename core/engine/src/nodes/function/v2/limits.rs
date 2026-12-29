@@ -19,18 +19,40 @@ pub(crate) struct Limits {
     heap: Rc<Usage>,
     imports: Cell<usize>,
     converted: Cell<usize>,
-    depth: Cell<usize>,
     exceeded: Cell<Option<&'static str>>,
 }
 
 #[derive(JsLifetime)]
 struct Attached(Rc<Limits>);
 
-impl Limits {
-    const DEPTH: usize = match cfg!(target_family = "wasm") {
+thread_local! {
+    static DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+struct Level;
+
+impl Level {
+    const MAX: usize = match cfg!(target_family = "wasm") {
         true => 128,
         false => 10_000,
     };
+
+    fn enter() -> Option<Self> {
+        let depth = DEPTH.get();
+        (depth < Self::MAX).then(|| {
+            DEPTH.set(depth + 1);
+            Self
+        })
+    }
+}
+
+impl Drop for Level {
+    fn drop(&mut self) {
+        DEPTH.set(DEPTH.get() - 1);
+    }
+}
+
+impl Limits {
     const CONTAINER: usize = 64;
 
     pub fn new() -> Rc<Self> {
@@ -40,7 +62,6 @@ impl Limits {
             heap: Rc::default(),
             imports: Cell::default(),
             converted: Cell::default(),
-            depth: Cell::default(),
             exceeded: Cell::default(),
         });
         limits.allow(0);
@@ -182,18 +203,11 @@ impl Limits {
         ctx: &Ctx,
         convert: impl FnOnce() -> rquickjs::Result<T>,
     ) -> rquickjs::Result<T> {
-        let Some(limits) = Self::attached(ctx) else {
-            return convert();
-        };
-        let depth = limits.depth.get();
-        if depth == Self::DEPTH {
+        let Some(_level) = Level::enter() else {
             let message = "value is nested too deeply or contains itself";
             return Err(Exception::throw_message(ctx, message));
-        }
-        Self::refuse(ctx, limits.spend(Self::CONTAINER))?;
-        limits.depth.set(depth + 1);
-        let value = convert();
-        limits.depth.set(depth);
-        value
+        };
+        Self::charge(ctx, Self::CONTAINER)?;
+        convert()
     }
 }

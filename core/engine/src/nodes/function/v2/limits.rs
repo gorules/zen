@@ -20,6 +20,7 @@ pub(crate) struct Limits {
     imports: Cell<usize>,
     converted: Cell<usize>,
     exceeded: Cell<Option<&'static str>>,
+    interrupts: Cell<usize>,
 }
 
 #[derive(JsLifetime)]
@@ -63,6 +64,7 @@ impl Limits {
             imports: Cell::default(),
             converted: Cell::default(),
             exceeded: Cell::default(),
+            interrupts: Cell::default(),
         });
         limits.allow(0);
         limits
@@ -103,7 +105,18 @@ impl Limits {
 
     pub fn interrupt(self: &Rc<Self>) -> InterruptHandler {
         let limits = self.clone();
-        Box::new(move || limits.exceeded().is_some())
+        Box::new(move || {
+            let stop = limits.exceeded().is_some();
+            limits
+                .interrupts
+                .set(limits.interrupts.get() + usize::from(stop));
+            stop
+        })
+    }
+
+    /// How many times a script was told to stop.
+    pub fn interrupts(&self) -> usize {
+        self.interrupts.get()
     }
 
     pub fn attach(self: &Rc<Self>, ctx: &Ctx) {
@@ -114,6 +127,7 @@ impl Limits {
         self.time.set(time);
         self.converted.set(0);
         self.exceeded.set(None);
+        self.interrupts.set(0);
         self.resume();
     }
 

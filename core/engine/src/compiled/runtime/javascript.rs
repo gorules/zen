@@ -411,6 +411,8 @@ struct Reuse<'js> {
 struct Watch {
     running: Shelf<bool>,
     refused: Shelf<bool>,
+    /// The interrupts for which the count was moved.
+    moved: Shelf<usize>,
 }
 
 impl Shared {
@@ -434,6 +436,7 @@ impl Shared {
         .await?;
         function.runtime().set_loader(SEAL, SEAL).await;
         let watch = Rc::<Watch>::default();
+        let limits = function.limits().expect("limited realm").clone();
         let seal = |ctx: &Ctx| {
             let (row, nodes) = (0, None);
             Call { batch, row, nodes }.install(ctx)?;
@@ -446,7 +449,7 @@ impl Shared {
             };
             let guard = {
                 let watch = watch.clone();
-                Func::from(move |ctx, error, sites| watch.guard(ctx, error, sites))
+                Func::from(move |ctx, error, sites| watch.guard(ctx, error, sites, &limits))
             };
             let seal: Object = Module::import(ctx, "seal")?.finish()?;
             let seal: JsFunction = seal.get("default")?;
@@ -618,6 +621,20 @@ impl Watch {
         self.running.get()
     }
 
+    /// QuickJS drops an interrupt which arrives while it builds a stack, and asks
+    /// again after a fixed number of steps. A loop which makes errors could be
+    /// at the same place each time, so every time it takes some more steps.
+    fn give_way<'js>(&self, ctx: Ctx<'js>, limits: &Limits) -> rquickjs::Result<Value<'js>> {
+        let interrupts = limits.interrupts();
+        if self.moved.replace(interrupts) != interrupts {
+            let step = JsFunction::new(ctx.clone(), || {})?;
+            for _ in 0..interrupts {
+                step.call::<_, ()>(())?
+            }
+        }
+        Ok(Value::new_null(ctx))
+    }
+
     /// Refuse the row before asking whether an error is an ordinary one, as
     /// the question itself can fail when the stack is full.
     fn guard<'js>(
@@ -625,7 +642,11 @@ impl Watch {
         ctx: Ctx<'js>,
         error: Value<'js>,
         sites: Value<'js>,
+        limits: &Limits,
     ) -> rquickjs::Result<Value<'js>> {
+        if limits.exceeded().is_some() {
+            return self.give_way(ctx, limits);
+        }
         let refused = self.refused.replace(self.running.get());
         let judge = ctx.userdata::<Judge>().ok_or(Error::Unknown)?.0.clone();
         let stack: Value = judge.call((error, sites))?;

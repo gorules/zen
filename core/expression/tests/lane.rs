@@ -1115,3 +1115,38 @@ fn sums_keep_the_digits_and_scale_of_adding_one_at_a_time() {
         assert_eq!(out.at(r).number(), Some(sum), "{list:?}")
     }
 }
+
+#[test]
+fn a_name_in_a_loop_holds_what_its_item_lacks() {
+    for source in [
+        "map(xs, (t = #.x; t))",
+        "map(xs, (t = #.x; t ?? 0))",
+        "map(xs, (t = #.x.y; [t, type(t)]))",
+        "filter(xs, (t = #.x; t == null))",
+        "map(xs, (t = #.x; map([1], t)))",
+        "{x: map([1, 0], (a = #.sub; a)), y: a}",
+    ] {
+        for xs in [
+            json!([{"x": 1}, "oops", null, 5, {"x": null}, [1]]),
+            json!([1]),
+        ] {
+            check(source, json!({"xs": xs, "a": 7}))
+        }
+    }
+}
+
+#[test]
+fn nested_calls_compile_in_one_pass() {
+    for (open, close) in [
+        ("merge([", ", {a: 1}])"),
+        ("mergeDeep([", ", {a: 1}])"),
+        ("flatten([", "])"),
+        ("values({a: ", "})"),
+        ("filter(", ", true)"),
+    ] {
+        let source = |n| format!("{}o{}", open.repeat(n), close.repeat(n));
+        assert!(Program::standard(&source(60)).is_ok());
+        check(&source(3), json!({"o": {"b": 1}}));
+        check(&source(3), json!({"o": [1, [2]]}));
+    }
+}

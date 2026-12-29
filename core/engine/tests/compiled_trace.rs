@@ -953,3 +953,39 @@ async fn a_trace_shows_a_write_under_every_name() {
     }
     assert_eq!(nodes[2].output.as_ref().unwrap()["q"], 4);
 }
+
+/// serde_json takes a record which starts with one of these keys for a number
+/// or for a text of its own.
+#[tokio::test]
+async fn private_keys_of_the_parser_are_plain_keys() {
+    for key in ["Number", "RawValue"] {
+        let key = format!("$serde_json::private::{key}");
+        let mut row = json!({"a": {"b": "s"}, "list": [{}]});
+        row["a"][&key] = json!("x");
+        row["list"][0][&key] = json!("\"{\"y\":");
+        let content =
+            json!({"expressions": entries(&[("x", "a"), ("y", "list"), ("z", "a.b + k")])});
+        let documents = Documents::one("expressionNode", content);
+        let mut good = row.clone();
+        good["k"] = json!("t");
+        let rows = vec![row, good.clone()];
+        let program = documents.prepare(documents.0["main"].clone()).await;
+        let mut session = program.session();
+        session.run(&rows, traced()).await;
+        assert!(session.result(0).is_err() && session.result(1).is_ok());
+        for (i, row) in rows.iter().enumerate() {
+            let trace = session.trace(i).unwrap();
+            for trace in [serde_json::to_value(trace).unwrap(), trace.document(false)] {
+                assert_eq!(Node::read(&trace, row)[1].input, *row)
+            }
+        }
+        for row in &rows {
+            let answer = program.evaluate(row.into(), traced()).await;
+            assert_eq!(answer.is_ok(), *row == good);
+            if let Ok(answer) = answer {
+                let answer = serde_json::to_value(answer).unwrap();
+                assert_eq!(answer["result"]["x"], row["a"])
+            }
+        }
+    }
+}

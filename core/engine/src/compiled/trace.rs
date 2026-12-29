@@ -3,7 +3,7 @@ use super::{Arc, Name, Switch, Target, Used, ValueRef, Variable};
 use crate::model::{
     DecisionNode, DecisionNodeKind as Kind, DecisionTableContent, DecisionTableHitPolicy,
 };
-use serde::{ser::SerializeStruct, Serialize, Serializer};
+use serde::{de::DeserializeOwned, ser::SerializeStruct, Serialize, Serializer};
 use serde_json::Value;
 use std::cell::Cell;
 use std::fmt::Write;
@@ -12,6 +12,8 @@ use std::sync::OnceLock;
 use zen_expression::context::EvaluationContext;
 
 const RAW: &str = "$serde_json::private::RawValue";
+/// Records which start with such a key are not read as records by serde_json.
+const PRIVATE: [&str; 2] = [RAW, "$serde_json::private::Number"];
 
 #[derive(Debug, Clone, Default)]
 pub struct Trace {
@@ -34,7 +36,7 @@ pub(super) enum Mark {
 
 impl Serialize for Trace {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        if self.deep() {
+        if self.deep() || self.private() {
             return self.parse::<Value>().serialize(s);
         }
         let mut raw = s.serialize_struct(RAW, 1)?;
@@ -63,10 +65,43 @@ impl Trace {
             depth >= 128
         })
     }
-    pub(super) fn parse<T: serde::de::DeserializeOwned>(&self) -> T {
-        let mut text = serde_json::Deserializer::from_str(&self.text);
+    fn private(&self) -> bool {
+        let starts = |key: &&str| self.text.contains(&format!("{{\"{key}\":"));
+        PRIVATE.iter().any(starts)
+    }
+    fn read<T: DeserializeOwned>(text: &str) -> T {
+        let mut text = serde_json::Deserializer::from_str(text);
         text.disable_recursion_limit();
         T::deserialize(&mut text).expect("trace document")
+    }
+    pub(super) fn parse<T: DeserializeOwned + From<Value>>(&self) -> T {
+        if !self.private() {
+            return Self::read(&self.text);
+        }
+        let hidden = PRIVATE.map(|key| (key, format!("\0{key}")));
+        let mut text = self.text.to_string();
+        for (key, other) in &hidden {
+            let start = |key: &str| format!("{{{}:", Json::quoted(key));
+            text = text.replace(&start(key), &start(other))
+        }
+        let mut doc = Self::read(&text);
+        Self::reveal(&mut doc, &hidden);
+        doc.into()
+    }
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
+    fn reveal(v: &mut Value, hidden: &[(&str, String)]) {
+        match v {
+            Value::Object(fields) => {
+                for (key, other) in hidden {
+                    if let Some(v) = fields.remove(other) {
+                        fields.insert(key.to_string(), v);
+                    }
+                }
+                fields.values_mut().for_each(|v| Self::reveal(v, hidden))
+            }
+            Value::Array(items) => items.iter_mut().for_each(|v| Self::reveal(v, hidden)),
+            _ => {}
+        }
     }
     /// Standalone by default. With documents, read sets may be reconstructed
     /// from the supplied policy sources.

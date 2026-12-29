@@ -1409,3 +1409,23 @@ async fn one_request_sees_one_version_of_a_late_child() {
         ]
     );
 }
+
+#[tokio::test]
+async fn the_last_of_equal_lists_reaches_the_next_node() {
+    let table = json!({"hitPolicy": "collect", "inputs": [], "outputs": [{"id": "x", "name": "x", "field": "x"}],
+        "rules": [{"_id": "r", "x": "a"}]});
+    let script = json!({"source": "export const handler = (input) => input;"});
+    let texts = json!({"executionMode": "loop", "expressions": [
+        {"id": "t", "key": "text", "value": "string(x)"},
+        {"id": "n", "key": "n", "value": "len(string(x))"}]});
+    let nodes = [
+        Case::node("i", "inputNode", json!({})),
+        Case::node("t", "decisionTableNode", table),
+        Case::node("f", "functionNode", script),
+        Case::node("s", "expressionNode", texts),
+    ];
+    let edges = [("i", "t"), ("t", "f"), ("t", "s"), ("f", "s")];
+    let edges = edges.map(|(from, to)| Case::edge(from, to, None));
+    let row = serde_json::from_str(r#"{"a": 2.50}"#).unwrap();
+    Case::agrees(json!({"nodes": nodes, "edges": edges}), &[row]).await
+}

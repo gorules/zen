@@ -141,6 +141,7 @@ impl<'a> Compiler<'a> {
         match place {
             Place::Path(depth, base) => {
                 let path = [base, rest].concat();
+                let mode = if *depth > 0 { Lookup::Env } else { mode };
                 Op::Read(self.source(*depth, path), mode)
             }
             Place::Reg(r, depth) => Op::Project(self.bring(*r, *depth), rest.into()),

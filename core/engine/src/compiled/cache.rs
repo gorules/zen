@@ -39,7 +39,8 @@ impl Cache {
         let program = Arc::new(prepare.await?);
         let mut entries = entries();
         if entries.len() >= Self::CAPACITY && !entries.contains_key(key) {
-            entries.clear()
+            let other = entries.keys().next().cloned();
+            other.map(|key| entries.remove(&key));
         }
         entries.insert(key.into(), (content.clone(), program.clone()));
         Ok(program)
@@ -198,5 +199,26 @@ mod tests {
         }
         assert!(!Arc::ptr_eq(&other, &get("mid").await));
         assert_eq!(cache.0.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn one_program_makes_room_for_another() {
+        let memory = Arc::new(MemoryLoader::default());
+        add(&memory, "a", "expressionNode", json!({"expressions": []}));
+        let loader: DynamicLoader = memory.clone();
+        let content = memory.get("a").unwrap();
+        let DecisionContent::Graph(graph) = content.as_ref() else {
+            unreachable!()
+        };
+        let cache = Cache::default();
+        for i in 0..Cache::CAPACITY + 10 {
+            let (key, decision) = (i.to_string(), Decision::from(graph.clone()));
+            let program = cache.get(&key, &content, &loader, decision.prepare());
+            assert!(Arc::ptr_eq(
+                &program.await.unwrap(),
+                &cache.peek(&key).unwrap()
+            ));
+        }
+        assert_eq!(cache.0.lock().unwrap().len(), Cache::CAPACITY);
     }
 }

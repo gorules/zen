@@ -87,6 +87,10 @@ impl<'a> Leaks<'a> {
         let looked = self.sources(n);
         self.looked.extend(looked)
     }
+    /// Where the leaks come from which were found since.
+    fn origins(&self, known: usize) -> Vec<Vec<Key>> {
+        self.found[known..].iter().map(|v| v.from.clone()).collect()
+    }
     #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
     fn value(&mut self, n: &'a Node<'a>) {
         match n {
@@ -167,16 +171,20 @@ impl<'a> Leaks<'a> {
                         Node::Closure { alias, .. } => *alias,
                         _ => None,
                     };
-                    let items = self.sources(list);
+                    let items = match kind {
+                        Loop::Filter => {
+                            let known = self.found.len();
+                            self.below(true, |v| v.value(list));
+                            self.origins(known)
+                        }
+                        _ => self.sources(list),
+                    };
                     self.items.push((alias, items));
                     match kind {
                         Loop::Map | Loop::FlatMap => self.below(true, |v| v.value(body)),
                         _ => self.look(body),
                     }
                     self.items.pop();
-                    if let Loop::Filter = kind {
-                        self.below(true, |v| v.value(list))
-                    }
                 }
                 (
                     FunctionKind::Internal(F::Merge | F::MergeDeep | F::Flatten | F::Values),
@@ -184,11 +192,13 @@ impl<'a> Leaks<'a> {
                 ) => {
                     let before = std::mem::replace(&mut self.merged, true);
                     for n in *arguments {
-                        self.look(n);
+                        let known = self.found.len();
                         match n {
                             Node::Array(items) => items.iter().for_each(|n| self.value(n)),
                             n => self.value(n),
                         }
+                        let looked = self.origins(known);
+                        self.looked.extend(looked)
                     }
                     self.merged = before
                 }

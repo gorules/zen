@@ -24,6 +24,12 @@ const ROWS: &[(&str, &str)] = &[
     (TIME, "await Promise.resolve().then(() => { for (;;) {} })"),
     (TIME, "for (;;) await null"),
     (TIME, "for (;;) try { for (;;) {} } catch {}"),
+    (TIME, "for (;;) try { null.x } catch {}"),
+    (TIME, "for (;;) try { null.x } catch { try { null.y } catch {} }"),
+    (TIME, "for (;;) new Error('x')"),
+    (TIME, "const f = () => { new Error('x'); new Error('y'); }; for (;;) f()"),
+    (TIME, "for (;;) try { JSON.parse('{') } catch {}"),
+    (TIME, "for (;;) { await null; try { null.x } catch {} }"),
     (TIME, "const f = () => { Promise.resolve().then(f); Promise.resolve().then(f); }; await console.sleep(1); f(); await new Promise(() => {})"),
     (TIME, "const f = () => { Promise.resolve().then(f); Promise.resolve().then(f); }; return { get v() { f(); return new Promise(() => {}); } }"),
     (TIME, "return { get v() { for (;;) {} } }"),
@@ -56,6 +62,7 @@ const MODULES: &[(&str, &str)] = &[
     (PENDING, "await new Promise(() => {})"),
     (TIME, "for (;;) {}"),
     (TIME, "await null; for (;;) {}"),
+    (TIME, "for (;;) try { null.x } catch {}"),
     ("no", "await null; throw new Error('no')"),
 ];
 

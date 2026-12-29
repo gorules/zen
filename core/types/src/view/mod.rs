@@ -391,14 +391,15 @@ impl<'a> ValueRef<'a> {
             _ => false,
         }
     }
-    /// Write a whole result over this one. Only records and lists count:
-    /// nulls, scalars and missing results leave it as it is.
+    /// Write a whole result over this one. A list takes its place. Nulls,
+    /// scalars and missing results leave it as it is.
     pub fn overlay(&self, next: Self, origins: &[Self]) -> Self {
         match next.kind() {
             Kinds::RECORD if matches!(self, Self::EmptyRecord) => {
                 Variable::from(next).without_nulls().into()
             }
-            Kinds::RECORD | Kinds::LIST => self.merge(next, origins),
+            Kinds::RECORD => self.merge(next, origins),
+            Kinds::LIST => next,
             _ => self.clone(),
         }
     }

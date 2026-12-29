@@ -293,6 +293,14 @@ fn whole_results_overlay_like_v1() {
         let alone = ValueRef::from(base).overlay(ValueRef::Missing, &[]);
         assert_eq!(alone.materialize().to_value(), *base);
     }
+    let list = |digits| Variable::from_array(vec![Variable::Number(Decimal::new(digits, 2))]);
+    let (short, long) = (Variable::from(json!([2.5])), list(250));
+    for (base, next) in [(&short, &long), (&long, &short)] {
+        let expected = base.clone().merge_clone(next).to_string();
+        let (base, next) = (ValueRef::from(base.clone()), next.clone().into());
+        let result = base.overlay(next, &[]);
+        assert_eq!(result.materialize().to_string(), expected);
+    }
 }
 
 struct Day(&'static str);

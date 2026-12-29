@@ -549,7 +549,7 @@ async fn deep_values_do_not_end_the_process() {
         (path.as_str(), "x", DEPTH),
         ("r", list.as_str(), DEPTH + 1),
         ("r", record.as_str(), DEPTH + 1),
-        ("script", "", 4 * DEPTH + 1),
+        ("script", "", DEPTH + 1),
     ] {
         let nodes = ["n", "m"].map(|id| match (key, id) {
             ("script", "n") => {

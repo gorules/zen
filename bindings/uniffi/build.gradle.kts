@@ -111,8 +111,24 @@ tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach 
 
 
 tasks {
-    val patchJavaNativeLoader by creating {
+    fun keepConstructor(record: String, parameters: String, arguments: String) {
+        val file = file("build/generated/java/io/gorules/zen_engine/$record.java")
+        val constructor = "\n    public $record($parameters) {\n        this($arguments);\n    }\n"
+        if (!file.exists() || file.readText().contains(constructor)) return
+        val source = file.readText()
+        val header = Regex("public record $record\\([^{]*\\{").find(source)
+            ?: throw GradleException("Java record $record not found in ${file.path}")
+        file.writeText(source.replaceRange(header.range, header.value + constructor))
+    }
+
+    val patchJavaSources by creating {
         doLast {
+            keepConstructor("ZenEvaluateOptions", "Byte maxDepth, Boolean trace", "maxDepth, trace, null, null, null")
+            keepConstructor(
+                "ZenEngineResponse",
+                "String performance, JsonBuffer result, java.util.Map<String, ZenEngineTrace> trace",
+                "performance, result, trace, null",
+            )
             val namespaceLibrary = file("build/generated/java/io/gorules/zen_engine/NamespaceLibrary.java")
             if (namespaceLibrary.exists() && !namespaceLibrary.readText().contains("NativeLibraryExtractor")) {
                 namespaceLibrary.writeText(
@@ -130,7 +146,7 @@ tasks {
     }
 
     named(sourceSets["java"].compileJavaTaskName) {
-        dependsOn(patchJavaNativeLoader)
+        dependsOn(patchJavaSources)
     }
 
     val patchKotlinNativeLoader by creating {
@@ -189,7 +205,7 @@ tasks {
         archiveBaseName.set("zen_engine")
         archiveClassifier.set("sources")
         from(sourceSets["java"].allJava)
-        dependsOn(patchJavaNativeLoader)
+        dependsOn(patchJavaSources)
     }
 
     val generateKotlinJar by creating(Jar::class) {

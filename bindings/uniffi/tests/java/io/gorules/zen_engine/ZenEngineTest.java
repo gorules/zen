@@ -161,11 +161,16 @@ class ZenEngineTest {
     @Test
     void traceOption() throws Exception {
         try (var engine = new ZenEngine(new ZenLoader.Filesystem(testDataRoot().toString()), null)) {
-            var options = new ZenEvaluateOptions((byte) 5, true, null, null, null);
+            var options = new ZenEvaluateOptions((byte) 5, true);
             var response = engine.evaluate("table.json", new JsonBuffer("{\"input\":12}"), options).get();
             assertNotNull(response.trace());
             assertFalse(response.trace().isEmpty());
         }
+    }
+
+    @Test
+    void responseWithoutTraceDocument() {
+        assertNull(new ZenEngineResponse("1ms", new JsonBuffer("{}"), null).traceDocument());
     }
 
     @Test

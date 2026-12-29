@@ -136,6 +136,11 @@ impl<'a> Session<'a> {
             timezone: options.timezone,
             seed: options.seed,
         };
+        let evaluation = if options.trace {
+            evaluation.seeded()
+        } else {
+            evaluation
+        };
         let evaluation = Rc::new(evaluation.start());
         let input = input.into();
         let n = input.len();
@@ -190,8 +195,14 @@ impl<'a> Session<'a> {
         }
         let policy = matches!(self.plan.body, Body::Policy(_));
         let mut spare = Default::default();
-        for trace in &mut f.traces {
-            trace.finish(policy, &mut spare)
+        if f.traces.is_empty() {
+            return;
+        }
+        let head = Trace::head(policy, &evaluation);
+        let first = evaluation.options.seed.expect("seeded if traced");
+        for (row, trace) in f.traces.iter_mut().enumerate() {
+            let seed = first.wrapping_add(row as u64);
+            trace.finish(policy, &head, seed, &mut spare)
         }
     }
 }

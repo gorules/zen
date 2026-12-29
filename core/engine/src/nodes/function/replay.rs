@@ -1,5 +1,5 @@
 use rquickjs::prelude::Func;
-use rquickjs::{Ctx, Function, JsLifetime};
+use rquickjs::{Ctx, Function, JsLifetime, Object};
 use std::rc::Rc;
 use zen_expression::context::EvaluationContext;
 use zen_expression::lane::{Program, Runner};
@@ -10,30 +10,30 @@ pub(crate) type Evaluation = Option<Rc<EvaluationContext>>;
 #[derive(Clone, JsLifetime)]
 pub(crate) struct Replay(Rc<EvaluationContext>);
 impl Replay {
-    pub fn pinned(evaluation: &Evaluation) -> bool {
-        let options = evaluation.as_ref().map(|e| e.options);
-        options.is_some_and(|o| o.now.is_some() || o.seed.is_some())
-    }
-
     pub fn attach(ctx: &Ctx, evaluation: &Evaluation) -> rquickjs::Result<()> {
         let Some(current) = evaluation else {
             return Ok(());
         };
         let attached = Self::of(ctx).is_some();
         Self::store(ctx, current);
-        if attached || !Self::pinned(evaluation) {
+        if attached {
             return Ok(());
         }
-        Self::install(ctx)
+        if current.options.seed.is_some() {
+            let random = Function::new(ctx.clone(), Self::random)?.with_name("random")?;
+            ctx.globals()
+                .get::<_, Object>("Math")?
+                .set("random", random)?;
+        }
+        if current.options.now.is_some() {
+            let pin: Function = ctx.eval(include_str!("../../../js/replay.js"))?;
+            pin.call::<_, ()>((Func::from(Self::now),))?;
+        }
+        Ok(())
     }
 
     pub fn store(ctx: &Ctx, evaluation: &Rc<EvaluationContext>) {
         let _ = ctx.store_userdata(Self(evaluation.clone()));
-    }
-
-    pub fn install(ctx: &Ctx) -> rquickjs::Result<()> {
-        let install: Function = ctx.eval(include_str!("../../../js/replay.js"))?;
-        install.call((Func::from(Self::now), Func::from(Self::random)))
     }
 
     pub fn of(ctx: &Ctx) -> Option<Self> {

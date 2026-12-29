@@ -18,7 +18,16 @@ A short form is only used where it is exact. Everything else is a plain value.
 
 ## Envelope
 
-`version`, `kind` (`graph` or `policy`), then `nodes` or `executions`.
+`version`, `kind` (`graph` or `policy`), `engine` (its version), `at`, `timezone`
+and `seed`, then `nodes` or `executions`.
+
+`at`, `timezone` and `seed` are the ones the evaluation used, also if the caller
+gave none. Given as the options `now`, `timezone` and `seed` they repeat it, also
+for one row of a batch. `at` is an RFC 3339 instant, `timezone` an IANA name and
+`seed` a whole number up to 2^64 - 1, written as text because JSON readers round
+large numbers. Without a given `now`, `Date` in a function node is the clock of
+the host, a little later than `at`.
+
 `requires` lists features a reader must know: `result-rows`, `steps`,
 `absent-default`, `redacted`, `truncated`, `documents`. Refuse unknown ones.
 

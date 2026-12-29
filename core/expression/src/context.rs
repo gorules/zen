@@ -1,5 +1,5 @@
 use crate::vm::date::utc_now;
-use chrono::{DateTime, Datelike, Utc};
+use chrono::{DateTime, Datelike, SecondsFormat, Utc};
 use fastrand::Rng;
 use std::cell::{Cell, RefCell};
 use thiserror::Error;
@@ -52,6 +52,11 @@ pub struct EvaluationContext {
 }
 
 impl RuntimeOptions {
+    /// With a seed of its own if none is given, so that the draws can be repeated.
+    pub fn seeded(self) -> Self {
+        let seed = self.seed.or_else(|| Some(fastrand::u64(..)));
+        Self { seed, ..self }
+    }
     pub fn start(self) -> EvaluationContext {
         EvaluationContext {
             now: self.now.unwrap_or_else(utc_now),
@@ -64,6 +69,10 @@ impl RuntimeOptions {
 }
 
 impl EvaluationContext {
+    /// Now in the text form `parse_instant` reads.
+    pub fn at(&self) -> String {
+        self.now.to_rfc3339_opts(SecondsFormat::AutoSi, true)
+    }
     pub fn enter(&self, row: usize) {
         self.row.set(row)
     }

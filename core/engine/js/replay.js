@@ -1,8 +1,7 @@
-(pinned, drawn) => {
+(pinned) => {
   const { construct } = Reflect;
-  const live = { now: Date.now, random: Math.random };
-  const now = () => pinned() ?? live.now();
-  const random = () => drawn() ?? live.random();
+  const live = Date.now;
+  const now = () => pinned() ?? live();
   const Replayed = new Proxy(Date, {
     apply: () => new Replayed().toString(),
     construct: (target, args, as) => construct(target, args.length ? args : [now()], as),
@@ -12,5 +11,4 @@
   replace(Date, 'now', now);
   replace(Date.prototype, 'constructor', Replayed);
   replace(globalThis, 'Date', Replayed);
-  replace(Math, 'random', random);
 }

@@ -1,7 +1,10 @@
 use serde_json::{json, Value};
 use std::sync::Arc;
 use zen_engine::{
-    compiled::Program, context::Timezone, loader::MemoryLoader, model::DecisionContent,
+    compiled::Program,
+    context::{parse_instant, parse_timezone, Timezone},
+    loader::MemoryLoader,
+    model::DecisionContent,
     DecisionEngine, EvaluationOptions,
 };
 
@@ -73,6 +76,75 @@ impl Replay {
             }
         }
         batch
+    }
+
+    async fn repeat_from_trace(&self, rows: &[Value], given: EvaluationOptions) -> Vec<Value> {
+        let text = |trace: &Value, key: &str| trace[key].as_str().unwrap().to_owned();
+        let traced = EvaluationOptions {
+            trace: true,
+            ..given
+        };
+        let mut run = self.0.session();
+        run.run(rows, traced).await;
+        let mut heads = vec![];
+        for (i, row) in rows.iter().enumerate() {
+            let result = json!(run.result(i).map_err(|e| e.to_string()).unwrap());
+            let trace = json!(run.trace(i).unwrap());
+            assert_eq!(trace["engine"], zen_engine::ENGINE_VERSION);
+            let options = EvaluationOptions {
+                now: Some(parse_instant(&text(&trace, "at")).unwrap()),
+                timezone: Some(parse_timezone(&text(&trace, "timezone")).unwrap()),
+                seed: Some(text(&trace, "seed").parse().unwrap()),
+                ..Default::default()
+            };
+            let again = self.0.evaluate(row.into(), options).await.unwrap();
+            assert_eq!(result, json!(again.result));
+            heads.push(json!([trace["at"], trace["timezone"], trace["seed"]]));
+        }
+        heads
+    }
+}
+
+#[tokio::test]
+async fn a_trace_says_how_to_repeat_the_evaluation() {
+    let drawn = "export const handler = async (input) => ({ ...input, r: Math.random() });";
+    let draws = [("a", "rand(1000000)"), ("t", "d().timestamp()")];
+    let graph = Replay::new(json!({"main": Replay::graph(&[
+        Replay::assign(true, &draws),
+        ("functionNode", json!({"source": drawn})),
+        ("functionNode", json!("const handler = (input) => ({ ...input, v1: Math.random() });")),
+        Replay::assign(true, &[("b", "rand(1000000)"), ("h", "d('2024-07-01').timestamp()")]),
+    ])}));
+    let block = |key: &str, value: &str| json!({"id": key, "type": "expression", "props": {"data": {"key": key, "value": value}}});
+    let property = json!({"id": "p", "name": "day", "type": "date"});
+    let policy = Replay::new(json!({"main": {
+        "contentType": "application/vnd.gorules.policy",
+        "blocks": [
+            json!({"id": "m", "type": "dataModel", "props": {"data": {"name": "person", "properties": [property]}}}),
+            block("person.r", "rand(1000000)"),
+            block("person.t", "d().timestamp()"),
+        ],
+    }}));
+    let rows = vec![json!({"person": {"day": "2024-07-01"}}); 5];
+    for replay in [graph.await, policy.await] {
+        let free = replay.repeat_from_trace(&rows, Default::default()).await;
+        let next = replay.repeat_from_trace(&rows, Default::default()).await;
+        assert_ne!(free[0][2], next[0][2]);
+        let given = Replay::options(Timezone::Europe__Berlin);
+        let heads = replay.repeat_from_trace(&rows, given).await;
+        let seeds = [
+            "18446744073709551614",
+            "18446744073709551615",
+            "0",
+            "1",
+            "2",
+        ];
+        for (head, seed) in heads.iter().zip(seeds) {
+            assert_eq!(
+                *head,
+                json!(["2024-03-31T00:30:00Z", "Europe/Berlin", seed])
+            );
+        }
     }
 }
 

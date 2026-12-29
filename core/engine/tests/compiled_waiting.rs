@@ -336,6 +336,7 @@ impl Case {
         let rows: Vec<_> = (0..Self::ROWS).map(Self::row).collect();
         let options = |trace, limit| EvaluationOptions {
             trace,
+            now: Some("2025-01-01T00:00:00Z".parse().unwrap()),
             seed: Some(5),
             network_concurrency: NonZeroUsize::new(limit).unwrap(),
             ..Default::default()

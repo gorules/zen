@@ -9,6 +9,7 @@ use std::cell::Cell;
 use std::fmt::Write;
 use std::rc::Rc;
 use std::sync::OnceLock;
+use zen_expression::context::EvaluationContext;
 
 const RAW: &str = "$serde_json::private::RawValue";
 
@@ -206,13 +207,23 @@ impl Trace {
         out.push('}')
     }
 
-    pub(super) fn finish(&mut self, policy: bool, spare: &mut Json) {
+    /// What the traces of all rows start with.
+    pub(super) fn head(policy: bool, evaluation: &EvaluationContext) -> Json {
+        let mut out = Json::default();
+        out.push_str("{\"version\":2");
+        out.key("kind")
+            .string(if policy { "policy" } else { "graph" });
+        out.key("engine").string(crate::ENGINE_VERSION);
+        out.key("at").string(&evaluation.at());
+        out.key("timezone").string(evaluation.timezone.name());
+        out
+    }
+    pub(super) fn finish(&mut self, policy: bool, head: &Json, seed: u64, spare: &mut Json) {
         spare.clear();
-        spare.push_str("{\"version\":2,\"kind\":");
+        spare.push_str(head);
+        write!(spare.key("seed"), "\"{seed}\"").expect("text");
         let mut requires = vec![];
         if policy {
-            spare.string("policy");
-            spare.key("engine").string(crate::ENGINE_VERSION);
             let absent = ["reads", "operands"].into_iter().zip(self.absent());
             let absent: Vec<_> = absent.filter(|(_, absent)| *absent).collect();
             if !absent.is_empty() {
@@ -224,7 +235,7 @@ impl Trace {
             self.write(0, spare, None);
             spare.push(']')
         } else {
-            spare.push_str("\"graph\",");
+            spare.push(',');
             self.write(0, spare, None)
         }
         if self.lists {

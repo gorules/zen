@@ -2733,12 +2733,17 @@ async fn traces_of_a_batch_equal_those_of_single_rows() {
     let singles: Vec<_> = rows.iter().map(|row| vec![row.clone()]).collect();
     let mut many = p.session();
     let mut one = p.session();
+    let given = |row| EvaluationOptions {
+        now: Some("2025-01-01T00:00:00Z".parse().unwrap()),
+        seed: Some(7 + row as u64),
+        ..traced()
+    };
     many.run(&empty, traced()).await;
     assert!(many.trace(0).is_none());
     for _ in 0..2 {
-        many.run(&rows, traced()).await;
+        many.run(&rows, given(0)).await;
         for (i, single) in singles.iter().enumerate() {
-            one.run(single, traced()).await;
+            one.run(single, given(i)).await;
             let (a, b) = (many.trace(i).unwrap(), one.trace(0).unwrap());
             let doc = a.document(false);
             envelope::validate(&doc).unwrap();

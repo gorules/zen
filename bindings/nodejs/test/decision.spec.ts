@@ -174,6 +174,12 @@ describe('Engine version 2', () => {
     expect(other.result.draw).not.toEqual(first.data.result.draw);
   });
 
+  it('Says in the trace how to repeat the evaluation', async () => {
+    const { result, trace } = await engine.evaluate('clock.json', {}, { trace: true });
+    const { at, timezone, seed } = traceOf({ trace });
+    expect((await engine.evaluate('clock.json', {}, { now: at, timezone, seed })).result).toEqual(result);
+  });
+
   it('Refuses options it cannot read', async () => {
     const wrong = [{ now: 'today' }, { now: 1.5 }, { now: 1e15 }, { timezone: 'Mars' }, { seed: -1 }, { seed: 'x' }];
     for (const options of wrong) {

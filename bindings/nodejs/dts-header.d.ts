@@ -368,10 +368,19 @@ export type ZenTraceFeature = 'result-rows' | 'steps' | 'absent-default' | 'reda
 /** An object by name, wrapped if a name starts with `$`. */
 export type ZenTraceRecord<T> = Record<string, T> | { $literal: Record<string, T> };
 
-export interface ZenGraphTrace {
+export interface ZenTraceBase {
   version: 2;
-  kind: 'graph';
+  /** The version of the engine. */
+  engine: string;
+  /** The instant which counted as now. With `timezone` and `seed` as options it repeats the evaluation. */
+  at: string;
+  timezone: string;
+  seed: string;
   requires?: ZenTraceFeature[];
+}
+
+export interface ZenGraphTrace extends ZenTraceBase {
+  kind: 'graph';
   /** In the order they ran. */
   nodes: ZenTraceNode[];
   steps?: ZenTraceSteps[];
@@ -483,11 +492,8 @@ export interface ZenTraceSteps {
 /** It has `values` if it ran more than once, or never. */
 export type ZenTraceStep = { expr: string } & ({ value: unknown } | { values: unknown[] });
 
-export interface ZenPolicyTrace {
-  version: 2;
+export interface ZenPolicyTrace extends ZenTraceBase {
   kind: 'policy';
-  engine: string;
-  requires?: ZenTraceFeature[];
   /** What no execution had. */
   absent?: ('reads' | 'operands')[];
   executions: ZenTraceExecution[];

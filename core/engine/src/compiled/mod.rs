@@ -43,7 +43,7 @@ impl TryFrom<u32> for Version {
 
 use crate::loader::DynamicLoader;
 use crate::model::{Expression, ExpressionNodeContent};
-use crate::nodes::function::v2::function::Bytecode;
+use crate::nodes::function::v2::quickjs::Bytecode;
 use crate::{EvaluationError, EvaluationOptions, Variable};
 use plan::{Courses, Demand, Walk};
 use program::*;

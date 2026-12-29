@@ -7,6 +7,7 @@ use crate::nodes::function::v2::limits::Limits;
 use crate::nodes::function::v2::listener::{RuntimeEvent, RuntimeListener};
 use crate::nodes::function::v2::module::console::{Console, Log};
 use crate::nodes::function::v2::module::ModuleLoader;
+use crate::nodes::function::v2::quickjs::Bytecode;
 use crate::nodes::function::v2::serde::{JsValue, JsValueWithNodes, Names};
 use rquickjs::prelude::This;
 use rquickjs::promise::{MaybePromise, PromiseState};
@@ -20,7 +21,6 @@ use std::rc::Rc;
 use std::task::Poll;
 use zen_expression::variable::{ToVariable, Variable};
 
-pub(crate) use zen_engine_bytecode::Bytecode;
 pub struct FunctionConfig {
     pub(crate) listeners: Option<Vec<Box<dyn RuntimeListener>>>,
     pub(crate) limited: bool,
@@ -123,7 +123,7 @@ impl Function {
         self.module_loader.add_module(format!("node:{name}"))
     }
 
-    pub async fn register_module(
+    pub(crate) async fn register_module(
         &self,
         name: &str,
         source: &str,

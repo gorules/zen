@@ -9,7 +9,7 @@ use std::sync::Arc;
 /// The bytes never cross the public API. Only this build of QuickJS
 /// produces and consumes them, and the plan outlives every request realm.
 #[derive(Debug)]
-pub struct Bytecode {
+pub(crate) struct Bytecode {
     name: String,
     bytes: Vec<u8>,
 }
@@ -37,12 +37,12 @@ impl Bytecode {
     }
 }
 
-pub struct Heap {
+pub(crate) struct Heap {
     usage: Rc<Usage>,
     kept: Vec<*mut u8>,
 }
 #[derive(Default)]
-pub struct Usage {
+pub(crate) struct Usage {
     pub bytes: Cell<usize>,
     pub limit: Cell<usize>,
     pub keep_freed: Cell<bool>,

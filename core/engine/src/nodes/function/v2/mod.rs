@@ -20,6 +20,8 @@ pub(crate) mod function;
 pub(crate) mod limits;
 pub(crate) mod listener;
 pub(crate) mod module;
+#[allow(unsafe_code)]
+pub(crate) mod quickjs;
 pub(crate) mod serde;
 pub(crate) mod strip;
 

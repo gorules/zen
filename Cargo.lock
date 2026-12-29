@@ -5977,18 +5977,10 @@ dependencies = [
  "tokio",
  "toml",
  "typed-arena",
- "zen-engine-bytecode",
  "zen-expression",
  "zen-tmpl",
  "zen-types",
  "zip",
-]
-
-[[package]]
-name = "zen-engine-bytecode"
-version = "2.1.8"
-dependencies = [
- "rquickjs",
 ]
 
 [[package]]

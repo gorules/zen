@@ -1,5 +1,6 @@
 use crate::nodes::function::sleep::sleep;
 use crate::nodes::function::v2::error::{FunctionError, FunctionResult};
+use crate::nodes::function::v2::quickjs::{Heap, Usage};
 use crate::ZEN_CONFIG;
 use rquickjs::promise::PromiseState;
 use rquickjs::runtime::InterruptHandler;
@@ -11,7 +12,6 @@ use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::task::Poll;
 use std::time::{Duration, Instant};
-use zen_engine_bytecode::{Heap, Usage};
 
 pub(crate) struct Limits {
     time: Cell<Duration>,

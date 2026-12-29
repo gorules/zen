@@ -12,7 +12,6 @@ homepage = "https://gorules.io"
 doctest = false
 
 [dependencies]
-zen-engine-bytecode = { path = "src/compiled/bytecode", version = "2.1.8" }
 ahash = { workspace = true }
 anyhow = { workspace = true }
 base64 = "0.22"

@@ -197,6 +197,20 @@ async fn a_handler_sees_equal_contents_behind_two_names() {
 }
 
 #[tokio::test]
+async fn ends_which_hand_on_the_request_share_its_records() {
+    let ends = [
+        assign("a", true, &[("a", "1")]),
+        assign("w", true, &[("inp.x", "inp.x + 10")]),
+        assign("b", true, &[("b", "2")]),
+    ];
+    for (order, written) in [([0, 1, 2], true), ([0, 2, 1], true), ([1, 0, 2], false)] {
+        let nodes = order.map(|i| ends[i].clone()).to_vec();
+        let seen = |x| json!({"a": 1, "b": 2, "inp": {"x": if written { x + 10 } else { x }}});
+        agrees(decision(nodes, &[("i", "a"), ("i", "w"), ("i", "b")]), seen).await;
+    }
+}
+
+#[tokio::test]
 async fn a_merged_child_result_drops_forwarded_nulls() {
     let edges = [("i", "p"), ("i", "q"), ("p", "o"), ("q", "o")];
     let nodes = json!([

@@ -767,6 +767,8 @@ impl Compiler {
             let edges: Vec<_> = terminals.iter().map(open).collect();
             let join = self.join(&nodes, &shapes, &edges, result, routed);
             self.ends |= edges.len() > 1;
+            let hands_on = |e: &Edge| nodes[e.from.0].hands_on();
+            self.aliased |= edges.len() > 1 && edges.iter().any(hands_on);
             let fresh = edges.len() > 1 || self.slots.references;
             end = Some((edges, Join { fresh, ..join }))
         }

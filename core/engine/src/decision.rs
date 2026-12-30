@@ -1,7 +1,7 @@
 use crate::decision_graph::graph::{DecisionGraph, DecisionGraphConfig, DecisionGraphResponse};
-use crate::engine::{EvaluationOptions, EvaluationSerializedOptions, EvaluationTraceKind};
+use crate::engine::{EvaluationOptions, EvaluationSerializedOptions};
 use crate::loader::{DynamicLoader, NoopLoader};
-use crate::model::GraphContent;
+use crate::model::{DecisionContent, GraphContent};
 use crate::nodes::custom::{DynamicCustomNode, NoopCustomNode};
 use crate::nodes::function::http_handler::DynamicHttpHandler;
 use crate::nodes::NodeHandlerExtensions;
@@ -18,16 +18,13 @@ pub struct Decision {
     loader: DynamicLoader,
     adapter: DynamicCustomNode,
     http_handler: DynamicHttpHandler,
+    version: crate::compiled::Version,
+    programs: crate::compiled::Cache,
 }
 
 impl From<GraphContent> for Decision {
     fn from(value: GraphContent) -> Self {
-        Self {
-            content: value.into(),
-            loader: Arc::new(NoopLoader::default()),
-            adapter: Arc::new(NoopCustomNode::default()),
-            http_handler: None,
-        }
+        Self::from(Arc::new(value))
     }
 }
 
@@ -38,23 +35,33 @@ impl From<Arc<GraphContent>> for Decision {
             loader: Arc::new(NoopLoader::default()),
             adapter: Arc::new(NoopCustomNode::default()),
             http_handler: None,
+            version: Default::default(),
+            programs: Default::default(),
         }
     }
 }
 
 impl Decision {
+    pub fn with_version(mut self, version: crate::compiled::Version) -> Self {
+        self.version = version;
+        self
+    }
+
     pub fn with_loader(mut self, loader: DynamicLoader) -> Self {
         self.loader = loader;
+        self.programs = Default::default();
         self
     }
 
     pub fn with_adapter(mut self, adapter: DynamicCustomNode) -> Self {
         self.adapter = adapter;
+        self.programs = Default::default();
         self
     }
 
     pub fn with_http_handler(mut self, http_handler: DynamicHttpHandler) -> Self {
         self.http_handler = http_handler;
+        self.programs = Default::default();
         self
     }
 
@@ -72,6 +79,15 @@ impl Decision {
         context: Variable,
         options: EvaluationOptions,
     ) -> Result<DecisionGraphResponse, Box<EvaluationError>> {
+        if self.version == crate::compiled::Version::V2 {
+            let content = DecisionContent::Graph(self.content.clone());
+            return self
+                .programs
+                .get("", &content, &self.loader, self.prepare())
+                .await?
+                .evaluate(context, options)
+                .await;
+        }
         let mut decision_graph = DecisionGraph::try_new(DecisionGraphConfig {
             content: self.content.clone(),
             max_depth: options.max_depth,
@@ -99,15 +115,7 @@ impl Decision {
         context: Variable,
         options: EvaluationSerializedOptions,
     ) -> Result<Value, Value> {
-        let response = self
-            .evaluate_with_opts(
-                context,
-                EvaluationOptions {
-                    trace: options.trace != EvaluationTraceKind::None,
-                    max_depth: options.max_depth,
-                },
-            )
-            .await;
+        let response = self.evaluate_with_opts(context, options.into()).await;
 
         match response {
             Ok(ok) => Ok(ok
@@ -117,6 +125,31 @@ impl Decision {
                 .serialize_with_mode(serde_json::value::Serializer, options.trace)
                 .unwrap_or_default()),
         }
+    }
+
+    pub async fn prepare(&self) -> Result<crate::compiled::Program, Box<EvaluationError>> {
+        self.prepare_graph(false).await
+    }
+
+    /// Include instruction locations for the optional trace-v1 steps feature.
+    pub async fn prepare_with_steps(
+        &self,
+    ) -> Result<crate::compiled::Program, Box<EvaluationError>> {
+        self.prepare_graph(true).await
+    }
+
+    async fn prepare_graph(
+        &self,
+        steps: bool,
+    ) -> Result<crate::compiled::Program, Box<EvaluationError>> {
+        crate::compiled::Program::graph(
+            self.content.clone(),
+            self.loader.clone(),
+            self.adapter.clone(),
+            self.http_handler.clone(),
+            steps,
+        )
+        .await
     }
 
     pub fn validate(&self) -> Result<(), DecisionGraphValidationError> {

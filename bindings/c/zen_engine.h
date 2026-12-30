@@ -23,9 +23,18 @@ typedef struct ZenResult_c_char {
   char *details;
 } ZenResult_c_char;
 
+/**
+ * `now` (an RFC 3339 instant), `timezone` (an IANA name) and `seed` are used by engine version 2.
+ * A null pointer, or `has_seed` false, leaves the option out. Text which cannot be read is an
+ * InvalidArgument error.
+ */
 typedef struct ZenEngineEvaluationOptions {
   bool trace;
   uint8_t max_depth;
+  const char *now;
+  const char *timezone;
+  bool has_seed;
+  uint64_t seed;
 } ZenEngineEvaluationOptions;
 
 typedef struct ZenEngineStruct {
@@ -113,6 +122,12 @@ struct ZenEngineStruct *zen_engine_new(void);
  */
 struct ZenResult_ZenEngineStruct zen_engine_new_with_loader_config(struct ZenEngineLoaderConfig config,
                                                                    struct ZenCustomNodeResult (*maybe_custom_node)(const char *request));
+
+/**
+ * Selects the version of a ZenEngine: 1 is the interpreted engine and the default, 2 the compiled
+ * engine. Returns false, and changes nothing, for any other version or a null engine.
+ */
+bool zen_engine_set_version(struct ZenEngineStruct *engine, uint32_t version);
 
 /**
  * Frees the ZenEngine instance reference from the memory

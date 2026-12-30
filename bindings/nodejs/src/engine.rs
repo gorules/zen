@@ -22,11 +22,11 @@ use crate::loader::{DecisionLoader, LoaderTsfn};
 use crate::mt::spawn_worker;
 use crate::safe_result::SafeResult;
 use crate::types::{ZenEngineHandlerRequest, ZenEngineHandlerResponse};
+use zen_engine::compiled::Version;
+use zen_engine::context::{instant_from_millis, parse_instant, parse_timezone};
 use zen_engine::loader::{DynamicLoader, LoaderConfig};
 use zen_engine::model::DecisionContent;
-use zen_engine::{
-    DecisionEngine, EvaluationOptions, EvaluationSerializedOptions, EvaluationTraceKind,
-};
+use zen_engine::{DecisionEngine, EvaluationSerializedOptions, EvaluationTraceKind};
 
 #[napi]
 pub struct ZenEngine {
@@ -87,6 +87,14 @@ pub struct ZenEvaluateOptions {
     pub max_depth: Option<u8>,
     #[napi(ts_type = "boolean | 'string' | 'reference' | 'referenceString'")]
     pub trace: Option<JsEvaluationTraceKind>,
+    /// The instant which counts as now: an RFC 3339 string or epoch milliseconds. Used by engine version 2.
+    #[napi(ts_type = "string | number")]
+    pub now: Option<Either<String, f64>>,
+    /// The IANA time zone of dates without an offset. Used by engine version 2.
+    pub timezone: Option<String>,
+    /// Makes random numbers repeatable. Use a string above 2^53 - 1. Used by engine version 2.
+    #[napi(ts_type = "number | string")]
+    pub seed: Option<Either<f64, String>>,
 }
 
 impl Default for ZenEvaluateOptions {
@@ -94,16 +102,51 @@ impl Default for ZenEvaluateOptions {
         Self {
             max_depth: Some(5),
             trace: Some(JsEvaluationTraceKind::default()),
+            now: None,
+            timezone: None,
+            seed: None,
         }
     }
 }
 
-impl From<ZenEvaluateOptions> for EvaluationSerializedOptions {
-    fn from(value: ZenEvaluateOptions) -> Self {
-        Self {
+const MAX_SAFE_INTEGER: f64 = 9007199254740991.0;
+
+impl TryFrom<ZenEvaluateOptions> for EvaluationSerializedOptions {
+    type Error = napi::Error;
+
+    fn try_from(value: ZenEvaluateOptions) -> napi::Result<Self> {
+        let whole = |n: &f64| n.fract() == 0.0 && n.abs() <= MAX_SAFE_INTEGER;
+        let now = match value.now {
+            None => None,
+            Some(Either::A(text)) => Some(parse_instant(&text).map_err(|e| anyhow!(e))?),
+            Some(Either::B(ms)) if whole(&ms) => {
+                Some(instant_from_millis(ms as i64).map_err(|e| anyhow!(e))?)
+            }
+            Some(Either::B(ms)) => {
+                return Err(anyhow!("invalid now {ms}, expected whole epoch milliseconds").into())
+            }
+        };
+        let timezone = value.timezone.as_deref().map(parse_timezone);
+        let seed = match value.seed {
+            None => None,
+            Some(Either::A(n)) if whole(&n) && n >= 0.0 => Some(n as u64),
+            Some(Either::A(n)) => {
+                return Err(anyhow!(
+                    "invalid seed {n}, expected a whole number from 0 to 2^53 - 1, or a string"
+                )
+                .into())
+            }
+            Some(Either::B(text)) => Some(text.parse().map_err(|_| {
+                anyhow!("invalid seed '{text}', expected a whole number from 0 to 2^64 - 1")
+            })?),
+        };
+        Ok(Self {
             max_depth: value.max_depth.unwrap_or(5),
             trace: value.trace.unwrap_or_default().0,
-        }
+            now,
+            timezone: timezone.transpose().map_err(|e| anyhow!(e))?,
+            seed,
+        })
     }
 }
 
@@ -145,6 +188,10 @@ pub struct ZenEngineOptions {
     #[napi(ts_type = "(request: ZenHttpHandlerRequest) => Promise<ZenHttpHandlerResponse>")]
     pub http_handler:
         Option<Function<'static, ZenHttpHandlerRequest, Promise<ZenHttpHandlerResponse>>>,
+
+    /// 1 is the interpreted engine and the default, 2 the compiled engine.
+    #[napi(ts_type = "1 | 2")]
+    pub version: Option<u32>,
 }
 
 #[napi]
@@ -218,6 +265,10 @@ impl ZenEngine {
         };
 
         let mut decision_engine = DecisionEngine::new(loader, Arc::new(custom_node));
+        if let Some(version) = opts.version {
+            let version = Version::try_from(version).map_err(|e| anyhow!(e))?;
+            decision_engine = decision_engine.with_version(version);
+        }
         if let Some(h) = opts.http_handler {
             let http_tsfn = h
                 .build_threadsafe_function()
@@ -251,27 +302,13 @@ impl ZenEngine {
         opts: Option<ZenEvaluateOptions>,
     ) -> napi::Result<NodeEvalResponse> {
         let graph = self.graph.clone();
-        let result = spawn_worker(|| {
-            let serialized: EvaluationSerializedOptions = opts.unwrap_or_default().into();
-            let mode = serialized.trace;
-            let options = EvaluationOptions {
-                trace: mode != EvaluationTraceKind::None,
-                max_depth: serialized.max_depth,
-            };
-
-            async move {
-                let context = zen_engine::Variable::try_from_value(context).map_err(
-                    |e| serde_json::json!({ "type": "ContextError", "source": e.to_string() }),
-                )?;
-                graph
-                    .evaluate_with_opts(key, context, options)
-                    .await
-                    .map(|response| NodeEvalResponse::build(response, mode))
-                    .map_err(|e| {
-                        e.serialize_with_mode(serde_json::value::Serializer, mode)
-                            .unwrap_or_default()
-                    })
-            }
+        let options: EvaluationSerializedOptions = opts.unwrap_or_default().try_into()?;
+        let result = spawn_worker(move || async move {
+            let context = zen_engine::Variable::try_from_value(context).map_err(
+                |e| serde_json::json!({ "type": "ContextError", "source": e.to_string() }),
+            )?;
+            let result = graph.evaluate_with_opts(key, context, options.into());
+            NodeEvalResponse::build(result.await, options.trace)
         })
         .await
         .map_err(|_| anyhow!("Hook timed out"))?
@@ -342,31 +379,18 @@ impl ZenEngine {
         requests: Vec<EvaluateBatchRequest>,
         opts: Option<ZenEvaluateOptions>,
     ) -> napi::Result<Vec<EvaluateBatchResult>> {
-        let options: EvaluationSerializedOptions = opts.unwrap_or_default().into();
-        let mode = options.trace;
-        let max_depth = options.max_depth;
+        let options: EvaluationSerializedOptions = opts.unwrap_or_default().try_into()?;
 
         let mut handles = Vec::with_capacity(requests.len());
         for req in requests {
             let engine = self.graph.clone();
             let EvaluateBatchRequest { key, context } = req;
             handles.push(spawn_worker(move || async move {
-                let eval_opts = EvaluationOptions {
-                    trace: mode != EvaluationTraceKind::None,
-                    max_depth,
-                };
-
                 let context = zen_engine::Variable::try_from_value(context).map_err(
                     |e| serde_json::json!({ "type": "ContextError", "source": e.to_string() }),
                 )?;
-                engine
-                    .evaluate_with_opts(key, context, eval_opts)
-                    .await
-                    .map(|response| NodeEvalResponse::build(response, mode))
-                    .map_err(|e| {
-                        e.serialize_with_mode(serde_json::value::Serializer, mode)
-                            .unwrap_or_default()
-                    })
+                let result = engine.evaluate_with_opts(key, context, options.into());
+                NodeEvalResponse::build(result.await, options.trace)
             }));
         }
 

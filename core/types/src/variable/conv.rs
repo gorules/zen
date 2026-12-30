@@ -3,8 +3,6 @@ use crate::variable::Variable;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::FromPrimitive;
 use serde_json::{Number, Value};
-#[cfg(not(feature = "arbitrary_precision"))]
-use std::str::FromStr;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -14,7 +12,7 @@ pub enum VariableConversionError {
 }
 
 impl Variable {
-    fn decimal_from_number(n: &Number) -> Option<Decimal> {
+    pub(crate) fn decimal_from_number(n: &Number) -> Option<Decimal> {
         #[cfg(feature = "arbitrary_precision")]
         {
             Decimal::from_str_exact(n.as_str())
@@ -155,17 +153,7 @@ impl From<Variable> for Value {
             Variable::Null => Value::Null,
             Variable::Bool(b) => Value::Bool(b),
             Variable::Number(n) => {
-                #[cfg(feature = "arbitrary_precision")]
-                {
-                    Value::Number(Number::from_string_unchecked(n.normalize().to_string()))
-                }
-                #[cfg(not(feature = "arbitrary_precision"))]
-                {
-                    Value::Number(
-                        Number::from_str(n.normalize().to_string().as_str())
-                            .expect("Allowed number"),
-                    )
-                }
+                Value::Number(n.normalize().to_string().parse().expect("Allowed number"))
             }
             Variable::String(s) => Value::String(s.to_string()),
             Variable::Array(arr) => {

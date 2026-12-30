@@ -1,4 +1,3 @@
-use crate::vm::date::utc_now;
 use crate::vm::error::{VMError, VMResult};
 use chrono::{DateTime, Datelike, Days, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Weekday};
 use once_cell::sync::Lazy;
@@ -12,9 +11,12 @@ static TIME_HMS: &str = "%H:%M:%S";
 static TIME_HM: &str = "%H:%M";
 static TIME_H: &str = "%H";
 
-pub(crate) fn date_time(str: &str) -> VMResult<NaiveDateTime> {
+pub(crate) fn date_time(
+    str: &str,
+    now: impl FnOnce() -> DateTime<chrono::Utc>,
+) -> VMResult<NaiveDateTime> {
     if str == "now" {
-        return Ok(utc_now().naive_utc());
+        return Ok(now().naive_utc());
     }
 
     NaiveDateTime::parse_from_str(str, DATE_TIME)
@@ -25,11 +27,9 @@ pub(crate) fn date_time(str: &str) -> VMResult<NaiveDateTime> {
         })
 }
 
-pub(crate) fn time(str: &str) -> VMResult<NaiveTime> {
-    let now = utc_now();
-
+pub(crate) fn time(str: &str, now: impl FnOnce() -> DateTime<chrono::Utc>) -> VMResult<NaiveTime> {
     if str == "now" {
-        return Ok(now.naive_utc().time());
+        return Ok(now().naive_utc().time());
     }
 
     return NaiveTime::parse_from_str(str, DATE_TIME)

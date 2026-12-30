@@ -1,0 +1,293 @@
+use super::{Cell, Kinds};
+use crate::decision_graph::cleaner::ZEN_RESERVED_PROPERTIES;
+use crate::Variable;
+use rust_decimal::Decimal;
+use std::fmt::Write;
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct Json {
+    text: String,
+    /// The records and lists which are being written. One of them inside
+    /// itself has no end.
+    open: Vec<zen_types::view::Address>,
+}
+
+impl std::ops::Deref for Json {
+    type Target = String;
+    fn deref(&self) -> &String {
+        &self.text
+    }
+}
+impl std::ops::DerefMut for Json {
+    fn deref_mut(&mut self) -> &mut String {
+        &mut self.text
+    }
+}
+
+impl Json {
+    pub fn escape(key: &str) -> String {
+        key.replace('~', "~0").replace('/', "~1")
+    }
+    pub fn path(name: &str) -> String {
+        format!("/{}", Self::escape(name).replace('.', "/"))
+    }
+    pub fn quoted(text: &str) -> Box<str> {
+        let mut json = Self::default();
+        json.string(text);
+        json.text.into()
+    }
+    pub fn item(&mut self) -> &mut Self {
+        if !matches!(self.text.as_bytes().last(), None | Some(b'[' | b'{')) {
+            self.text.push(',')
+        }
+        self
+    }
+    pub fn key(&mut self, key: &str) -> &mut Self {
+        self.item().string(key);
+        self.text.push(':');
+        self
+    }
+    pub fn string(&mut self, text: &str) {
+        self.text.push('"');
+        let escaped = |b: u8| (b < 0x20) | (b == b'"') | (b == b'\\');
+        let any = text.bytes().fold(false, |any, b| any | escaped(b));
+        let mut from = 0;
+        for (i, b) in text.bytes().enumerate().filter(|_| any) {
+            if !escaped(b) {
+                continue;
+            }
+            self.text.push_str(&text[from..i]);
+            from = i + 1;
+            match b {
+                b'"' => self.text.push_str("\\\""),
+                b'\\' => self.text.push_str("\\\\"),
+                0x08 => self.text.push_str("\\b"),
+                b'\t' => self.text.push_str("\\t"),
+                b'\n' => self.text.push_str("\\n"),
+                0x0c => self.text.push_str("\\f"),
+                b'\r' => self.text.push_str("\\r"),
+                _ => write!(self.text, "\\u{b:04x}").expect("text"),
+            }
+        }
+        self.text.push_str(&text[from..]);
+        self.text.push('"');
+    }
+    pub fn integer(&mut self, n: u64) {
+        self.digits(n, 0)
+    }
+    pub fn integers(&mut self, items: impl IntoIterator<Item = usize>) {
+        self.list(items, |json, n| json.integer(n as u64))
+    }
+    fn digits(&mut self, mut n: u64, scale: usize) {
+        let mut buffer = [0; 56];
+        let mut at = buffer.len();
+        let mut count = 0;
+        while n > 0 || count <= scale {
+            if scale > 0 && count == scale {
+                at -= 1;
+                buffer[at] = b'.'
+            }
+            at -= 1;
+            buffer[at] = b'0' + (n % 10) as u8;
+            n /= 10;
+            count += 1
+        }
+        self.text
+            .extend(buffer[at..].iter().map(|&b| char::from(b)))
+    }
+    fn number(&mut self, n: Decimal) {
+        let mut scale = n.scale() as usize;
+        match u64::try_from(n.mantissa().unsigned_abs()) {
+            Ok(0) => self.text.push('0'),
+            Ok(mut digits) if cfg!(feature = "arbitrary_precision") || scale == 0 => {
+                while scale > 0 && digits % 10 == 0 {
+                    digits /= 10;
+                    scale -= 1
+                }
+                if n.is_sign_negative() {
+                    self.text.push('-')
+                }
+                self.digits(digits, scale)
+            }
+            _ => match serde_json::to_string(&Variable::Number(n)) {
+                Ok(text) => self.text.push_str(&text),
+                Err(_) => self.text.push_str("null"),
+            },
+        }
+    }
+
+    pub fn list<T>(
+        &mut self,
+        items: impl IntoIterator<Item = T>,
+        mut write: impl FnMut(&mut Self, T),
+    ) {
+        self.text.push('[');
+        for item in items {
+            write(self.item(), item)
+        }
+        self.text.push(']')
+    }
+    pub fn encoded(&mut self, v: &Cell) {
+        match v {
+            Cell::Missing | Cell::Null => self.text.push_str("null"),
+            Cell::Bool(b) => self.text.push_str(if *b { "true" } else { "false" }),
+            Cell::Number(n) => self.number(*n),
+            Cell::Text(text) => self.string(text),
+            Cell::String(text) => self.string(text),
+            Cell::Dynamic(d) => self.string(&d.to_string()),
+            v => self.nested(v),
+        }
+    }
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
+    fn nested(&mut self, v: &Cell) {
+        let place = v.address();
+        if place.is_some_and(|place| self.open.contains(&place)) {
+            return self.push_str("null");
+        }
+        self.open.extend(place);
+        if let Some(len) = v.list_len() {
+            self.list(0..len, |json, i| json.encoded(&v.element(i)))
+        } else {
+            let fields = v.entries();
+            let fields = fields.iter().map(|(k, v)| (k.as_str(), v));
+            self.record(fields, Self::encoded)
+        }
+        self.open
+            .truncate(self.open.len() - usize::from(place.is_some()))
+    }
+    /// An object with any names, which must not read as markers. The history
+    /// is left out, as no result keeps it.
+    pub fn record<'k, V>(
+        &mut self,
+        fields: impl Iterator<Item = (&'k str, V)> + Clone,
+        mut write: impl FnMut(&mut Self, V),
+    ) {
+        let fields = fields.filter(|(k, _)| !ZEN_RESERVED_PROPERTIES.contains(k));
+        let literal = fields.clone().any(|(k, _)| k.starts_with('$'));
+        if literal {
+            self.text.push_str("{\"$literal\":")
+        }
+        self.text.push('{');
+        for (k, v) in fields {
+            write(self.key(k), v)
+        }
+        self.text.push_str(if literal { "}}" } else { "}" })
+    }
+    pub fn change(&mut self, from: &Cell, to: &Cell) -> bool {
+        if !from.is_record() || !to.is_record() {
+            let changed = !from.equals(to);
+            if changed {
+                self.encoded(to)
+            }
+            return changed;
+        }
+        let shorter = to.any_field(|k, v| {
+            v.kind().has(Kinds::NESTED) || {
+                let prior = from.field(k);
+                !matches!(prior, Cell::Missing) && prior.equals(v)
+            }
+        });
+        if shorter || !to.any_field(|_, _| true) {
+            let mut delta = Delta::new(self);
+            delta.record(from, to);
+            return delta.finish();
+        }
+        self.encoded(to);
+        true
+    }
+}
+
+pub(super) struct Delta<'j> {
+    json: &'j mut Json,
+    start: usize,
+    set: usize,
+    path: String,
+    deleted: Vec<String>,
+}
+impl<'j> Delta<'j> {
+    pub fn new(json: &'j mut Json) -> Self {
+        let start = json.len();
+        json.push_str("{\"$set\":{");
+        Self {
+            set: json.len(),
+            json,
+            start,
+            path: String::new(),
+            deleted: vec![],
+        }
+    }
+    pub fn field(&mut self, key: &str, from: &Cell, to: &Cell) {
+        if ZEN_RESERVED_PROPERTIES.contains(&key) {
+            return;
+        }
+        let depth = self.path.len();
+        self.path.push('/');
+        if key.contains(['~', '/']) {
+            self.path.push_str(&Json::escape(key))
+        } else {
+            self.path.push_str(key)
+        }
+        match (from, to) {
+            (Cell::Missing, Cell::Missing) => {}
+            (_, Cell::Missing) => self.deleted.push(self.path.clone()),
+            (Cell::Missing, to) if to.is_record() && to.entries().len() == 1 => {
+                self.record(&Cell::EmptyRecord, to)
+            }
+            (Cell::Missing, to) => self.write(to),
+            _ => self.value(from, to),
+        }
+        self.path.truncate(depth)
+    }
+    fn write(&mut self, v: &Cell) {
+        self.json.key(&self.path).encoded(v)
+    }
+    fn value(&mut self, from: &Cell, to: &Cell) {
+        if from.is_record() && to.is_record() {
+            return self.record(from, to);
+        }
+        if let (Some(a), Some(b)) = (from.list_len(), to.list_len()) {
+            if a == b {
+                return self.items(a, from, to);
+            }
+        }
+        if !from.equals(to) {
+            self.write(to)
+        }
+    }
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
+    fn items(&mut self, len: usize, from: &Cell, to: &Cell) {
+        let depth = self.path.len();
+        for i in 0..len {
+            write!(self.path, "/{i}").expect("text");
+            self.value(&from.element(i), &to.element(i));
+            self.path.truncate(depth)
+        }
+    }
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
+    fn record(&mut self, from: &Cell, to: &Cell) {
+        if from.same_source(to) {
+            return;
+        }
+        let pairs = from.pairs(to);
+        let missing = |v: &Cell| matches!(v, Cell::Missing);
+        let gone = pairs.iter().filter(|p| missing(&p.2));
+        for (k, v, w) in gone.chain(pairs.iter().filter(|p| !missing(&p.2))) {
+            self.field(k, v, w)
+        }
+    }
+    pub fn finish(self) -> bool {
+        let Self { json, deleted, .. } = self;
+        let set = json.len() > self.set;
+        if set {
+            json.push('}')
+        } else {
+            json.truncate(self.start + 1)
+        }
+        if !deleted.is_empty() {
+            json.key("$delete")
+                .list(&deleted, |json, path| json.string(path))
+        }
+        json.push('}');
+        set || !deleted.is_empty()
+    }
+}

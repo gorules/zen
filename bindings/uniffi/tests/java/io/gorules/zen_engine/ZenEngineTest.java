@@ -169,6 +169,21 @@ class ZenEngineTest {
     }
 
     @Test
+    void responseWithoutTraceDocument() {
+        assertNull(new ZenEngineResponse("1ms", new JsonBuffer("{}"), null).traceDocument());
+    }
+
+    @Test
+    void versionTwo() throws Exception {
+        try (var engine = ZenEngine.withVersion(2, new ZenLoader.Filesystem(testDataRoot().toString()), null)) {
+            var options = new ZenEvaluateOptions((byte) 5, true, "2025-08-19T23:30:00Z", "Europe/Berlin", 7L);
+            var response = engine.evaluate("clock.json", new JsonBuffer("{}"), options).get();
+            assertEquals("2025-08-20 01:30", json(response.result()).get("at").asText());
+            assertEquals(2, json(response.traceDocument()).get("version").asInt());
+        }
+    }
+
+    @Test
     void expressionGraph() throws Exception {
         try (var engine = new ZenEngine(new ZenLoader.Filesystem(testDataRoot().toString()), null)) {
             var context = new JsonBuffer("{\"numbers\":[1,5,15,25],\"firstName\":\"John\",\"lastName\":\"Doe\"}");

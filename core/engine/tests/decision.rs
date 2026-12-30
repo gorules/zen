@@ -124,6 +124,33 @@ async fn typescript_function_node_is_stripped_and_evaluated() {
 
 #[tokio::test]
 #[cfg_attr(miri, ignore)]
+async fn function_result_without_an_end_fails() {
+    let bodies = [
+        "const o = {}; o.o = o; return o",
+        "const o = []; o.push({ o }); return o",
+        "const o = {}; o.o = Promise.resolve(o); return o",
+        "const o = {}; o.o = o; return (await import('zen')).default.evaluate('sub', o)",
+        "let o = {}; for (let i = 0; i < 2e5; i++) o = { o }; return o",
+    ];
+    for body in bodies {
+        let source = format!("export const handler = async () => {{ {body} }};");
+        let content = serde_json::from_value(json!({
+            "nodes": [
+                { "id": "in", "name": "in", "type": "inputNode" },
+                { "id": "fn", "name": "fn", "type": "functionNode", "content": { "source": source } }
+            ],
+            "edges": [{ "id": "e1", "sourceId": "in", "targetId": "fn" }]
+        }))
+        .unwrap();
+        let decision = Decision::from(Arc::new(content));
+        let error = decision.evaluate(json!({}).into()).await.unwrap_err();
+        let error = format!("{error:?}");
+        assert!(error.contains("nested too deeply"), "{body}: {error}");
+    }
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
 async fn typescript_enum_function_node_is_transformed_and_evaluated() {
     let content = serde_json::from_value(json!({
         "nodes": [

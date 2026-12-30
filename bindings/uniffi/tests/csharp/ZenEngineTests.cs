@@ -164,6 +164,16 @@ public class ZenEngineTests
     }
 
     [Fact]
+    public async Task VersionTwo()
+    {
+        using var engine = ZenEngine.WithVersion(2, new ZenLoader.Filesystem(TestDataRoot()));
+        var options = new ZenEvaluateOptions(5, true, "2025-08-19T23:30:00Z", "Europe/Berlin", 7);
+        var response = await engine.Evaluate("clock.json", new JsonBuffer("{}"), options);
+        Assert.Equal("2025-08-20 01:30", Json(response.Result)["at"]!.GetValue<string>());
+        Assert.Equal(2, Json(response.TraceDocument!)["version"]!.GetValue<int>());
+    }
+
+    [Fact]
     public async Task ExpressionGraph()
     {
         using var engine = new ZenEngine(new ZenLoader.Filesystem(TestDataRoot()));

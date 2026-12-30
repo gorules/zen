@@ -8,3 +8,4 @@ pub mod rcvalue;
 pub mod symbol;
 pub mod variable;
 pub mod variable_type;
+pub mod view;

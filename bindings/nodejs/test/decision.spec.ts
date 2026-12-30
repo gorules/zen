@@ -4,7 +4,7 @@ import {
   evaluateUnaryExpression,
   renderTemplate,
   evaluateExpressionSync,
-  evaluateUnaryExpressionSync, renderTemplateSync, ZenDecisionContent,
+  evaluateUnaryExpressionSync, renderTemplateSync, ZenDecisionContent, ZenTrace,
 } from '../index';
 import fs from 'fs/promises';
 import path from 'path';
@@ -126,10 +126,10 @@ describe('ZenEngine', () => {
     const graphsRoot = path.join(testDataRoot, 'graphs');
     const loader = async (key: string) => fs.readFile(path.join(graphsRoot, key));
 
-    const engine = new ZenEngine({ loader });
+    const engines = [1, 2].map((version) => new ZenEngine({ loader, version: version as 1 | 2 }));
 
     const entries = await fs.readdir(graphsRoot);
-    for (const entry of entries) {
+    for (const [engine, entry] of engines.flatMap((engine) => entries.map((entry) => [engine, entry] as const))) {
       if (!entry.endsWith('.json')) continue;
 
       const fileContents = await fs.readFile(path.join(graphsRoot, entry));
@@ -152,6 +152,111 @@ describe('ZenEngine', () => {
     }
 
   });
+});
+
+describe('Engine version 2', () => {
+  const engine = new ZenEngine({ loader, version: 2 });
+  const traceOf = ({ trace }: { trace?: unknown }) => trace as ZenTrace;
+
+  it('Uses the given clock, time zone and seed', async () => {
+    const now = '2025-08-19T23:30:00Z';
+    const options = { now, timezone: 'Europe/Berlin', seed: 7 };
+    const decision = await engine.getDecision('clock.json');
+    const [first] = await engine.evaluateBatch([{ key: 'clock.json', context: {} }], options);
+    assert.ok(first.success);
+
+    expect(first.data.result.at).toEqual('2025-08-20 01:30');
+    for (const same of [options, { ...options, now: Date.parse(now), seed: '7' }]) {
+      expect((await engine.evaluate('clock.json', {}, same)).result).toEqual(first.data.result);
+      expect((await decision.evaluate({}, same)).result).toEqual(first.data.result);
+    }
+    const other = await engine.evaluate('clock.json', {}, { ...options, seed: '18446744073709551615' });
+    expect(other.result.draw).not.toEqual(first.data.result.draw);
+  });
+
+  it('Says in the trace how to repeat the evaluation', async () => {
+    const { result, trace } = await engine.evaluate('clock.json', {}, { trace: true });
+    const { at, timezone, seed } = traceOf({ trace });
+    expect((await engine.evaluate('clock.json', {}, { now: at, timezone, seed })).result).toEqual(result);
+  });
+
+  it('Refuses options it cannot read', async () => {
+    const wrong = [{ now: 'today' }, { now: 1.5 }, { now: 1e15 }, { timezone: 'Mars' }, { seed: -1 }, { seed: 'x' }];
+    for (const options of wrong) {
+      await expect(engine.evaluate('clock.json', {}, options)).rejects.toThrow(/invalid (now|timezone|seed)/);
+    }
+    expect(() => new ZenEngine({ version: 3 as 2 })).toThrow('unknown engine version 3, expected 1 or 2');
+  });
+
+  it('Writes the trace as an object or as text', async () => {
+    const trace = traceOf(await engine.evaluate('table.json', { input: 12 }, { trace: true }));
+    assert.ok(trace.kind === 'graph');
+    expect(trace.version).toEqual(2);
+    expect(trace.nodes.find((node) => node.type === 'table')).toMatchObject({ rule: { index: 0 } });
+
+    const text = await engine.evaluate('table.json', { input: 12 }, { trace: 'string' });
+    expect(JSON.parse(String(text.trace))).toMatchObject({ version: 2, kind: 'graph' });
+    expect((await engine.evaluate('table.json', { input: 12 })).trace).toBeUndefined();
+  });
+});
+
+const graphOf = (expressions: Record<string, string>) => {
+  const position = { x: 0, y: 0 };
+  const entries = Object.entries(expressions).map(([key, value]) => ({ id: key, key, value }));
+  return Buffer.from(JSON.stringify({
+    nodes: [
+      { id: 'in', name: 'in', type: 'inputNode', position },
+      { id: 'node', name: 'node', type: 'expressionNode', position, content: { expressions: entries } },
+    ],
+    edges: [{ id: 'edge', type: 'edge', sourceId: 'in', targetId: 'node' }],
+  }));
+};
+
+it.each([1, 2] as const)('Returns numbers above 63 bits on version %i', async (version) => {
+  const content = graphOf({
+    safe: '9007199254740991',
+    whole: '9223372036854775807',
+    large: '12345678901234567890',
+    huge: '123456789012345678901234',
+    below: '-12345678901234567890',
+    part: '12345678901234567890.5',
+  });
+  const engine = new ZenEngine({ loader: async () => content, version });
+  const same = { safe: 9007199254740991, whole: 9223372036854775807, part: 12345678901234567890.5 };
+  const exact = {
+    ...same,
+    large: '12345678901234567890',
+    huge: '123456789012345678901234',
+    below: '-12345678901234567890',
+  };
+  const rounded = { ...same, large: 12345678901234567890, huge: 1.2345678901234568e23, below: -12345678901234567890 };
+  const decisions = [engine.createDecision(content), await engine.getDecision('any')];
+  for (const trace of [false, true, 'string', 'reference', 'referenceString'] as const) {
+    const responses = [await engine.evaluate('any', {}, { trace })];
+    expect(responses[0]?.result).toEqual(rounded);
+    for (const decision of decisions) {
+      const response = await decision.evaluate({}, { trace });
+      expect(response.result).toEqual(exact);
+      responses.push(response);
+    }
+    for (const response of responses) {
+      const text = JSON.stringify(response.trace ?? '');
+      expect(text).toEqual(trace ? expect.stringContaining('huge') : '""');
+      if (trace === 'reference') expect(text).toContain('"12345678901234567890"');
+    }
+  }
+});
+
+it.each([1, 2] as const)('Returns separate objects from a decision on version %i', async (version) => {
+  const content = graphOf({ z: 'obj', a: 'obj' });
+  const engine = new ZenEngine({ loader: async () => content, version });
+  for (const decision of [engine.createDecision(content), await engine.getDecision('any')]) {
+    const { result, trace } = await decision.evaluate({ obj: { q: 1 } }, { trace: true });
+    const before = JSON.stringify(trace);
+    result.z.q = 99;
+    expect(result).toEqual({ z: { q: 99 }, a: { q: 1 } });
+    expect(JSON.stringify(trace)).toEqual(before);
+  }
 });
 
 describe('Expressions', () => {

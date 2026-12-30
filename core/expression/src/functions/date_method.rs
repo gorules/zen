@@ -190,7 +190,7 @@ mod imp {
         CompositeFunction, FunctionDefinition, FunctionSignature, StaticFunction,
     };
     use crate::variable::VariableType as VT;
-    use crate::vm::date::{Duration, DurationUnit};
+    use crate::vm::date::{system_timezone, utc_now, Duration, DurationUnit};
     use crate::vm::VmDate;
     use crate::Variable as V;
     use anyhow::{anyhow, Context};
@@ -265,8 +265,8 @@ mod imp {
         let this = args.dynamic::<VmDate>(0)?;
         let format = args.ostr(1)?;
 
-        let formatted = this.format(format);
-        Ok(V::String((formatted).into()))
+        let formatted = this.format(format).context("Invalid date format")?;
+        Ok(V::String(formatted.into()))
     }
 
     pub fn start_of(args: Arguments) -> anyhow::Result<V> {
@@ -287,7 +287,7 @@ mod imp {
 
     pub fn diff(args: Arguments) -> anyhow::Result<V> {
         let this = args.dynamic::<VmDate>(0)?;
-        let date_time = VmDate::new(args.var(1)?.clone(), None);
+        let date_time = VmDate::new_at(args.var(1)?.clone(), None, utc_now);
         let maybe_unit = __internal_extract_duration_unit_opt(&args, 2)?;
 
         let var = match this
@@ -323,7 +323,7 @@ mod imp {
             ],
             implementation: Rc::new(move |args: Arguments| -> anyhow::Result<V> {
                 let this = args.dynamic::<VmDate>(0)?;
-                let date_time = VmDate::new(args.var(1)?.clone(), None);
+                let date_time = VmDate::new_at(args.var(1)?.clone(), None, utc_now);
                 let maybe_unit = __internal_extract_duration_unit_opt(&args, 2)?;
 
                 let check = match op {
@@ -391,15 +391,18 @@ mod imp {
                     GetterOperation::Timestamp => V::Number(dt.timestamp_millis().into()),
                     // Boolean
                     GetterOperation::IsValid => V::Bool(true),
-                    GetterOperation::IsYesterday => {
-                        V::Bool(this.is_same(&VmDate::yesterday(), Some(DurationUnit::Day)))
-                    }
-                    GetterOperation::IsToday => {
-                        V::Bool(this.is_same(&VmDate::now(), Some(DurationUnit::Day)))
-                    }
-                    GetterOperation::IsTomorrow => {
-                        V::Bool(this.is_same(&VmDate::tomorrow(), Some(DurationUnit::Day)))
-                    }
+                    GetterOperation::IsYesterday => V::Bool(this.is_same(
+                        &VmDate::at(utc_now(), system_timezone()).sub(Duration::day()),
+                        Some(DurationUnit::Day),
+                    )),
+                    GetterOperation::IsToday => V::Bool(this.is_same(
+                        &VmDate::at(utc_now(), system_timezone()),
+                        Some(DurationUnit::Day),
+                    )),
+                    GetterOperation::IsTomorrow => V::Bool(this.is_same(
+                        &VmDate::at(utc_now(), system_timezone()).add(Duration::day()),
+                        Some(DurationUnit::Day),
+                    )),
                     GetterOperation::IsLeapYear => V::Bool(dt.date_naive().leap_year()),
                     // String
                     GetterOperation::OffsetName => V::String((dt.timezone().name()).into()),

@@ -10,4 +10,7 @@ mod lexer;
 
 pub use error::LexerError;
 pub use lexer::{LenientTokens, Lexer};
-pub use token::*;
+pub use token::{
+    ArithmeticOperator, Bracket, ComparisonOperator, Identifier, LogicalOperator, Operator,
+    QuotationMark, TemplateString, Token, TokenKind,
+};

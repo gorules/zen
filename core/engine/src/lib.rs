@@ -118,11 +118,12 @@
 //! }
 //! ```
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![deny(clippy::unwrap_used)]
 #![allow(clippy::module_inception)]
 
 mod analysis;
+pub mod compiled;
 mod config;
 mod decision;
 mod decision_graph;
@@ -146,4 +147,5 @@ pub use engine::{
 };
 pub use error::{CompileFailure, ContentKindError, EvaluationError};
 pub use workspace::Workspace;
+pub use zen_expression::context;
 pub use zen_expression::Variable;

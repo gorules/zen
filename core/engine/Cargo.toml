@@ -17,7 +17,8 @@ anyhow = { workspace = true }
 base64 = "0.22"
 thiserror = { workspace = true }
 petgraph = { workspace = true }
-serde_json = { workspace = true, features = [] }
+recursive = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value", "unbounded_depth"] }
 serde = { workspace = true, features = ["derive", "rc"] }
 serde_path_to_error = "0.1"
 strum = { workspace = true, features = ["derive"] }
@@ -26,6 +27,7 @@ json_dotpath = { workspace = true }
 rust_decimal = { workspace = true, features = ["maths-nopanic"] }
 fixedbitset = "0.5"
 tokio = { workspace = true, features = ["sync", "time"] }
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 rquickjs = { version = "0.10", features = ["macro", "loader", "rust-alloc", "futures", "either", "properties"] }
 zen-types = { path = "../types", version = "2.1.8" }
 zen-expression = { path = "../expression", version = "2.1.8" }
@@ -39,7 +41,10 @@ swc_ts_fast_strip = "53.0.0"
 swc_common = "23"
 swc_ecma_parser = "41"
 swc_ecma_ast = "25"
+swc_ecma_visit = "25"
+swc_ecma_transforms_base = "44"
 typed-arena = "2"
+smallvec = { version = "1", features = ["union"] }
 self_cell = "1"
 
 [dev-dependencies]
@@ -69,3 +74,6 @@ name = "engine"
 default = []
 bindgen = ["rquickjs/bindgen"]
 arbitrary_precision = ["serde_json/arbitrary_precision", "zen-expression/arbitrary_precision", "zen-types/arbitrary_precision", "zen-tmpl/arbitrary_precision"]
+[[bench]]
+harness = false
+name = "compiled"

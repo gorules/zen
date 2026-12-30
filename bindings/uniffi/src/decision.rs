@@ -27,7 +27,7 @@ impl ZenDecision {
         context: JsonBuffer,
         options: Option<ZenEvaluateOptions>,
     ) -> Result<ZenEngineResponse, ZenError> {
-        let options = options.unwrap_or_default();
+        let options = options.unwrap_or_default().try_into()?;
         let context: Value = context.try_into()?;
 
         let decision = self.decision.clone();
@@ -39,7 +39,7 @@ impl ZenDecision {
                 let context = zen_engine::Variable::try_from_value(context)
                     .map_err(|e| ZenError::ValidationError(e.to_string()))?;
                 decision
-                    .evaluate_with_opts(context, options.into())
+                    .evaluate_with_opts(context, options)
                     .await
                     .map(|response| ZenEngineResponse::try_from(response))
                     .map_err(|err| {

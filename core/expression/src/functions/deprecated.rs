@@ -115,13 +115,17 @@ impl From<&DeprecatedFunction> for Rc<dyn FunctionDefinition> {
 }
 
 mod imp {
-    use super::*;
-    use crate::vm::date::DynamicVariableExt;
+    use super::{
+        anyhow, date_time, date_time_end_of, date_time_start_of, time, Arguments, Context,
+        Datelike, NaiveDateTime, Timelike, ToPrimitive, V,
+    };
+    use crate::vm::date::{utc_now, DynamicVariableExt};
     use crate::vm::helpers::DateUnit;
     use crate::vm::VMError;
     use zen_types::variable::Variable;
 
-    fn __internal_convert_datetime(timestamp: &V) -> anyhow::Result<NaiveDateTime> {
+    fn datetime(args: &Arguments) -> anyhow::Result<NaiveDateTime> {
+        let timestamp = args.var(0)?;
         let instant = match timestamp {
             Variable::Dynamic(d) => d
                 .as_date()
@@ -130,7 +134,7 @@ mod imp {
             _ => None,
         };
         match (timestamp.as_str(), timestamp) {
-            (Some(text), _) => date_time(text).or_else(|error| instant.ok_or(error)),
+            (Some(text), _) => date_time(text, utc_now).or_else(|error| instant.ok_or(error)),
             (None, Variable::Dynamic(_)) => instant.ok_or_else(|| VMError::OpcodeErr {
                 opcode: "DateManipulation".into(),
                 message: "Invalid date".into(),
@@ -159,7 +163,7 @@ mod imp {
 
         let ts = match a {
             V::String(a) => {
-                let dt = date_time(a.as_ref())?;
+                let dt = date_time(a.as_ref(), utc_now)?;
                 #[allow(deprecated)]
                 dt.timestamp()
             }
@@ -167,7 +171,7 @@ mod imp {
             _ =>
             {
                 #[allow(deprecated)]
-                __internal_convert_datetime(a)
+                datetime(&args)
                     .map_err(|_| anyhow!("Unsupported type for date function"))?
                     .timestamp()
             }
@@ -181,12 +185,10 @@ mod imp {
 
         let ts = match (a, a.as_str()) {
             (V::Number(a), _) => a.to_u32().context("Number overflow")?,
-            (V::String(_), Some(text)) => time(text)?.num_seconds_from_midnight(),
-            (V::Dynamic(_), text) => match text.map(time) {
+            (V::String(_), Some(text)) => time(text, utc_now)?.num_seconds_from_midnight(),
+            (V::Dynamic(_), text) => match text.map(|t| time(t, utc_now)) {
                 Some(Ok(time)) => time.num_seconds_from_midnight(),
-                _ => __internal_convert_datetime(a)?
-                    .time()
-                    .num_seconds_from_midnight(),
+                _ => datetime(&args)?.time().num_seconds_from_midnight(),
             },
             _ => return Err(anyhow!("Unsupported type for time function")),
         };
@@ -207,64 +209,54 @@ mod imp {
     }
 
     pub fn year(args: Arguments) -> anyhow::Result<V> {
-        let timestamp = args.var(0)?;
-        let time = __internal_convert_datetime(&timestamp)?;
+        let time = datetime(&args)?;
         Ok(V::Number(time.year().into()))
     }
 
     pub fn day_of_week(args: Arguments) -> anyhow::Result<V> {
-        let timestamp = args.var(0)?;
-        let time = __internal_convert_datetime(&timestamp)?;
+        let time = datetime(&args)?;
         Ok(V::Number(time.weekday().number_from_monday().into()))
     }
 
     pub fn day_of_month(args: Arguments) -> anyhow::Result<V> {
-        let timestamp = args.var(0)?;
-        let time = __internal_convert_datetime(&timestamp)?;
+        let time = datetime(&args)?;
         Ok(V::Number(time.day().into()))
     }
 
     pub fn day_of_year(args: Arguments) -> anyhow::Result<V> {
-        let timestamp = args.var(0)?;
-        let time = __internal_convert_datetime(&timestamp)?;
+        let time = datetime(&args)?;
         Ok(V::Number(time.ordinal().into()))
     }
 
     pub fn week_of_year(args: Arguments) -> anyhow::Result<V> {
-        let timestamp = args.var(0)?;
-        let time = __internal_convert_datetime(&timestamp)?;
+        let time = datetime(&args)?;
         Ok(V::Number(time.iso_week().week().into()))
     }
 
     pub fn month_of_year(args: Arguments) -> anyhow::Result<V> {
-        let timestamp = args.var(0)?;
-        let time = __internal_convert_datetime(&timestamp)?;
+        let time = datetime(&args)?;
         Ok(V::Number(time.month().into()))
     }
 
     pub fn month_string(args: Arguments) -> anyhow::Result<V> {
-        let timestamp = args.var(0)?;
-        let time = __internal_convert_datetime(&timestamp)?;
+        let time = datetime(&args)?;
         Ok(V::String((time.format("%b").to_string()).into()))
     }
 
     pub fn weekday_string(args: Arguments) -> anyhow::Result<V> {
-        let timestamp = args.var(0)?;
-        let time = __internal_convert_datetime(&timestamp)?;
+        let time = datetime(&args)?;
         Ok(V::String((time.weekday().to_string()).into()))
     }
 
     pub fn date_string(args: Arguments) -> anyhow::Result<V> {
-        let timestamp = args.var(0)?;
-        let time = __internal_convert_datetime(&timestamp)?;
+        let time = datetime(&args)?;
         Ok(V::String((time.to_string()).into()))
     }
 
     pub fn start_of(args: Arguments) -> anyhow::Result<V> {
-        let timestamp = args.var(0)?;
         let unit_name = args.str(1)?;
 
-        let datetime = __internal_convert_datetime(&timestamp)?;
+        let datetime = datetime(&args)?;
         let unit = DateUnit::try_from(unit_name).context("Invalid date unit")?;
 
         let result =
@@ -275,10 +267,9 @@ mod imp {
     }
 
     pub fn end_of(args: Arguments) -> anyhow::Result<V> {
-        let timestamp = args.var(0)?;
         let unit_name = args.str(1)?;
 
-        let datetime = __internal_convert_datetime(&timestamp)?;
+        let datetime = datetime(&args)?;
         let unit = DateUnit::try_from(unit_name).context("Invalid date unit")?;
 
         let result =

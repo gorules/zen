@@ -1,3 +1,4 @@
+use crate::convert::SeparateResponse;
 use crate::engine::ZenEvaluateOptions;
 use crate::mt::spawn_worker;
 use crate::safe_result::SafeResult;
@@ -5,7 +6,7 @@ use napi::anyhow::anyhow;
 use napi_derive::napi;
 use serde_json::Value;
 use std::sync::Arc;
-use zen_engine::Decision;
+use zen_engine::{Decision, EvaluationSerializedOptions};
 
 #[napi]
 pub struct ZenDecision(pub(crate) Arc<Decision>);
@@ -28,17 +29,15 @@ impl ZenDecision {
         &self,
         context: Value,
         opts: Option<ZenEvaluateOptions>,
-    ) -> napi::Result<Value> {
+    ) -> napi::Result<SeparateResponse> {
         let decision = self.0.clone();
-        let result = spawn_worker(move || {
-            let options = opts.unwrap_or_default();
-
-            async move {
-                let context = zen_engine::Variable::try_from_value(context).map_err(
-                    |e| serde_json::json!({ "type": "ContextError", "source": e.to_string() }),
-                )?;
-                decision.evaluate_serialized(context, options.into()).await
-            }
+        let options: EvaluationSerializedOptions = opts.unwrap_or_default().try_into()?;
+        let result = spawn_worker(move || async move {
+            let context = zen_engine::Variable::try_from_value(context).map_err(
+                |e| serde_json::json!({ "type": "ContextError", "source": e.to_string() }),
+            )?;
+            let response = decision.evaluate_serialized(context, options).await;
+            response.map(SeparateResponse::from)
         })
         .await
         .map_err(|_| anyhow!("Hook timed out"))?
@@ -54,7 +53,7 @@ impl ZenDecision {
         &self,
         context: Value,
         opts: Option<ZenEvaluateOptions>,
-    ) -> SafeResult<Value> {
+    ) -> SafeResult<SeparateResponse> {
         self.evaluate(context, opts).await.into()
     }
 

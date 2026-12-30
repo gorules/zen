@@ -7,7 +7,7 @@ pub use vm::VM;
 pub(crate) mod date;
 mod error;
 pub(crate) mod helpers;
-mod interval;
+pub(crate) mod interval;
 mod vm;
 
 pub(crate) use date::VmDate;

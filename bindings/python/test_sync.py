@@ -1,8 +1,10 @@
+import itertools
 import json
 import os.path
 import unittest
 import glob
 import os
+from datetime import datetime, timezone
 
 import zen
 
@@ -25,6 +27,35 @@ def custom_handler(request):
 
 # The test based on unittest module
 class ZenEngine(unittest.TestCase):
+    def test_version_2_options(self):
+        engine = zen.ZenEngine({"loader": loader, "version": 2})
+        decision = engine.get_decision("clock.json")
+        at = datetime(2025, 8, 19, 23, 30, tzinfo=timezone.utc)
+        options = {"now": at.isoformat(), "timezone": "Europe/Berlin", "seed": 7}
+        result = engine.evaluate("clock.json", {}, options)["result"]
+
+        self.assertEqual(result["at"], "2025-08-20 01:30")
+        for now in [at, int(at.timestamp() * 1000)]:
+            same = {**options, "now": now}
+            self.assertEqual(decision.evaluate({}, same)["result"], result)
+            batch = engine.evaluate_batch([{"key": "clock.json", "context": {}}], same)
+            self.assertEqual(batch[0]["data"]["result"], result)
+        other = engine.evaluate("clock.json", {}, {**options, "seed": 2**64 - 1})["result"]
+        self.assertNotEqual(other["draw"], result["draw"])
+
+    def test_refuses_options_it_cannot_read(self):
+        engine = zen.ZenEngine({"loader": loader, "version": 2})
+        for wrong in [{"now": "today"}, {"now": datetime(2025, 8, 19)}, {"now": 10**15}, {"timezone": "Mars"}]:
+            with self.assertRaisesRegex(ValueError, "invalid (now|timezone)"):
+                engine.evaluate("clock.json", {}, wrong)
+        with self.assertRaisesRegex(ValueError, "unknown engine version 3, expected 1 or 2"):
+            zen.ZenEngine({"version": 3})
+
+    def test_version_2_trace(self):
+        engine = zen.ZenEngine({"loader": loader, "version": 2})
+        trace = engine.evaluate("table.json", {"input": 12}, {"trace": True})["trace"]
+        self.assertEqual((trace["version"], trace["kind"]), (2, "graph"))
+
     def test_decision_using_loader(self):
         engine = zen.ZenEngine({"loader": loader})
         r1 = engine.evaluate("function.json", {"input": 5})
@@ -155,10 +186,10 @@ class ZenEngine(unittest.TestCase):
         self.assertTrue(True)
 
     def test_evaluate_graphs(self):
-        engine = zen.ZenEngine({"loader": graph_loader})
+        engines = [zen.ZenEngine({"loader": graph_loader, "version": version}) for version in (1, 2)]
         json_files = glob.glob("../../test-data/graphs/*.json")
 
-        for json_file in json_files:
+        for engine, json_file in itertools.product(engines, json_files):
             with open(json_file, "r") as f:
                 json_contents = json.loads(f.read())
 

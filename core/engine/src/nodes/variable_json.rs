@@ -100,9 +100,6 @@ impl JsonNumber for VariableNumber {
 
     fn to_number(&self) -> Cow<'_, serde_json::Number> {
         let normalized = self.0.normalize().to_string();
-        #[cfg(feature = "arbitrary_precision")]
-        let number = serde_json::Number::from_string_unchecked(normalized);
-        #[cfg(not(feature = "arbitrary_precision"))]
         let number = normalized
             .parse()
             .ok()

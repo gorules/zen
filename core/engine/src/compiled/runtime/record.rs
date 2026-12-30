@@ -288,7 +288,11 @@ impl<'a> Frame<'a> {
                 from = &from[1..]
             }
             let out = &mut trace.text;
-            let told = !self.data.layout().references;
+            let kept = |&k: &usize| {
+                let join = node.join.as_ref();
+                join.is_some_and(|join| join.handed[k].nulls(&self.data, r))
+            };
+            let told = !self.data.layout().references && !from.iter().skip(1).any(kept);
             if last.is_some() && (from.is_empty() || !told) {
                 out.key("input").encoded(&self.data.observe(node.input, r))
             } else if from.len() > 1 || from.first().map(node_of) != last {
@@ -342,7 +346,8 @@ impl<'a> Frame<'a> {
             .then(|| (batch.view(node.input), batch.view(node.output)));
         let mut changes: Option<Vec<Change>> = None;
         let keys = node.changes.as_ref().filter(|_| node.attrs.pass_through);
-        if let Some(keys) = keys.filter(|_| ends.is_some()) {
+        let kept = assigns && node.attrs.pass_through && !node.handed.0.is_empty();
+        if let Some(keys) = keys.filter(|_| ends.is_some() || kept) {
             let change = |step| {
                 Some(Change {
                     key: Node::key(step)?,
@@ -356,9 +361,29 @@ impl<'a> Frame<'a> {
             changes = Some(list)
         }
         let record = node.given.is_none_or(|s| data.record_scope(s));
+        let change = |out: &mut Json, from: &Cell, to: &Cell, r| match &changes {
+            Some(changes) if record || from.is_record() => {
+                let mut delta = Delta::new(out);
+                for gone in [true, false] {
+                    for c in changes {
+                        let v = c.next.observe(r);
+                        if matches!(v, Cell::Missing) == gone {
+                            delta.field(c.key, &c.prior.observe(r), &v)
+                        }
+                    }
+                }
+                delta.finish()
+            }
+            _ => out.change(from, to),
+        };
         for &r in live {
             let trace = &mut traces[r];
             let failed = errors[r].is_some();
+            let kept = kept
+                && match node.looped() {
+                    true => std::mem::take(&mut trace.kept),
+                    false => node.handed.nulls(data, r),
+                };
             let out = &mut trace.text;
             if let Some(e) = &errors[r] {
                 out.push_str(",\"failed\":true,\"error\":");
@@ -370,27 +395,23 @@ impl<'a> Frame<'a> {
                 let start = out.len();
                 out.key("output");
                 let (from, to) = (input.at(r), output.at(r));
-                let changed = match &changes {
-                    _ if !told => {
+                let changed = match told {
+                    true => change(out, &from, &to, r),
+                    false => {
                         out.encoded(&to);
                         true
                     }
-                    Some(changes) if record || from.is_record() => {
-                        let mut delta = Delta::new(out);
-                        for gone in [true, false] {
-                            for c in changes {
-                                let v = c.next.observe(r);
-                                if matches!(v, Cell::Missing) == gone {
-                                    delta.field(c.key, &c.prior.observe(r), &v)
-                                }
-                            }
-                        }
-                        delta.finish()
-                    }
-                    _ => out.change(&from, &to),
                 };
                 if !changed {
                     out.truncate(start)
+                }
+            } else if kept {
+                let (from, to) = (data.observe(node.input, r), data.observe(node.output, r));
+                out.key("output");
+                let start = out.len();
+                if !change(out, &from, &to, r) {
+                    out.truncate(start);
+                    out.push_str("{\"$set\":{}}")
                 }
             } else if assigns && node.attrs.pass_through {
                 out.push_str(match node.looped() {
@@ -480,6 +501,7 @@ impl<'a> Frame<'a> {
             let trace = &mut self.traces[r];
             let out = &mut trace.text;
             if let Some(results) = &results {
+                trace.kept = range.clone().any(|i| node.handed.nulls(&frame.data, i));
                 out.push_str(&labels.kind);
                 let columns = !labels.listed && !results.list.is_empty();
                 if range.len() > 1 && failed.is_none() && columns {

@@ -124,6 +124,10 @@ impl Code {
         let program = self.program.as_ref();
         program.map_or(&[], |program| &program.facts.leaks)
     }
+    /// Whether it never gives a record or a list.
+    pub fn plain(&self) -> bool {
+        self.program.as_ref().is_ok_and(|v| v.facts.plain)
+    }
     pub fn looked(&self) -> &[Vec<lane::Key>] {
         let program = self.program.as_ref();
         program.map_or(&[], |program| &program.facts.looked)
@@ -512,8 +516,11 @@ pub(super) struct Join {
     /// put together from several nodes. Otherwise the first one stays as it is.
     pub fresh: bool,
     /// For every edge the nodes, last one first, whose outputs can live on in
-    /// what it brings and in what an earlier one does.
+    /// what it brings and in what an earlier one does, as the trace tells them.
     pub origins: Vec<Vec<NodeId>>,
+    /// For every edge the records in what it brings which an earlier one may
+    /// have brought as well, under names of their own.
+    pub handed: Vec<Handed>,
     pub base: Option<Slot>,
     pub fields: Vec<JoinField>,
     /// The fields every edge writes, in its own order.
@@ -586,24 +593,157 @@ pub(super) struct Each {
     /// Another list which the result replaces, unless they are equal.
     pub older: Option<Slot>,
 }
-/// The parts of its input which a node may write back to where they were, each
-/// with its path in there.
+/// The parts of a result which can be the very records that it is merged over,
+/// each before those inside of it.
 #[derive(Default)]
-pub(super) struct Handed(pub Vec<(Box<str>, Slot)>);
-impl Handed {
-    pub fn at<'a>(&self, data: &Storage<'a>, row: usize) -> Option<Cell<'a>> {
-        let (path, slot) = self.0.first()?;
-        if path.is_empty() {
-            return Some(data.at(*slot, row));
+pub(super) struct Handed(pub Vec<HandedRecord>);
+pub(super) struct HandedRecord {
+    /// Its place in the result, and the slot there.
+    pub path: Box<str>,
+    pub own: Slot,
+    /// Where it was first, unless it is another record in any case. The row
+    /// tells which it is.
+    pub origins: Option<Vec<HandedOrigin>>,
+}
+/// Where a record was, whether only the records inside of it are the same, and
+/// the places where a record makes that so too.
+pub(super) struct HandedOrigin {
+    pub slot: Slot,
+    pub inner: bool,
+    pub over: Vec<(Slot, Vec<Box<str>>)>,
+}
+impl HandedRecord {
+    fn key(&self) -> &str {
+        self.path.split('.').next().unwrap_or_default()
+    }
+    fn within(&self, place: &str) -> bool {
+        let rest = self.path.strip_prefix(place);
+        rest.is_some_and(|rest| rest.starts_with('.'))
+    }
+    /// The records it may have been, and whether only those inside are the same.
+    fn origins<'s, 'a>(
+        &'s self,
+        data: &'s Storage<'a>,
+        row: usize,
+    ) -> impl Iterator<Item = (Cell<'a>, bool)> + 's {
+        let origins = self.origins.iter().flatten();
+        let record = move |(s, path): &(Slot, Vec<Box<str>>)| {
+            let place = path.iter().fold(data.at(*s, row), |v, key| v.field(key));
+            place.is_record()
+        };
+        let origins = origins.map(move |v| {
+            let inner = v.inner || v.over.iter().any(record);
+            (data.at(v.slot, row), inner)
+        });
+        origins.filter(|(v, _)| v.is_record())
+    }
+    /// What it still holds of where it was, if a null makes that count, and
+    /// whether that is all of it.
+    fn origin<'a>(&self, data: &Storage<'a>, row: usize) -> (Option<Cell<'a>>, bool) {
+        let own = data.at(self.own, row);
+        if !own.keeps_null() {
+            return (None, own.is_record());
         }
-        let record = Variable::empty_object();
-        for (path, slot) in &self.0 {
-            let v = data.at(*slot, row);
-            if v.is_record() {
-                record.dot_insert(path, v.into());
+        let origins: Vec<_> = self.origins(data, row).collect();
+        if origins.iter().any(|(v, inner)| !inner && v.equals(&own)) {
+            return (Some(own), true);
+        }
+        if self.path.is_empty() {
+            let mut inner = own.fields();
+            inner.retain(|(_, v)| !origins.is_empty() && v.keeps_null());
+            if inner.is_empty() {
+                return (None, false);
+            }
+            let inner = inner.into_iter();
+            let inner = inner.map(|(k, v)| (k.as_str().into(), v.into()));
+            return (Some(Variable::from_object(inner.collect()).into()), false);
+        }
+        let origins: Vec<_> = origins.into_iter().map(|(v, _)| v).collect();
+        (Some(Self::kept(&own, &origins).into()), false)
+    }
+    /// The records inside of a new one which are the same in an origin. Only a
+    /// null can tell, so all others are looked into.
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
+    fn kept(own: &Cell, origins: &[Cell]) -> Variable {
+        let kept = own.fields().into_iter().filter_map(|(key, v)| {
+            let v = Some(v).filter(Cell::is_record)?;
+            let below = origins.iter().map(|origin| origin.field(&key));
+            let below: Vec<_> = below.filter(Cell::is_record).collect();
+            let nulls = v.any_field(|_, v| v.is_null());
+            let kept = match nulls && below.iter().any(|origin| origin.equals(&v)) {
+                true => v.into(),
+                false => Self::kept(&v, &below),
+            };
+            Some((key.as_str().into(), kept))
+        });
+        Variable::from_object(kept.collect())
+    }
+}
+impl Handed {
+    /// What the result, or one of its fields, holds as it was. The first record
+    /// can be the whole of it, in which all that is not listed is the same.
+    pub fn at<'a>(&self, data: &Storage<'a>, row: usize, field: Option<&Step>) -> Option<Cell<'a>> {
+        let (whole, records) = match self.0.split_first() {
+            Some((whole, records)) if whole.path.is_empty() => (Some(whole), records),
+            _ => (None, &self.0[..]),
+        };
+        let whole = whole.filter(|v| v.origins.is_some());
+        let (records, mut record) = match field {
+            Some(step @ Step::Field(key)) => {
+                let key = key.as_str();
+                let start = records.partition_point(|v| v.key() < key);
+                let len = records[start..].partition_point(|v| v.key() == key);
+                let own = whole.map(|v| data.at(v.own, row).project(step));
+                (&records[start..][..len], own.filter(Cell::is_record))
+            }
+            _ => {
+                let (own, same) = whole.map_or((None, false), |v| v.origin(data, row));
+                if same {
+                    return own;
+                }
+                (records, own)
+            }
+        };
+        let place = field.map_or(0, |_| records.first().map_or(0, |v| v.key().len()));
+        let mut known: Option<&str> = None;
+        for v in records {
+            if known.is_some_and(|known| v.within(known)) {
+                continue;
+            }
+            let (origin, same) = v.origin(data, row);
+            known = same.then_some(&*v.path).or(known);
+            let Some(origin) = origin else {
+                continue;
+            };
+            record = match (&v.path[place..], record) {
+                ("", _) => Some(origin),
+                (path, all) => {
+                    let all = all.map_or_else(Variable::empty_object, Variable::from);
+                    let path = path.trim_start_matches('.');
+                    let next = all.dot_insert_detached(path, origin.into());
+                    Some(next.unwrap_or(all).into())
+                }
             }
         }
-        Some(record.into())
+        record
+    }
+    /// Whether a merge keeps a null in one of its records, which it would drop
+    /// without knowing where that comes from.
+    pub fn nulls(&self, data: &Storage, row: usize) -> bool {
+        let mut without: Option<&str> = None;
+        self.0.iter().filter(|v| !v.path.is_empty()).any(|v| {
+            if without.is_some_and(|place| v.within(place)) {
+                return false;
+            }
+            let own = data.observe(v.own, row);
+            let mut origins = v.origins.iter().flatten();
+            let held = own.is_record();
+            if held && !origins.any(|v| data.observe(v.slot, row).is_record()) {
+                return false;
+            }
+            without = Some(&v.path);
+            held && own.keeps_null()
+        })
     }
 }
 #[derive(PartialEq)]
@@ -687,10 +827,15 @@ impl Node {
     /// Whether its output can hold parts of its input as they were. Functions,
     /// tables and most expressions make all they return.
     pub fn hands_on(&self) -> bool {
-        let whole = |a: &Assignment| a.leaks().iter().any(|leak| leak.at.is_empty());
+        let back = self.each.is_some() || self.attrs.input_field == self.attrs.output_path;
+        let same = |a: &Assignment| {
+            let place = || a.target.path.split('.');
+            let mut leaks = a.leaks().iter().filter(|v| v.at.is_empty());
+            leaks.any(|v| !v.listed && !v.merged && v.from.iter().map(|k| k.as_str()).eq(place()))
+        };
         let returns = match &self.op {
             Op::Call(Child::Linked(g)) => g.hands_on(),
-            Op::Assign(list) => !self.handed.0.is_empty() && list.iter().any(whole),
+            Op::Assign(list) => back && list.iter().any(same),
             op => matches!(op, Op::Call(_) | Op::Custom | Op::Output(_)),
         };
         self.carries() || returns

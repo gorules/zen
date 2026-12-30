@@ -1,8 +1,10 @@
 use super::{Compiler, DecimalRange, Key, Leak, Leaks, Literal};
+use crate::functions::FunctionRegistry;
 use crate::lexer::{
     ArithmeticOperator as A, Bracket, ComparisonOperator as C, LogicalOperator as L, Operator,
 };
 use crate::parser::Node;
+use crate::variable::VariableType;
 use rust_decimal::Decimal;
 use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::ops::RangeBounds;
@@ -15,6 +17,8 @@ pub struct Facts {
     pub projection: Option<Slot>,
     pub tests: Option<Vec<(Slot, Test)>>,
     pub leaks: Vec<Leak>,
+    /// Whether it is meant to be a number, a text or the like.
+    pub plain: bool,
     /// Places which it looks at as a whole, with every field there is.
     pub looked: Vec<Vec<Key>>,
 }
@@ -73,6 +77,7 @@ impl<'a> Compiler<'a> {
             projection: self.field(root).filter(|_| !unary),
             tests: self.tests(root, unary),
             leaks: if unary { vec![] } else { leaks },
+            plain: unary || Self::plain(root),
             looked,
         }
     }
@@ -87,6 +92,29 @@ impl<'a> Compiler<'a> {
             n = next
         }
         n
+    }
+    fn plain(n: &'a Node<'a>) -> bool {
+        match Self::inner(n) {
+            Node::Conditional {
+                on_true: left,
+                on_false: right,
+                ..
+            }
+            | Node::Binary {
+                left,
+                operator: Operator::Logical(L::NullishCoalescing),
+                right,
+            } => Self::plain(left) && Self::plain(right),
+            Node::FunctionCall { kind, .. } => {
+                let known = FunctionRegistry::get_definition(kind);
+                known.is_some_and(|known| match known.return_type() {
+                    VariableType::Bool | VariableType::Number => true,
+                    kind => matches!(kind, VariableType::String | VariableType::Date),
+                })
+            }
+            Node::Binary { .. } | Node::Unary { .. } | Node::TemplateString(_) => true,
+            n => Self::literal(n).is_some_and(|v| !matches!(v, Literal::Null)),
+        }
     }
     pub(super) fn literal(n: &'a Node<'a>) -> Option<Literal> {
         Some(match Self::inner(n) {

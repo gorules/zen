@@ -1429,3 +1429,228 @@ async fn the_last_of_equal_lists_reaches_the_next_node() {
     let row = serde_json::from_str(r#"{"a": 2.50}"#).unwrap();
     Case::agrees(json!({"nodes": nodes, "edges": edges}), &[row]).await
 }
+
+/// A step written as `key = value; ...`, with where it reads and writes.
+struct Step(&'static str, &'static str, &'static str, Value);
+impl Case {
+    fn steps(steps: &[Step], edges: &str) -> Value {
+        let mut nodes = vec![Self::node("in", "inputNode", json!({}))];
+        for Step(id, kind, fields, more) in steps {
+            let mut content = json!({"passThrough": true});
+            match *kind {
+                "decisionNode" => content["key"] = json!(fields),
+                _ => {
+                    let list = fields.split("; ").enumerate().map(|(i, field)| {
+                        let (key, value) = field.split_once(" = ").unwrap();
+                        json!({"id": i.to_string(), "key": key, "value": value})
+                    });
+                    content["expressions"] = list.collect()
+                }
+            }
+            for (key, value) in more.as_object().unwrap() {
+                content[key] = value.clone()
+            }
+            nodes.push(Self::node(id, kind, content))
+        }
+        nodes.push(Self::node("end", "outputNode", json!({})));
+        let edges = edges.split(' ').map(|edge| {
+            let (from, to) = edge.split_once('>').unwrap();
+            Self::edge(from, to, None)
+        });
+        json!({"nodes": nodes, "edges": edges.collect::<Vec<_>>()})
+    }
+    /// As V1 answers, nulls included, in every mode and as its trace is read.
+    async fn nulls_agree(document: &Value, child: &Value, rows: &[Value]) {
+        let loader = MemoryLoader::default();
+        for (key, document) in [("main", document), ("child", child)] {
+            let document: DecisionContent = serde_json::from_value(document.clone()).unwrap();
+            loader.add(key, document)
+        }
+        let engine = DecisionEngine::default().with_loader(Arc::new(loader));
+        let program = engine.prepare("main", &[]).await.unwrap();
+        let mut expected = vec![];
+        for row in rows {
+            expected.push(json!(
+                engine.evaluate("main", row.into()).await.unwrap().result
+            ))
+        }
+        let variables: Vec<_> = rows.iter().map(Variable::from).collect();
+        let single = variables.iter().map(View::from).enumerate();
+        let columns = pack(rows.iter().map(Some).collect());
+        let batches = [(0, View::from(rows)), (0, View::from(columns))];
+        for (first, view) in single.chain(batches) {
+            for trace in [false, true] {
+                let mut session = program.session();
+                let options = EvaluationOptions {
+                    trace,
+                    ..Default::default()
+                };
+                session.run(view, options).await;
+                for (i, row) in rows[first..][..view.len()].iter().enumerate() {
+                    let expected = &expected[first + i];
+                    let result = json!(session.result(i).unwrap());
+                    assert_eq!(result, *expected, "{row} {document}");
+                    let Some(trace) = session.trace(i) else {
+                        continue;
+                    };
+                    let nodes = Node::read(&trace.document(true), row);
+                    let end = nodes.iter().find(|n| n.id == "end").unwrap();
+                    let read = replay::merge(json!({}), end.output.clone().unwrap(), &[]);
+                    assert_eq!(read, *expected, "{row} {document}")
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_record_keeps_its_nulls_under_another_name_like_v1() {
+    let set = |id, fields| Step(id, "expressionNode", fields, json!({}));
+    let call = |id| Step(id, "decisionNode", "child", json!({}));
+    let two = "in>p in>q p>end q>end";
+    let row = "in>p p>q q>end";
+    let all = "in>p in>q p>q p>end q>end in>end";
+    let looped = json!({"executionMode": "loop", "inputField": "items", "outputPath": "items"});
+    let cases = [
+        (
+            vec![
+                set("p", "c = customer; p = 1"),
+                set("q", "c = customer; q = 1"),
+            ],
+            two,
+        ),
+        (
+            vec![set("p", "c = customer"), set("q", "c = customer")],
+            row,
+        ),
+        (
+            vec![set("p", "c = customer"), set("q", "customer = c")],
+            row,
+        ),
+        (
+            vec![set("p", "c = customer; d = c"), set("q", "d = customer")],
+            two,
+        ),
+        (
+            vec![set("p", "c.of = customer"), set("q", "c.of = customer")],
+            two,
+        ),
+        (
+            vec![
+                set("p", "c = {of: customer}"),
+                set("q", "c = {of: customer}"),
+            ],
+            two,
+        ),
+        (
+            vec![set("p", "c = customer.home"), set("q", "c = customer.home")],
+            two,
+        ),
+        (
+            vec![
+                set("p", "c = vip ? customer : other"),
+                set("q", "c = customer"),
+            ],
+            two,
+        ),
+        (
+            vec![set("p", "other = customer"), set("q", "other = other")],
+            row,
+        ),
+        (
+            vec![
+                set("p", "c = merge([customer, {}])"),
+                set("q", "c = customer"),
+            ],
+            two,
+        ),
+        (
+            vec![
+                set("p", "customer = merge([customer, {}])"),
+                set("q", "q = 1"),
+            ],
+            two,
+        ),
+        (
+            vec![set("p", "c = $nodes.in.customer"), set("q", "c = customer")],
+            two,
+        ),
+        (
+            vec![
+                set("p", "c = {email: customer.email, home: customer.home}"),
+                set("q", "c = customer"),
+            ],
+            two,
+        ),
+        (vec![call("p"), set("q", "c = customer")], two),
+        (vec![call("p"), set("q", "c = customer")], row),
+        (vec![call("p"), call("q")], two),
+        (
+            vec![set("p", "customer.p = 1"), set("q", "customer.p = 1")],
+            two,
+        ),
+        (vec![set("p", "customer.p = 1"), set("q", "q = 1")], all),
+        (
+            vec![
+                Step(
+                    "p",
+                    "expressionNode",
+                    "p = 1",
+                    json!({"outputPath": "customer"}),
+                ),
+                set("q", "q = 1"),
+            ],
+            all,
+        ),
+        (vec![set("p", "other = customer"), set("q", "q = 1")], all),
+        (vec![set("p", "c = customer"), call("q")], row),
+        (
+            vec![
+                Step("p", "expressionNode", "c = of", looped.clone()),
+                Step("q", "expressionNode", "c = of", looped),
+            ],
+            row,
+        ),
+    ];
+    let person = json!({"name": "A", "email": null, "home": {"zip": null, "city": "B"}});
+    let items = json!([{"of": {"n": null}}, {"of": {"m": 1}}]);
+    let rows = [
+        json!({"customer": person, "other": {"email": null, "x": 1}, "vip": true, "items": items}),
+        json!({"customer": person, "other": {"name": "C", "email": null}, "vip": false, "items": items}),
+        json!({"customer": {"name": "A"}, "other": {}, "vip": false, "items": []}),
+        json!({"customer": null, "vip": true, "items": items}),
+        json!({"customer": {"of": {"z": null}}, "other": {"b": null}, "vip": true, "items": []}),
+    ];
+    let children = [
+        Case::steps(&[set("p", "c = customer")], "in>p p>end"),
+        Case::steps(
+            &[set("p", "c = customer"), set("q", "c = c")],
+            "in>p in>q p>end q>end",
+        ),
+    ];
+    for (steps, edges) in &cases {
+        for child in &children {
+            Case::nulls_agree(&Case::steps(steps, edges), child, &rows).await
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_long_chain_hands_on_a_record_like_v1() {
+    let input = Case::node("in", "inputNode", json!({}));
+    let steps = (0..150).map(|i| {
+        let content = json!({"passThrough": true, "expressions": [
+            {"id": "a", "key": "c", "value": "customer"},
+            {"id": "b", "key": format!("k{i}"), "value": "customer.total + 1"}]});
+        Case::node(&format!("n{i}"), "expressionNode", content)
+    });
+    let end = Case::node("end", "outputNode", json!({}));
+    let nodes: Vec<_> = [input].into_iter().chain(steps).chain([end]).collect();
+    let id = |i: usize| nodes[i]["id"].as_str().unwrap();
+    let edges: Vec<_> = (1..nodes.len())
+        .map(|i| Case::edge(id(i - 1), id(i), None))
+        .collect();
+    let document = json!({"nodes": nodes, "edges": edges});
+    let row = json!({"customer": {"total": 1, "email": null}});
+    Case::nulls_agree(&document, &json!({"nodes": [], "edges": []}), &[row]).await
+}

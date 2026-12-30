@@ -3,6 +3,7 @@ mod dispatch;
 mod graph;
 mod javascript;
 mod link;
+mod names;
 mod policy;
 mod schema;
 pub(super) use schema::Validation;
@@ -10,10 +11,10 @@ pub(super) use schema::Validation;
 use super::{
     cache, lane, Arc, Assign, Assignment, Bindings, Block, BlockId, Body, Bytecode, Cache, Case,
     Cell, Child, Code, Column, Condition, DynamicLoader, Each, Edge, EntityList, EvaluationError,
-    Expr, ExprId, ExpressionKind, Failure, Field, Graph, Handed, Host, Input, Join, JoinField,
-    Link, Lookup, Member, Mode, Name, Node, NodeId, Op, Output, Patch, Policy, Program, Publish,
-    Read, Reference, Required, Schema, Script, Sharing, Slot, Slots, Step, Storage, Switch, Target,
-    Used, View,
+    Expr, ExprId, ExpressionKind, Failure, Field, Graph, Handed, HandedOrigin, HandedRecord, Host,
+    Input, Join, JoinField, Link, Lookup, Member, Mode, Name, Node, NodeId, Op, Output, Patch,
+    Policy, Program, Publish, Read, Reference, Required, Schema, Script, Sharing, Slot, Slots,
+    Step, Storage, Switch, Target, Used, View,
 };
 use crate::model::{
     DecisionContent, DecisionEdge, DecisionNode, DecisionNodeKind, DecisionTableHitPolicy,

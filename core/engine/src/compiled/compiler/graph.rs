@@ -1,9 +1,11 @@
 use super::{
-    cache, lane, Arc, Assign, Assignment, Body, Cache, Case, Child, Compiler, DecisionContent,
-    DecisionEdge, DecisionNode, DecisionNodeKind, DecisionTableHitPolicy, DynamicLoader, Each,
-    Edge, Expr, Failure, Field, FunctionNodeContent, Graph, GraphContent, Handed, HashMap, Host,
-    Join, JoinField, Link, Lookup, Mode, Name, Node, NodeId, Op, Patch, Program, Publish,
-    Published, Schema, Scope, Sharing, Slot, Step, Switch, SwitchStatement,
+    cache, lane,
+    names::{Names, Origin, Path},
+    Arc, Assign, Assignment, Body, Cache, Case, Child, Compiler, DecisionContent, DecisionEdge,
+    DecisionNode, DecisionNodeKind, DecisionTableHitPolicy, DynamicLoader, Each, Edge, Expr,
+    Failure, Field, FunctionNodeContent, Graph, GraphContent, Handed, HandedOrigin, HandedRecord,
+    HashMap, Host, Join, JoinField, Link, Lookup, Mode, Name, Node, NodeId, Op, Patch, Program,
+    Publish, Published, Schema, Scope, Sharing, Slot, Step, Switch, SwitchStatement,
     SwitchStatementHitPolicy, Target, TransformExecutionMode, Used, Validation,
 };
 use crate::compiled::wire::Json;
@@ -12,6 +14,50 @@ use crate::nodes::{custom::DynamicCustomNode, http_handler::DynamicHttpHandler};
 use crate::{decision_graph::schema_dict, Decision};
 use std::borrow::Cow;
 
+impl Node {
+    /// The names in its output, by those in its input, in what it worked on
+    /// and in what it made.
+    fn names(&self, input: Names, arg: Names, made: Names, changed: Option<&[Name]>) -> Names {
+        let from = self.each.map_or(self.input, |each| each.item);
+        let over = |all: Names| {
+            let mut all = all.then(self.each.map_or(self.output, |_| self.item_result()));
+            let places: Vec<_> = match (&self.op, changed) {
+                (Op::Assign(list), _) => list.iter().map(|a| Names::path(&a.target.path)).collect(),
+                (_, Some(keys)) if self.each.is_none() => {
+                    keys.iter().map(|key| vec![(**key).into()]).collect()
+                }
+                _ => vec![vec![]],
+            };
+            places
+                .iter()
+                .for_each(|place| all.merge(place, &made, place, from));
+            all
+        };
+        let whole = self.attrs.output_path.as_deref().is_none_or(str::is_empty);
+        match (self.attrs.pass_through, self.each) {
+            (false, _) if whole => made,
+            (true, None) if whole => over(input),
+            (true, Some(_)) if whole => over(arg),
+            (kept, each) => {
+                let made = match kept && each.is_some() {
+                    true => over(arg),
+                    false => made.clone(),
+                };
+                let mut all = match kept {
+                    true => input.then(self.output),
+                    false => Names::new(self.output),
+                };
+                let place = self.attrs.output_path.as_deref().map(Names::path);
+                let place = place.unwrap_or_default();
+                match kept && each.is_none() {
+                    true => all.merge(&place, &made, &[], from),
+                    false => all.put(&place, &made, &[]),
+                }
+                all
+            }
+        }
+    }
+}
 impl Program {
     pub(crate) async fn graph(
         model: Arc<GraphContent>,
@@ -41,10 +87,26 @@ impl Program {
             ..Compiler::new(references)
         };
         let mut compiler = linker(nested);
-        let mut graph = (compiler.graph(model.clone(), &source, Slot::ROOT, &mut stack)).await?;
+        let mut graph = (compiler.graph(
+            model.clone(),
+            &source,
+            Slot::ROOT,
+            &mut stack,
+            Names::new(Slot::ROOT),
+        ))
+        .await?
+        .0;
         if !nested && compiler.aliased() {
             compiler = linker(true);
-            graph = (compiler.graph(model, &source, Slot::ROOT, &mut stack)).await?
+            graph = (compiler.graph(
+                model,
+                &source,
+                Slot::ROOT,
+                &mut stack,
+                Names::new(Slot::ROOT),
+            ))
+            .await?
+            .0
         }
         let mut linker = compiler;
         // A stateful module in the same request could have changed a
@@ -169,6 +231,7 @@ impl Compiler {
         loader: &DynamicLoader,
         input: Slot,
         stack: &mut Vec<Name>,
+        names: &mut Names,
     ) -> Child {
         let full = self.nodes >= Self::INLINED;
         let child = if full || stack.contains(key) || stack.len() >= 32 {
@@ -186,37 +249,70 @@ impl Compiler {
             return Child::Invalid(format!("sub-decision '{key}' is a policy, expected graph"));
         };
         stack.push(key.clone());
-        let linked = Box::pin(self.graph(child.clone(), loader, input, stack)).await;
+        let linked = Box::pin(self.graph(child.clone(), loader, input, stack, names.clone())).await;
         stack.pop();
         match linked {
-            Ok(g) => Child::Linked(Box::new(g)),
+            Ok((g, last)) => {
+                *names = last;
+                Child::Linked(Box::new(g))
+            }
             Err(e) => Child::Invalid(e.to_string()),
         }
     }
-    /// What a node writes back to the very place it reads it from. Functions,
-    /// tables and custom nodes make all they return.
-    fn handed(&mut self, place: &str, op: &Op, arg: Slot) -> Handed {
-        let same = |a: &Assignment| {
-            let path: Vec<_> = a.target.path.split('.').map(lane::Key::from).collect();
-            let same = |leak: &&lane::Leak| {
-                !leak.listed && !leak.merged && leak.from.iter().eq(path.iter().chain(&leak.at))
-            };
-            let leaks: Vec<_> = a.leaks().iter().filter(same).cloned().collect();
-            leaks
+    /// What a node merges over its input and may have found right there.
+    /// Functions, tables and custom nodes make all they return.
+    fn handed(&mut self, node: &Node, old: &Names, made: &Names) -> Handed {
+        let place = node.attrs.output_path.as_deref();
+        let place = place.filter(|_| node.each.is_none()).unwrap_or_default();
+        if !node.attrs.pass_through || !matches!(node.op, Op::Call(_) | Op::Assign(_)) {
+            return Handed::default();
+        }
+        let shared = old.shared(&Names::path(place), made);
+        if shared.iter().all(|(_, same)| same.is_none()) {
+            return Handed::default();
+        }
+        let mut handed = self.shared(place, node.value, shared);
+        for v in handed.0.iter_mut().filter(|_| node.each.is_some()) {
+            let own = v.own;
+            if let Some(origins) = &mut v.origins {
+                *origins = vec![HandedOrigin {
+                    slot: own,
+                    inner: origins.iter().all(|v| v.inner),
+                    over: origins.iter().flat_map(|v| v.over.clone()).collect(),
+                }]
+            }
+        }
+        handed
+    }
+    fn shared(
+        &mut self,
+        place: &str,
+        value: Slot,
+        paths: Vec<(Path, Option<Vec<Origin>>)>,
+    ) -> Handed {
+        let mut at = |slot, path: &Path| path.iter().fold(slot, |s, key| self.slots.field(s, key));
+        let parts = |path: &Path| path.iter().map(|key| key.as_str().into()).collect();
+        let record = |(path, origins): (Path, Option<Vec<Origin>>)| {
+            let keys = path.iter().map(lane::Key::as_str);
+            let keys: Vec<_> = Some(place)
+                .filter(|p| !p.is_empty())
+                .into_iter()
+                .chain(keys)
+                .collect();
+            HandedRecord {
+                path: keys.join(".").into(),
+                own: at(value, &path),
+                origins: origins.map(|list| {
+                    let origins = list.iter().map(|v| HandedOrigin {
+                        slot: at(v.version, &v.path),
+                        inner: v.inner,
+                        over: v.over.iter().map(|(s, path)| (*s, parts(path))).collect(),
+                    });
+                    origins.collect()
+                }),
+            }
         };
-        Handed(match op {
-            Op::Call(Child::Linked(g)) if !g.hands_on() => vec![],
-            Op::Call(_) => vec![(place.into(), arg)],
-            Op::Assign(list) => (list.iter().flat_map(same))
-                .map(|leak| {
-                    let keys: Vec<_> = leak.from.iter().map(lane::Key::as_str).collect();
-                    let field = keys.join(".");
-                    let path = [place, &field].join(".");
-                    (path.trim_start_matches('.').into(), self.path(arg, &field))
-                })
-                .collect(),
-            _ => vec![],
-        })
+        Handed(paths.into_iter().map(record).collect())
     }
     fn patches(
         &mut self,
@@ -346,10 +442,11 @@ impl Compiler {
         &mut self,
         nodes: &[Node],
         shapes: &[Option<Vec<Name>>],
+        names: &[Names],
         edges: &[Edge],
         input: Slot,
         routed: bool,
-    ) -> Join {
+    ) -> (Join, Names) {
         let line = |e| Edge::line(std::slice::from_ref(e), nodes);
         let carried = |e| {
             let line = line(e);
@@ -399,6 +496,7 @@ impl Compiler {
         let mut join = Join {
             fresh: false,
             origins,
+            handed: vec![Handed::default()],
             base,
             orders: orders.collect(),
             fields: vec![],
@@ -415,8 +513,17 @@ impl Compiler {
                     .collect(),
             })
         }
+        let mut all = names[edges[0].from.0].clone();
+        let outputs: Vec<_> = edges.iter().map(|e| nodes[e.from.0].output).collect();
+        for (i, e) in edges.iter().enumerate().skip(1) {
+            let next = &names[e.from.0];
+            let shared = all.shared(&[], next);
+            join.handed
+                .push(self.shared("", nodes[e.from.0].output, shared));
+            all = all.joined(next, &outputs[..i], input)
+        }
         join.align();
-        join
+        (join, all)
     }
     async fn graph(
         &mut self,
@@ -424,7 +531,8 @@ impl Compiler {
         loader: &DynamicLoader,
         root: Slot,
         stack: &mut Vec<Name>,
-    ) -> Result<Graph, Failure> {
+        first: Names,
+    ) -> Result<(Graph, Names), Failure> {
         use DecisionNodeKind::{
             CustomNode, DecisionNode, DecisionTableNode, ExpressionNode, FunctionNode, InputNode,
             OutputNode, SwitchNode,
@@ -436,6 +544,7 @@ impl Compiler {
         let enabled = cache::Links::history_enabled();
         let mut nodes: Vec<Node> = Vec::new();
         let mut shapes = Vec::new();
+        let mut names: Vec<Names> = Vec::new();
         let mut terminals = Vec::new();
         let order = Self::topology(&model);
         let links = Self::links(&model, &order);
@@ -561,6 +670,15 @@ impl Compiler {
                 .input_field
                 .as_ref()
                 .map(|s| self.expression(scope, s));
+            let (join, given_names) = match sources {
+                [] if entry => (None, first.clone()),
+                [] => (None, Names::new(input)),
+                [edge] => (None, names[edge.from.0].clone()),
+                _ => {
+                    let join = self.join(&nodes, &shapes, &names, sources, input, routed);
+                    (Some(join.0), join.1)
+                }
+            };
             let arg = match &select {
                 Some(e) => e.projection().unwrap_or_else(|| self.slots.scope()),
                 None => input,
@@ -573,6 +691,19 @@ impl Compiler {
                 let source = |n: &&Node| n.each.is_some_and(|e| e.list == Some(arg));
                 nodes.iter().find(source).map_or(item, Node::item_result)
             });
+            let mut made = match &select {
+                Some(e) if e.source.contains('$') => Names::new(arg),
+                Some(e) => {
+                    let mut part = Names::new(arg);
+                    part.write(&[], &given_names, e.leaks());
+                    part
+                }
+                None => given_names.clone(),
+            };
+            if let (Some(item), DecisionNode { .. }) = (item, &node.kind) {
+                made = Names::new(item)
+            }
+            let arg_names = made.clone();
             if let Some(nodes) = scope.nodes.as_mut() {
                 nodes.items = item.is_some();
                 nodes.fields = item.is_none() && !self.slots.references
@@ -665,7 +796,9 @@ impl Compiler {
                     Op::Switch(table)
                 }
                 DecisionNode { content } => {
-                    let child = self.child(&content.key, loader, scope.input, stack).await;
+                    let child = self
+                        .child(&content.key, loader, scope.input, stack, &mut made)
+                        .await;
                     if let Child::Linked(g) = &child {
                         value = g.value
                     }
@@ -715,11 +848,34 @@ impl Compiler {
                 Each { item, list, older }
             });
             let place = path.filter(|_| item.is_none());
-            let back = item.is_some() || attrs.input_field == attrs.output_path;
-            let handed = match back {
-                true => self.handed(place.map_or("", |p| p), &op, item.unwrap_or(arg)),
-                false => Default::default(),
-            };
+
+            match &op {
+                Op::Assign(list) => {
+                    made = Names::new(value);
+                    for a in list.iter() {
+                        let place = Names::path(&a.target.path);
+                        match a.source.plain() {
+                            true => made.fill(&place),
+                            false => made.write(&place, &arg_names, a.leaks()),
+                        }
+                    }
+                }
+                Op::Switch(s) if matches!(s.mode, Mode::First) => {
+                    made = Names::new(value);
+                    for (i, output) in s.outputs.iter().enumerate() {
+                        let mut cells = s.cases.iter().filter_map(|c| c.values.get(i)?.as_ref());
+                        if !output.collect && cells.all(|cell| cell.plain()) {
+                            made.fill(&Names::path(&output.target.path))
+                        }
+                    }
+                }
+                Op::Call(Child::Linked(_)) | Op::Input(None) | Op::Output(None) => {}
+                Op::Switch(s) if matches!(s.mode, Mode::Route | Mode::Routes) => {}
+                Op::Call(_) => made = arg_names.unknown(value),
+                _ => made = Names::new(value),
+            }
+            let old = item.map_or(&given_names, |_| &arg_names);
+
             let publish = match place {
                 path if attrs.pass_through => {
                     self.patches(path, &op, item.unwrap_or(input), value, output)
@@ -727,8 +883,6 @@ impl Compiler {
                 Some(p) if !p.is_empty() => Publish::Wrap(self.path(output, p)),
                 _ => Publish::Value,
             };
-            let join =
-                (sources.len() > 1).then(|| self.join(&nodes, &shapes, sources, input, routed));
             let effects = self.effects - prior_effects;
             nodes.push(Node {
                 effects,
@@ -747,12 +901,14 @@ impl Compiler {
                 needs_history: enabled,
                 join,
                 publish,
-                handed,
+                handed: Handed::default(),
                 changes: None,
                 scope: scope_path,
             });
+            nodes[id.0].handed = self.handed(&nodes[id.0], old, &made);
             let last = &nodes[id.0];
             let changes = self.changed(last);
+            names.push(last.names(given_names, arg_names, made, changes.as_deref()));
             let step = |k: &Name| Step::Field(k.as_ref().into());
             nodes[id.0].changes = changes.as_ref().map(|keys| keys.iter().map(step).collect());
             shapes.push(self.shape(&nodes[id.0], routed, &shapes));
@@ -768,6 +924,7 @@ impl Compiler {
                 .all(|id| id == terminals[0]);
         let mut result = nodes[terminals[0].0].output;
         let mut end = None;
+        let mut last = names[terminals[0].0].clone();
         if !whole {
             result = self.slots.scope();
             let open = |&from: &NodeId| Edge {
@@ -775,11 +932,12 @@ impl Compiler {
                 links: vec![],
             };
             let edges: Vec<_> = terminals.iter().map(open).collect();
-            let join = self.join(&nodes, &shapes, &edges, result, routed);
+            let (join, all) = self.join(&nodes, &shapes, &names, &edges, result, routed);
             self.ends |= edges.len() > 1;
             let hands_on = |e: &Edge| nodes[e.from.0].hands_on();
             self.aliased |= edges.len() > 1 && edges.iter().any(hands_on);
             let fresh = edges.len() > 1 || self.slots.references;
+            last = all.then(result).renewed();
             end = Some((edges, Join { fresh, ..join }))
         }
         let fields = match terminals.as_slice() {
@@ -800,7 +958,7 @@ impl Compiler {
             })
             .collect();
         let entry = nodes.iter().position(|n| matches!(n.op, Op::Input(_)));
-        Ok(Graph {
+        let graph = Graph {
             serial: None,
             entry: entry.expect("a graph has one input"),
             into,
@@ -813,7 +971,8 @@ impl Compiler {
             exports,
             end,
             history: false,
-        })
+        };
+        Ok((graph, last))
     }
 
     fn specialize(&mut self, g: &mut Graph) -> usize {

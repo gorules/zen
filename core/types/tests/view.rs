@@ -284,13 +284,13 @@ fn whole_results_overlay_like_v1() {
     for base in &cells {
         for next in &cells.clone() {
             let expected = v1(&base.into(), &next.into());
-            let result = ValueRef::from(base).overlay(next.into(), &[]);
+            let result = ValueRef::from(base).overlay(next.into(), &|| None);
             assert_eq!(result.materialize().to_value(), expected, "{base} {next}");
         }
         let expected = v1(&Variable::empty_object(), &base.into());
-        let result = ValueRef::EmptyRecord.overlay(base.into(), &[]);
+        let result = ValueRef::EmptyRecord.overlay(base.into(), &|| None);
         assert_eq!(result.materialize().to_value(), expected, "{base}");
-        let alone = ValueRef::from(base).overlay(ValueRef::Missing, &[]);
+        let alone = ValueRef::from(base).overlay(ValueRef::Missing, &|| None);
         assert_eq!(alone.materialize().to_value(), *base);
     }
     let list = |digits| Variable::from_array(vec![Variable::Number(Decimal::new(digits, 2))]);
@@ -298,7 +298,7 @@ fn whole_results_overlay_like_v1() {
     for (base, next) in [(&short, &long), (&long, &short)] {
         let expected = base.clone().merge_clone(next).to_string();
         let (base, next) = (ValueRef::from(base.clone()), next.clone().into());
-        let result = base.overlay(next, &[]);
+        let result = base.overlay(next, &|| None);
         assert_eq!(result.materialize().to_string(), expected);
     }
 }
@@ -359,13 +359,19 @@ fn an_untouched_record_changes_nothing_at_any_depth() {
         let built = [&base, &next].map(Variable::from);
         for a in [ValueRef::from(&base), built[0].shallow_clone().into()] {
             for b in [ValueRef::from(&next), built[1].shallow_clone().into()] {
-                let result = a.overlay(b, std::slice::from_ref(&a)).materialize();
+                let result = a.overlay(b, &|| Some(a.clone())).materialize();
                 assert_eq!(result.to_value(), expected, "{base} {next}");
             }
         }
         assert_eq!(built.map(|v| v.to_value()), [base, next]);
     }
-    let kept = |a, b| dated(a).overlay(dated(b), &[dated(a)]).fields().len() == 2;
+    let kept = |a, b| {
+        dated(a)
+            .overlay(dated(b), &|| Some(dated(a)))
+            .fields()
+            .len()
+            == 2
+    };
     assert!(kept("x", "x") && !kept("x", "y"));
     let scaled = |scale, other: i64| {
         let record = Variable::empty_object();
@@ -376,7 +382,7 @@ fn an_untouched_record_changes_nothing_at_any_depth() {
         record.dot_insert("r.m", Variable::Number(other.into()));
         ValueRef::from(record)
     };
-    let merged = scaled(2, 1).overlay(scaled(1, 2), &[]).materialize();
+    let merged = scaled(2, 1).overlay(scaled(1, 2), &|| None).materialize();
     assert_eq!(merged.to_string(), r#"{"r":{"n":1.00,"m":2}}"#)
 }
 

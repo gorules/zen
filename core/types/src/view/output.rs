@@ -1271,9 +1271,10 @@ impl<'a> Storage<'a> {
                 if !v.kind().has(Kinds::WEIGHED) {
                     return v.is_null();
                 }
-                let (old, same) = (prior.observe(r), |origin: ValueRef| origin.same_source(&v));
+                let old = prior.observe(r);
+                let same = |origin: ValueRef| origin.same_source(&v);
                 match v.is_record() && old.is_record() {
-                    true => !handed(self, r).is_some_and(same),
+                    true => !(old.same_source(&v) && handed(self, r).is_some_and(same)),
                     false => v.restates(&old),
                 }
             };
@@ -1293,8 +1294,7 @@ impl<'a> Storage<'a> {
         let prior = prior.map(|p| self.reader(p)).unwrap_or_default();
         out.collect_typed(rows.len(), |i| {
             let (v, r) = (next.at(rows[i]), rows[i]);
-            let origin = v.is_record().then(|| handed(self, r)).flatten();
-            prior.at(r).merge(v, origin.as_slice())
+            prior.at(r).merge(v, &|| handed(self, r))
         });
         drop((next, prior));
         self.commit(target, rows, out)
@@ -1732,7 +1732,7 @@ impl<'a> Storage<'a> {
     }
     pub fn merged(&self, s: Slot, row: usize, omit: Omit) -> Variable {
         let v = self.read(s, row, omit);
-        ValueRef::EmptyRecord.overlay(v, &[]).into()
+        ValueRef::EmptyRecord.overlay(v, &|| None).into()
     }
     pub(super) fn at(&self, s: Slot, row: usize) -> ValueRef<'a> {
         self.read(s, row, None)

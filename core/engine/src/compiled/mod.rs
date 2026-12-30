@@ -48,9 +48,9 @@ use crate::{EvaluationError, EvaluationOptions, Variable};
 use plan::{Courses, Demand, Walk};
 use program::{
     Assign, Assignment, Bindings, Block, BlockId, Body, Case, Child, Code, Condition, Each, Edge,
-    EntityList, Expr, Field, Graph, Handed, Host, Input, Join, JoinField, Link, Lookup, Member,
-    Mode, Node, NodeId, Op, Patch, Policy, Publish, Read, Reference, Required, Schema, Script,
-    Sharing, Switch, Target,
+    EntityList, Expr, Field, Graph, Handed, HandedOrigin, HandedRecord, Host, Input, Join,
+    JoinField, Link, Lookup, Member, Mode, Node, NodeId, Op, Patch, Policy, Publish, Read,
+    Reference, Required, Schema, Script, Sharing, Switch, Target,
 };
 use std::sync::Arc;
 use zen_expression::{

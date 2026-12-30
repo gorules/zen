@@ -22,6 +22,8 @@ pub struct Trace {
     steps: Vec<(String, String)>,
     scope: String,
     pub(super) lists: bool,
+    /// Whether an item of the last loop still holds a null which a merge drops.
+    pub(super) kept: bool,
 }
 /// What belongs at a place in the text and is not known when it is written.
 #[derive(Debug, Clone)]

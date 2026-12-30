@@ -215,6 +215,11 @@ impl<'a> ValueRef<'a> {
             _ => self.fields().iter().any(|(k, v)| test(k.as_str(), v)),
         }
     }
+    /// Whether a null is in this record, or in one which it holds.
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
+    pub fn keeps_null(&self) -> bool {
+        self.is_record() && self.any_field(|_, v| v.is_null() || v.keeps_null())
+    }
     pub fn entries(&self) -> Entries<'a> {
         let mut out = self.fields();
         if !out.is_sorted_by(|a, b| a.0.as_str() <= b.0.as_str()) {
@@ -393,34 +398,37 @@ impl<'a> ValueRef<'a> {
     }
     /// Write a whole result over this one. A list takes its place. Nulls,
     /// scalars and missing results leave it as it is.
-    pub fn overlay(&self, next: Self, origins: &[Self]) -> Self {
+    pub fn overlay(&self, next: Self, origin: &dyn Fn() -> Option<Self>) -> Self {
         match next.kind() {
             Kinds::RECORD if matches!(self, Self::EmptyRecord) => {
                 Variable::from(next).without_nulls().into()
             }
-            Kinds::RECORD => self.merge(next, origins),
+            Kinds::RECORD => self.merge(next, origin),
             Kinds::LIST => next,
             _ => self.clone(),
         }
     }
     /// Write one field of a result over this one. Null removes the field, also
     /// inside of records, and missing leaves it alone. Only a record which both
-    /// sides still hold as it was in their origin keeps its nulls: the first of
-    /// `origins`, or below it the first which has a record there.
+    /// sides still hold as it was in their origin keeps its nulls. That is only
+    /// asked for where a null is.
     #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
-    pub fn merge(&self, next: Self, origins: &[Self]) -> Self {
+    pub fn merge(&self, next: Self, origin: &dyn Fn() -> Option<Self>) -> Self {
         match next {
             Self::Missing => self.clone(),
             Self::Null => Self::Missing,
-            next if self.is_record() && next.is_record() => self.merge_fields(&next, origins),
+            next if self.is_record() && next.is_record() => self.merge_fields(&next, origin),
             next if self.equals(&next) => self.clone(),
             next => next,
         }
     }
     /// Only a null over a null can tell whether the records are untouched.
-    fn merge_fields(&self, next: &Self, origins: &[Self]) -> Self {
-        let same =
-            LazyCell::new(|| origins.first().is_some_and(|v| next.equals(v)) && self.equals(next));
+    fn merge_fields(&self, next: &Self, origin: &dyn Fn() -> Option<Self>) -> Self {
+        let origin = LazyCell::new(origin);
+        let same = LazyCell::new(|| {
+            let untouched = origin.as_ref().is_some_and(|v| next.equals(v));
+            untouched && self.equals(next)
+        });
         let Variable::Object(fields) = self.materialize() else {
             unreachable!("a record")
         };
@@ -434,9 +442,11 @@ impl<'a> ValueRef<'a> {
                     fields.remove_str(&key);
                 }
                 v => {
-                    let mut below = origins.iter().map(|v| v.field(&key));
-                    let origin = below.find(Self::is_record);
-                    fields.insert_str(&key, prior.merge(v, origin.as_slice()).into());
+                    let below = || {
+                        let below = origin.as_ref().map(|v| v.field(&key));
+                        below.filter(Self::is_record)
+                    };
+                    fields.insert_str(&key, prior.merge(v, &below).into());
                 }
             }
         }

@@ -5,6 +5,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::Notify;
 use zen_engine::{
     compiled::Program,
     loader::{DecisionLoader, LoaderResponse, MemoryLoader},
@@ -21,6 +22,9 @@ struct World {
     most: AtomicUsize,
     /// Nobody gets an answer before so many asked at once.
     gate: AtomicUsize,
+    /// More asked at once than before. Who waits for it must not look again and
+    /// again, or on a slow machine the others never get their turn to ask.
+    more: Notify,
     /// Row 0 gets its answer after so many requests.
     slow: AtomicUsize,
     decisions: MemoryLoader,
@@ -45,11 +49,17 @@ impl http_handler::HttpHandler for World {
             let body = request.body.unwrap_or_default();
             self.note(request.url, &body["r"]);
             let now = self.now.fetch_add(1, Ordering::SeqCst) + 1;
-            self.most.fetch_max(now, Ordering::SeqCst);
+            if self.most.fetch_max(now, Ordering::SeqCst) < now {
+                self.more.notify_waiters()
+            }
             let row = body["r"].as_u64().unwrap();
             tokio::time::sleep(Duration::from_millis(1 + (row * 7) % 3)).await;
-            while self.most.load(Ordering::SeqCst) < self.gate.load(Ordering::SeqCst) {
-                tokio::time::sleep(Duration::from_millis(1)).await
+            loop {
+                let more = self.more.notified();
+                if self.most.load(Ordering::SeqCst) >= self.gate.load(Ordering::SeqCst) {
+                    break;
+                }
+                more.await
             }
             while row == 0 && self.seen.lock().unwrap().len() < self.slow.load(Ordering::SeqCst) {
                 tokio::time::sleep(Duration::from_millis(1)).await

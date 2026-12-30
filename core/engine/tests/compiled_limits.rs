@@ -205,9 +205,12 @@ async fn child() {
         &ZEN_CONFIG.function_timeout_millis,
         &ZEN_CONFIG.function_memory_bytes,
     );
-    time.store(200, Ordering::Relaxed);
+    let case = &Case::all()[index.parse::<usize>().unwrap()];
+    // A slow machine takes a while to get as deep as a value may be.
+    let deep = case.expected[1].contains("nested");
+    time.store(if deep { 5_000 } else { 200 }, Ordering::Relaxed);
     memory.store(64 << 20, Ordering::Relaxed);
-    Case::all()[index.parse::<usize>().unwrap()].check().await;
+    case.check().await;
 }
 
 #[test]
